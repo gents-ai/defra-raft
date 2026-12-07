@@ -1003,3 +1003,331 @@ async fn real_seven_process_multiraft_four_of_seven_and_overlapping_live_migrati
         nodes[idx].shutdown().await;
     }
 }
+
+/// Real multi-process OS e2e test proving DAG-anchored checkpoint fork lineage
+/// and fence-safe reconciliation after catastrophic quorum loss + accidental
+/// dual force-recovery:
+/// 1. Boot a 3-node Raft cluster (`recovery-e2e`), commit baseline KV + tasks,
+///    and anchor baseline `RaftCheckpoint` `cp_base` into DefraDB.
+/// 2. Simulate catastrophic quorum loss (SIGKILL N2) + accidental dual
+///    force-recovery by two disconnected operators on N0 (Branch A) and N1 (Branch B),
+///    each advancing leases, KV, and tasks independently and anchoring child
+///    checkpoints `cp_a` and `cp_b` pointing to `cp_base`.
+/// 3. Sync the DefraDB `RaftCheckpoint` DAG onto N0 and run `recovery inspect`:
+///    verifies exact `kind == "forked"`, both heads, and exact `lca_id == cp_base`.
+/// 4. Run `recovery reconcile` (Lean-conformed `reconcile_forked_state`):
+///    - 3-way merges non-conflicting KV (`shared`), surfaces true KV conflict (`cfg`)
+///    - Preserves all disjoint tasks (`job-only-a`, `job-only-b`), requeues claimed
+///      `job-2` -> `pending`, surfaces dual-completion conflict on `job-1`
+///    - Invalidates all pre-fork leases (`invalidated_lease_count == 1`)
+///    - Strictly raises fencing floor above BOTH branches; zombie workers from
+///      Branch A and Branch B are rejected, and fresh worker C receives strictly
+///      higher fencing tokens!
+#[tokio::test]
+async fn real_three_process_quorum_loss_dual_fork_dag_recovery_and_zombie_fencing() {
+    let tmp = TempDir::new().unwrap();
+    let mut nodes = vec![
+        NodeProc::spawn("r0", tmp.path().join("r0")).await,
+        NodeProc::spawn("r1", tmp.path().join("r1")).await,
+        NodeProc::spawn("r2", tmp.path().join("r2")).await,
+    ];
+    let group_id = "recovery-e2e";
+    let voters: Vec<Value> = nodes
+        .iter()
+        .map(|n| json!([n.did.clone(), n.p2p_addr.clone()]))
+        .collect();
+    for n in &mut nodes {
+        n.call_ok(json!({
+            "argv": ["cluster", "create", group_id],
+            "options": { "voters": voters.clone() },
+        }))
+        .await;
+    }
+
+    let leader = wait_for_leader(&mut nodes, group_id, Duration::from_secs(15)).await;
+
+    // 1. Baseline committed KV + tasks before disaster.
+    nodes[leader]
+        .call_ok(json!({ "argv": ["kv", "put", group_id, "cfg", "v1"] }))
+        .await;
+    nodes[leader]
+        .call_ok(json!({ "argv": ["kv", "put", group_id, "shared", "base"] }))
+        .await;
+    nodes[leader]
+        .call_ok(json!({
+            "argv": ["queue", "enqueue", group_id, "amygdala", "job-1"],
+            "options": { "payload": "p1" },
+        }))
+        .await;
+    nodes[leader]
+        .call_ok(json!({
+            "argv": ["queue", "enqueue", group_id, "amygdala", "job-2"],
+            "options": { "payload": "p2" },
+        }))
+        .await;
+
+    // Anchor baseline checkpoint into DefraDB and mirror it to N0 & N1.
+    let cp_base = nodes[leader]
+        .call_ok(json!({ "argv": ["recovery", "checkpoint", group_id] }))
+        .await;
+    let cp_base_id = cp_base["checkpoint_id"].as_str().unwrap().to_owned();
+    for idx in 0..2 {
+        nodes[idx]
+            .call_ok(json!({
+                "argv": ["recovery", "import", group_id],
+                "options": { "checkpoints": [cp_base.clone()] },
+            }))
+            .await;
+    }
+
+    // Verify linear lineage before disaster.
+    let pre_inspect = nodes[0]
+        .call_ok(json!({ "argv": ["recovery", "inspect", group_id] }))
+        .await;
+    assert_eq!(pre_inspect["lineage"]["kind"], "linear");
+    assert_eq!(pre_inspect["lineage"]["head_ids"], json!([cp_base_id]));
+
+    // 2. Catastrophic quorum loss (SIGKILL N2) + accidental dual force-recovery on N0 & N1!
+    nodes[2].kill_hard().await;
+
+    let n0_voter = vec![json!([nodes[0].did.clone(), nodes[0].p2p_addr.clone()])];
+    let n1_voter = vec![json!([nodes[1].did.clone(), nodes[1].p2p_addr.clone()])];
+
+    nodes[0]
+        .call_ok(json!({
+            "argv": ["recovery", "force", group_id],
+            "options": { "voters": n0_voter, "from_checkpoint_id": cp_base_id },
+        }))
+        .await;
+    nodes[1]
+        .call_ok(json!({
+            "argv": ["recovery", "force", group_id],
+            "options": { "voters": n1_voter, "from_checkpoint_id": cp_base_id },
+        }))
+        .await;
+
+    wait_for_leader_subset(&mut nodes, &[0], group_id, Duration::from_secs(10)).await;
+    wait_for_leader_subset(&mut nodes, &[1], group_id, Duration::from_secs(10)).await;
+
+    // Branch A (N0) progresses independently:
+    nodes[0]
+        .call_ok(json!({ "argv": ["kv", "put", group_id, "cfg", "branch-a"] }))
+        .await;
+    let lock_a = nodes[0]
+        .call_ok(json!({
+            "argv": ["lock", "acquire", group_id, "cluster-lock"],
+            "options": { "holder_did": "did:key:worker-a", "ttl_ticks": 500, "now_tick": 1000 },
+        }))
+        .await;
+    let lease_tok_a = lock_a["output"]["fencing_token"].as_u64().unwrap();
+    let claim_a1 = nodes[0]
+        .call_ok(json!({
+            "argv": ["queue", "claim", group_id, "amygdala"],
+            "options": { "worker_did": "did:key:worker-a", "ttl_ticks": 500, "now_tick": 1010 },
+        }))
+        .await;
+    assert_eq!(claim_a1["output"]["task_id"], "job-1");
+    let tok_a1 = claim_a1["output"]["fencing_token"].as_u64().unwrap();
+    nodes[0]
+        .call_ok(json!({
+            "argv": ["queue", "ack", group_id, "job-1"],
+            "options": { "worker_did": "did:key:worker-a", "fencing_token": tok_a1, "now_tick": 1020, "result": "res-a" },
+        }))
+        .await;
+    let claim_a2 = nodes[0]
+        .call_ok(json!({
+            "argv": ["queue", "claim", group_id, "amygdala"],
+            "options": { "worker_did": "did:key:worker-a", "ttl_ticks": 500, "now_tick": 1030 },
+        }))
+        .await;
+    assert_eq!(claim_a2["output"]["task_id"], "job-2");
+    let tok_a2 = claim_a2["output"]["fencing_token"].as_u64().unwrap();
+    nodes[0]
+        .call_ok(json!({
+            "argv": ["queue", "enqueue", group_id, "amygdala", "job-only-a"],
+            "options": { "payload": "pa" },
+        }))
+        .await;
+    let cp_a = nodes[0]
+        .call_ok(json!({ "argv": ["recovery", "checkpoint", group_id] }))
+        .await;
+    let cp_a_id = cp_a["checkpoint_id"].as_str().unwrap().to_owned();
+
+    // Branch B (N1) progresses independently:
+    nodes[1]
+        .call_ok(json!({ "argv": ["kv", "put", group_id, "shared", "branch-b-clean"] }))
+        .await;
+    nodes[1]
+        .call_ok(json!({ "argv": ["kv", "put", group_id, "cfg", "branch-b"] }))
+        .await;
+    let lock_b = nodes[1]
+        .call_ok(json!({
+            "argv": ["lock", "acquire", group_id, "cluster-lock"],
+            "options": { "holder_did": "did:key:worker-b", "ttl_ticks": 500, "now_tick": 1005 },
+        }))
+        .await;
+    let lease_tok_b = lock_b["output"]["fencing_token"].as_u64().unwrap();
+    let claim_b1 = nodes[1]
+        .call_ok(json!({
+            "argv": ["queue", "claim", group_id, "amygdala"],
+            "options": { "worker_did": "did:key:worker-b", "ttl_ticks": 500, "now_tick": 1015 },
+        }))
+        .await;
+    assert_eq!(claim_b1["output"]["task_id"], "job-1");
+    let tok_b1 = claim_b1["output"]["fencing_token"].as_u64().unwrap();
+    nodes[1]
+        .call_ok(json!({
+            "argv": ["queue", "ack", group_id, "job-1"],
+            "options": { "worker_did": "did:key:worker-b", "fencing_token": tok_b1, "now_tick": 1025, "result": "res-b" },
+        }))
+        .await;
+    let claim_b2 = nodes[1]
+        .call_ok(json!({
+            "argv": ["queue", "claim", group_id, "amygdala"],
+            "options": { "worker_did": "did:key:worker-b", "ttl_ticks": 500, "now_tick": 1035 },
+        }))
+        .await;
+    assert_eq!(claim_b2["output"]["task_id"], "job-2");
+    let tok_b2 = claim_b2["output"]["fencing_token"].as_u64().unwrap();
+    nodes[1]
+        .call_ok(json!({
+            "argv": ["queue", "enqueue", group_id, "amygdala", "job-only-b"],
+            "options": { "payload": "pb" },
+        }))
+        .await;
+    let cp_b = nodes[1]
+        .call_ok(json!({ "argv": ["recovery", "checkpoint", group_id] }))
+        .await;
+    let cp_b_id = cp_b["checkpoint_id"].as_str().unwrap().to_owned();
+
+    // 3. Partition heals: sync Branch B's checkpoint DAG into N0 and inspect!
+    let b_inspection = nodes[1]
+        .call_ok(json!({ "argv": ["recovery", "inspect", group_id] }))
+        .await;
+    nodes[0]
+        .call_ok(json!({
+            "argv": ["recovery", "import", group_id],
+            "options": { "checkpoints": b_inspection["checkpoints"].clone() },
+        }))
+        .await;
+
+    let fork_inspect = nodes[0]
+        .call_ok(json!({ "argv": ["recovery", "inspect", group_id] }))
+        .await;
+    assert_eq!(fork_inspect["lineage"]["kind"], "forked");
+    assert_eq!(fork_inspect["lineage"]["lca_id"], cp_base_id);
+    let heads: Vec<String> = fork_inspect["lineage"]["head_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(heads.len(), 2);
+    assert!(heads.contains(&cp_a_id));
+    assert!(heads.contains(&cp_b_id));
+
+    // 4. Fence-safe DAG reconciliation on N0!
+    let reconcile_voters = vec![json!([nodes[0].did.clone(), nodes[0].p2p_addr.clone()])];
+    let report = nodes[0]
+        .call_ok(json!({
+            "argv": ["recovery", "reconcile", group_id],
+            "options": {
+                "voters": reconcile_voters,
+                "head_a_id": cp_a_id,
+                "head_b_id": cp_b_id,
+            },
+        }))
+        .await;
+
+    assert_eq!(report["lca_id"], cp_base_id);
+    assert_eq!(report["reconcile"]["invalidated_lease_count"], 1);
+    assert_eq!(report["reconcile"]["kv_conflicts"].as_array().unwrap().len(), 1);
+    assert_eq!(report["reconcile"]["kv_conflicts"][0]["key"], "cfg");
+    assert_eq!(report["reconcile"]["task_conflicts"].as_array().unwrap().len(), 1);
+    assert_eq!(report["reconcile"]["task_conflicts"][0]["task_id"], "job-1");
+
+    wait_for_leader_subset(&mut nodes, &[0], group_id, Duration::from_secs(10)).await;
+
+    // 3-way clean merge preserved `shared = branch-b-clean` with zero conflict!
+    let shared_kv = nodes[0]
+        .call_ok(json!({ "argv": ["kv", "get", group_id, "shared"] }))
+        .await;
+    assert_eq!(shared_kv["entry"]["value"], "branch-b-clean");
+
+    // Zero pre-fork leases survive active!
+    let lock_after = nodes[0]
+        .call_ok(json!({ "argv": ["lock", "status", group_id, "cluster-lock"] }))
+        .await;
+    assert!(lock_after["lease"].is_null());
+
+    // Zero silent task loss: job-only-a, job-only-b, AND requeued job-2 are ALL pending!
+    let all_tasks = nodes[0]
+        .call_ok(json!({ "argv": ["queue", "list", group_id, "amygdala"] }))
+        .await;
+    let tasks_arr = all_tasks["tasks"].as_array().unwrap();
+    let find_status = |tid: &str| {
+        tasks_arr
+            .iter()
+            .find(|t| t["task_id"] == tid)
+            .map(|t| t["status"].as_str().unwrap().to_owned())
+    };
+    assert_eq!(find_status("job-1").as_deref(), Some("completed"));
+    assert_eq!(find_status("job-2").as_deref(), Some("pending"));
+    assert_eq!(find_status("job-only-a").as_deref(), Some("pending"));
+    assert_eq!(find_status("job-only-b").as_deref(), Some("pending"));
+
+    // Post-rejoin zombie fencing: zombies from BOTH Branch A and Branch B are rejected!
+    let zombie_renew_a = nodes[0]
+        .call_ok(json!({
+            "argv": ["lock", "renew", group_id, "cluster-lock"],
+            "options": {
+                "holder_did": "did:key:worker-a",
+                "fencing_token": lease_tok_a,
+                "ttl_ticks": 500,
+                "now_tick": 1100,
+            },
+        }))
+        .await;
+    assert_eq!(zombie_renew_a["output"]["outcome"], "not_found");
+
+    let zombie_ack_b = nodes[0]
+        .call_ok(json!({
+            "argv": ["queue", "ack", group_id, "job-2"],
+            "options": {
+                "worker_did": "did:key:worker-b",
+                "fencing_token": tok_b2,
+                "now_tick": 1100,
+                "result": "zombie-b",
+            },
+        }))
+        .await;
+    assert_eq!(zombie_ack_b["output"]["outcome"], "stale_token");
+
+    // Fresh worker C acquires lock & claims job-2 with tokens STRICTLY above BOTH branches!
+    let max_pre_fork_tok = lease_tok_a.max(lease_tok_b).max(tok_a2).max(tok_b2);
+    let fresh_lock = nodes[0]
+        .call_ok(json!({
+            "argv": ["lock", "acquire", group_id, "cluster-lock"],
+            "options": { "holder_did": "did:key:worker-c", "ttl_ticks": 500, "now_tick": 1200 },
+        }))
+        .await;
+    assert_eq!(fresh_lock["output"]["outcome"], "acquired");
+    let fresh_lock_tok = fresh_lock["output"]["fencing_token"].as_u64().unwrap();
+    assert!(
+        fresh_lock_tok > max_pre_fork_tok,
+        "post-reconcile lock token {fresh_lock_tok} must strictly exceed all pre-fork tokens ({max_pre_fork_tok})"
+    );
+
+    let fresh_claim = nodes[0]
+        .call_ok(json!({
+            "argv": ["queue", "claim", group_id, "amygdala"],
+            "options": { "worker_did": "did:key:worker-c", "ttl_ticks": 500, "now_tick": 1210 },
+        }))
+        .await;
+    assert_eq!(fresh_claim["output"]["outcome"], "claimed");
+    let fresh_claim_tok = fresh_claim["output"]["fencing_token"].as_u64().unwrap();
+    assert!(fresh_claim_tok > fresh_lock_tok);
+
+    nodes[0].shutdown().await;
+    nodes[1].shutdown().await;
+}

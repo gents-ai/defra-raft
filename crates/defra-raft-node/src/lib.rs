@@ -11,8 +11,13 @@ pub mod engine;
 pub mod storage;
 pub mod transport;
 
-pub use docs::{ensure_raft_schemas, RAFT_SCHEMA_SDL};
-pub use engine::{GroupStatus, HostTiming, MultiRaftHost};
+pub use docs::{
+    anchor_checkpoint, compute_checkpoint_id, ensure_raft_schemas, list_checkpoints,
+    StoredCheckpoint, RAFT_SCHEMA_SDL,
+};
+pub use engine::{
+    GroupStatus, HostTiming, MultiRaftHost, RecoveryInspection, RecoveryReconcileReport,
+};
 pub use storage::{GroupMeta, LoadedGroup, RegolithRaftStore, StorageError};
 pub use transport::{
     send_envelope, RaftEnvelope, RaftMount, VerifiedInbound, RAFT_RPC_PROTOCOL, RAFT_SNAP_PROTOCOL,

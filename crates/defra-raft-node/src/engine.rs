@@ -4,18 +4,23 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use defra_raft_core::{
-    advance_clock, ConfChangeAction, ConfState, CoordCommand, CoordOutput, CoordState,
-    CoordinationStateMachine, EntryPayload, HardState, KvEntry, LeaseEntry, MemberKind,
-    ProposeError, RaftAction, RaftConfig, RaftMessage, RaftNode, ReplicatedCommand, Role,
-    StateMachine, TaskEntry, DEFAULT_MAX_APPEND_BYTES, DEFAULT_MAX_ENTRIES_PER_APPEND,
-    DEFAULT_SNAPSHOT_CHUNK_BYTES, MAX_SNAPSHOT_CHUNK_BYTES,
+    advance_clock, find_lca, inspect_checkpoints, reconcile_forked_state, sha256_hex,
+    CheckpointNode, ConfChangeAction, ConfState, CoordCommand, CoordOutput, CoordState,
+    CoordinationStateMachine, EntryPayload, HardState, KvEntry, LeaseEntry, LineageReport,
+    MemberKind, ProposeError, RaftAction, RaftConfig, RaftMessage, RaftNode, ReconcileResult,
+    ReplicatedCommand, Role, SnapshotData, SnapshotMeta, StateMachine, TaskEntry,
+    DEFAULT_MAX_APPEND_BYTES, DEFAULT_MAX_ENTRIES_PER_APPEND, DEFAULT_SNAPSHOT_CHUNK_BYTES,
+    MAX_SNAPSHOT_CHUNK_BYTES,
 };
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot, RwLock};
 use tracing::{debug, info, warn};
 
-use crate::docs::{ensure_raft_schemas, escape_gql, project_coord_state, project_group_status};
+use crate::docs::{
+    anchor_checkpoint as anchor_checkpoint_doc, compute_checkpoint_id, ensure_raft_schemas,
+    escape_gql, list_checkpoints, project_coord_state, project_group_status, StoredCheckpoint,
+};
 use crate::storage::{GroupMeta, RegolithRaftStore};
 use crate::transport::{p2p_ops_as_node, send_envelope, RaftEnvelope, RaftMount, VerifiedInbound};
 
@@ -32,6 +37,25 @@ pub struct GroupStatus {
     pub snapshot_index: u64,
     pub voters: Vec<String>,
     pub learners: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecoveryInspection {
+    pub group_id: String,
+    pub lineage: LineageReport,
+    pub checkpoints: Vec<StoredCheckpoint>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecoveryReconcileReport {
+    pub group_id: String,
+    pub lineage: LineageReport,
+    pub head_a_id: String,
+    pub head_b_id: String,
+    pub lca_id: Option<String>,
+    pub new_term: u64,
+    pub checkpoint: StoredCheckpoint,
+    pub reconcile: ReconcileResult,
 }
 
 #[derive(Debug, Clone)]
@@ -94,6 +118,9 @@ enum GroupReq {
     },
     CompactNow {
         reply: oneshot::Sender<Result<u64, String>>,
+    },
+    AnchorCheckpoint {
+        reply: oneshot::Sender<Result<StoredCheckpoint, String>>,
     },
     Status {
         reply: oneshot::Sender<GroupStatus>,
@@ -252,25 +279,37 @@ impl MultiRaftHost {
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
+            let principal_str = row
+                .get("principal_did")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_owned();
             // Always pass Some(principal) from RaftCommand documents (empty string when unstamped)
             // so actor-bound commands (locks, tasks, barriers, votes) CANNOT bypass principal checks
             // via an unstamped GraphQL insert while actor-less KV/enqueue commands still succeed.
-            let principal_did = Some(
-                row.get("principal_did")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_owned(),
-            );
-            let (status, result_json) = match serde_json::from_str::<CoordCommand>(cmd_json) {
-                Ok(cmd) => match tokio::time::timeout(
+            let principal_did = Some(principal_str.clone());
+            let (status, result_json) = if serde_json::from_str::<serde_json::Value>(cmd_json)
+                .ok()
+                .and_then(|v| v.get("op").and_then(|o| o.as_str()).map(str::to_owned))
+                .as_deref()
+                == Some("recovery_checkpoint")
+            {
+                match tokio::time::timeout(
                     Duration::from_secs(15),
-                    self.propose_idempotent(group_id, request_id, principal_did, cmd),
+                    self.anchor_checkpoint(group_id),
                 )
                 .await
                 {
-                    Ok(Ok((index, output))) => (
+                    Ok(Ok(cp)) => (
                         "committed",
-                        serde_json::json!({ "index": index, "output": output }).to_string(),
+                        serde_json::json!({
+                            "checkpoint_id": cp.checkpoint_id,
+                            "parent_id": cp.parent_id,
+                            "term": cp.term,
+                            "last_index": cp.last_index,
+                            "state_sha256": cp.state_sha256,
+                        })
+                        .to_string(),
                     ),
                     Ok(Err(err)) => (
                         "error",
@@ -278,15 +317,78 @@ impl MultiRaftHost {
                     ),
                     Err(_) => (
                         "error",
-                        serde_json::json!({ "error": "proposal timed out; retry with same request_id" })
+                        serde_json::json!({ "error": "checkpoint anchor timed out" }).to_string(),
+                    ),
+                }
+            } else {
+                match serde_json::from_str::<CoordCommand>(cmd_json) {
+                    Ok(mut cmd) => {
+                        // If Gents cryptographically stamped `principal_did` (`caller_did`)
+                        // and the caller omitted an explicit actor DID, default it to the
+                        // verified principal so agents don't need to hardcode their own DID.
+                        if !principal_str.is_empty() {
+                            match &mut cmd {
+                                CoordCommand::LockAcquire { holder_did, .. }
+                                | CoordCommand::LockRenew { holder_did, .. }
+                                | CoordCommand::LockRelease { holder_did, .. }
+                                    if holder_did.is_empty() =>
+                                {
+                                    *holder_did = principal_str.clone();
+                                }
+                                CoordCommand::TaskClaim { worker_did, .. }
+                                | CoordCommand::TaskHeartbeat { worker_did, .. }
+                                | CoordCommand::TaskAck { worker_did, .. }
+                                | CoordCommand::TaskNack { worker_did, .. }
+                                | CoordCommand::TaskFail { worker_did, .. }
+                                    if worker_did.is_empty() =>
+                                {
+                                    *worker_did = principal_str.clone();
+                                }
+                                CoordCommand::BarrierArrive {
+                                    participant_did, ..
+                                } if participant_did.is_empty() => {
+                                    *participant_did = principal_str.clone();
+                                }
+                                CoordCommand::VotePropose { proposer_did, .. }
+                                    if proposer_did.is_empty() =>
+                                {
+                                    *proposer_did = principal_str.clone();
+                                }
+                                CoordCommand::VoteCast { voter_did, .. }
+                                    if voter_did.is_empty() =>
+                                {
+                                    *voter_did = principal_str.clone();
+                                }
+                                _ => {}
+                            }
+                        }
+                        match tokio::time::timeout(
+                            Duration::from_secs(15),
+                            self.propose_idempotent(group_id, request_id, principal_did, cmd),
+                        )
+                        .await
+                        {
+                            Ok(Ok((index, output))) => (
+                                "committed",
+                                serde_json::json!({ "index": index, "output": output }).to_string(),
+                            ),
+                            Ok(Err(err)) => (
+                                "error",
+                                serde_json::json!({ "error": err.to_string() }).to_string(),
+                            ),
+                            Err(_) => (
+                                "error",
+                                serde_json::json!({ "error": "proposal timed out; retry with same request_id" })
+                                    .to_string(),
+                            ),
+                        }
+                    }
+                    Err(err) => (
+                        "error",
+                        serde_json::json!({ "error": format!("invalid command_json: {err}") })
                             .to_string(),
                     ),
-                },
-                Err(err) => (
-                    "error",
-                    serde_json::json!({ "error": format!("invalid command_json: {err}") })
-                        .to_string(),
-                ),
+                }
             };
             let escaped = escape_gql(&result_json);
             let m = format!(
@@ -337,6 +439,7 @@ impl MultiRaftHost {
             group_id: group_id.clone(),
             initial_conf: ConfState::with_voters(voter_dids),
             peer_addrs,
+            last_checkpoint_id: None,
         };
         self.store.create_group_meta_if_absent(meta.clone()).await?;
         self.spawn_group_actor(meta, HardState::default(), None, Vec::new())
@@ -360,6 +463,7 @@ impl MultiRaftHost {
             group_id: group_id.clone(),
             initial_conf: ConfState::default(),
             peer_addrs,
+            last_checkpoint_id: None,
         };
         self.store.create_group_meta_if_absent(meta.clone()).await?;
         self.spawn_group_actor(meta, HardState::default(), None, Vec::new())
@@ -543,6 +647,276 @@ impl MultiRaftHost {
         rx.await
             .map_err(|_| anyhow!("group actor dropped reply"))?
             .map_err(|e| anyhow!(e))
+    }
+
+    /// Snapshot and anchor the current committed coordination state as a
+    /// content-addressed `RaftCheckpoint` document in DefraDB's Merkle-DAG.
+    pub async fn anchor_checkpoint(&self, group_id: &str) -> Result<StoredCheckpoint> {
+        let tx = self.group_tx(group_id).await?;
+        let (reply_tx, rx) = oneshot::channel();
+        tx.send(GroupReq::AnchorCheckpoint { reply: reply_tx })
+            .map_err(|_| anyhow!("group actor stopped"))?;
+        rx.await
+            .map_err(|_| anyhow!("group actor dropped reply"))?
+            .map_err(|e| anyhow!(e))
+    }
+
+    /// Idempotently import `RaftCheckpoint` documents gathered from surviving
+    /// peers into this node's DefraDB checkpoint DAG before inspection/reconciliation.
+    pub async fn import_checkpoints(&self, checkpoints: &[StoredCheckpoint]) -> Result<usize> {
+        for cp in checkpoints {
+            // Verify content integrity before admitting into the local checkpoint DAG.
+            let _ = cp.parse_state()?;
+            anchor_checkpoint_doc(&self.node, cp).await?;
+        }
+        Ok(checkpoints.len())
+    }
+
+    /// Inspect all `RaftCheckpoint` documents for `group_id` in DefraDB using
+    /// the Lean-verified `inspect_checkpoints` lineage analyzer.
+    pub async fn inspect_recovery(&self, group_id: &str) -> Result<RecoveryInspection> {
+        let checkpoints = list_checkpoints(&self.node, group_id).await?;
+        let nodes: Vec<CheckpointNode> = checkpoints.iter().map(StoredCheckpoint::to_node).collect();
+        let lineage = inspect_checkpoints(&nodes);
+        Ok(RecoveryInspection {
+            group_id: group_id.to_owned(),
+            lineage,
+            checkpoints,
+        })
+    }
+
+    async fn stop_group_actor(&self, group_id: &str) {
+        let handle = self.groups.write().await.remove(group_id);
+        if let Some(h) = handle {
+            let _ = h.tx.send(GroupReq::Shutdown);
+            let _ = h.task.await;
+        }
+    }
+
+    /// Explicitly force-recover a quorum-lost group into a new voter set from a
+    /// chosen `RaftCheckpoint` (or the current local state), preserving the
+    /// causal `parent_checkpoint_id` link in DefraDB's Merkle-DAG so any
+    /// accidental dual force-recovery is immediately exposed as a fork.
+    pub async fn force_recover_group(
+        &self,
+        group_id: impl Into<String>,
+        voters: Vec<(String, String)>,
+        from_checkpoint_id: Option<String>,
+    ) -> Result<StoredCheckpoint> {
+        let group_id = group_id.into();
+        if voters.is_empty() {
+            bail!("force recovery requires at least one voter");
+        }
+        let _guard = self.create_lock.lock().await;
+        let checkpoints = list_checkpoints(&self.node, &group_id).await?;
+
+        let (parent_id, base_term, base_index, mut state) = if let Some(ref cid) =
+            from_checkpoint_id
+        {
+            let cp = checkpoints
+                .iter()
+                .find(|c| c.checkpoint_id == *cid)
+                .ok_or_else(|| anyhow!("checkpoint {cid:?} not found for group {group_id:?}"))?;
+            (
+                Some(cp.checkpoint_id.clone()),
+                cp.term,
+                cp.last_index,
+                cp.parse_state()?,
+            )
+        } else if let Ok(st) = self.status(&group_id).await {
+            let cs = self.coord_state(&group_id, false).await?;
+            let loaded_parent = self
+                .store
+                .load_group(&group_id)
+                .await?
+                .and_then(|l| l.meta.last_checkpoint_id);
+            (loaded_parent, st.term, st.applied_index, cs)
+        } else {
+            bail!(
+                "force recovery requires either an active local group or an explicit from_checkpoint_id"
+            );
+        };
+
+        self.stop_group_actor(&group_id).await;
+
+        let new_term = base_term.saturating_add(1);
+        let snap_index = base_index.max(1);
+        state.last_applied_index = snap_index;
+        let voter_dids: Vec<String> = voters.iter().map(|(d, _)| d.clone()).collect();
+        let peer_addrs: BTreeMap<String, String> = voters.into_iter().collect();
+        let conf = ConfState::with_voters(voter_dids.clone());
+        let state_json = serde_json::to_string(&state)?;
+        let state_sha256 = sha256_hex(state_json.as_bytes());
+        let checkpoint_id = compute_checkpoint_id(
+            &group_id,
+            parent_id.as_deref(),
+            new_term,
+            snap_index,
+            &voter_dids,
+            &state_sha256,
+        );
+        let cp = StoredCheckpoint {
+            checkpoint_id: checkpoint_id.clone(),
+            parent_id,
+            group_id: group_id.clone(),
+            term: new_term,
+            last_index: snap_index,
+            voters: voter_dids,
+            state_sha256,
+            state_json: state_json.clone(),
+        };
+        anchor_checkpoint_doc(&self.node, &cp).await?;
+
+        let meta = GroupMeta {
+            group_id: group_id.clone(),
+            initial_conf: conf.clone(),
+            peer_addrs,
+            last_checkpoint_id: Some(checkpoint_id),
+        };
+        let hard_state = HardState {
+            current_term: new_term,
+            voted_for: None,
+        };
+        let snapshot = SnapshotData {
+            meta: SnapshotMeta {
+                index: snap_index,
+                term: new_term,
+                conf,
+            },
+            bytes: state_json.into_bytes(),
+        };
+        self.store
+            .reset_group_for_recovery(meta.clone(), hard_state.clone(), snapshot.clone())
+            .await?;
+        let _ = project_coord_state(&self.node, &group_id, &state).await;
+        self.spawn_group_actor(meta, hard_state, Some(snapshot), Vec::new())
+            .await?;
+        Ok(cp)
+    }
+
+    /// Reconcile two forked recovery branches discovered in DefraDB's
+    /// `RaftCheckpoint` DAG using the Lean-verified `reconcile_forked_state`
+    /// merge rule: strictly raises `max_fencing_token` above both branches,
+    /// invalidates all pre-fork leases, requeues all pre-fork claimed tasks,
+    /// preserves every task from both sides, surfaces explicit KV/task
+    /// conflicts, and boots a fresh fenced Raft epoch at `term = max + 1`.
+    pub async fn reconcile_forked_recovery(
+        &self,
+        group_id: impl Into<String>,
+        voters: Vec<(String, String)>,
+        head_a_id: Option<String>,
+        head_b_id: Option<String>,
+    ) -> Result<RecoveryReconcileReport> {
+        let group_id = group_id.into();
+        if voters.is_empty() {
+            bail!("reconciled recovery requires at least one voter");
+        }
+        let _guard = self.create_lock.lock().await;
+        let checkpoints = list_checkpoints(&self.node, &group_id).await?;
+        let nodes: Vec<CheckpointNode> = checkpoints.iter().map(StoredCheckpoint::to_node).collect();
+        let lineage = inspect_checkpoints(&nodes);
+
+        let (ha_id, hb_id) = match (head_a_id, head_b_id) {
+            (Some(a), Some(b)) => (a, b),
+            _ => {
+                if lineage.head_ids.len() < 2 {
+                    bail!(
+                        "expected at least 2 forked checkpoint heads for group {group_id:?}, found {:?}",
+                        lineage.head_ids
+                    );
+                }
+                (lineage.head_ids[0].clone(), lineage.head_ids[1].clone())
+            }
+        };
+
+        let cp_a = checkpoints
+            .iter()
+            .find(|c| c.checkpoint_id == ha_id)
+            .ok_or_else(|| anyhow!("head checkpoint {ha_id:?} not found"))?;
+        let cp_b = checkpoints
+            .iter()
+            .find(|c| c.checkpoint_id == hb_id)
+            .ok_or_else(|| anyhow!("head checkpoint {hb_id:?} not found"))?;
+        let lca_id = find_lca(&nodes, &ha_id, &hb_id);
+        let lca_state = match lca_id.as_ref() {
+            Some(lid) => match checkpoints.iter().find(|c| c.checkpoint_id == *lid) {
+                Some(cp_l) => Some(cp_l.parse_state()?),
+                None => None,
+            },
+            None => None,
+        };
+        let state_a = cp_a.parse_state()?;
+        let state_b = cp_b.parse_state()?;
+
+        let reconcile = reconcile_forked_state(lca_state.as_ref(), &state_a, &state_b);
+        let new_term = cp_a.term.max(cp_b.term).saturating_add(1);
+        let snap_index = cp_a.last_index.max(cp_b.last_index).max(1);
+
+        let mut boot_state = reconcile.merged.clone();
+        boot_state.last_applied_index = snap_index;
+
+        self.stop_group_actor(&group_id).await;
+
+        let voter_dids: Vec<String> = voters.iter().map(|(d, _)| d.clone()).collect();
+        let peer_addrs: BTreeMap<String, String> = voters.into_iter().collect();
+        let conf = ConfState::with_voters(voter_dids.clone());
+        let state_json = serde_json::to_string(&boot_state)?;
+        let state_sha256 = sha256_hex(state_json.as_bytes());
+        let checkpoint_id = compute_checkpoint_id(
+            &group_id,
+            lca_id.as_deref(),
+            new_term,
+            snap_index,
+            &voter_dids,
+            &state_sha256,
+        );
+        let checkpoint = StoredCheckpoint {
+            checkpoint_id: checkpoint_id.clone(),
+            parent_id: lca_id.clone(),
+            group_id: group_id.clone(),
+            term: new_term,
+            last_index: snap_index,
+            voters: voter_dids,
+            state_sha256,
+            state_json: state_json.clone(),
+        };
+        anchor_checkpoint_doc(&self.node, &checkpoint).await?;
+
+        let meta = GroupMeta {
+            group_id: group_id.clone(),
+            initial_conf: conf.clone(),
+            peer_addrs,
+            last_checkpoint_id: Some(checkpoint_id),
+        };
+        let hard_state = HardState {
+            current_term: new_term,
+            voted_for: None,
+        };
+        let snapshot = SnapshotData {
+            meta: SnapshotMeta {
+                index: snap_index,
+                term: new_term,
+                conf,
+            },
+            bytes: state_json.into_bytes(),
+        };
+        self.store
+            .reset_group_for_recovery(meta.clone(), hard_state.clone(), snapshot.clone())
+            .await?;
+        let _ = project_coord_state(&self.node, &group_id, &boot_state).await;
+        self.spawn_group_actor(meta, hard_state, Some(snapshot), Vec::new())
+            .await?;
+
+        Ok(RecoveryReconcileReport {
+            group_id,
+            lineage,
+            head_a_id: ha_id,
+            head_b_id: hb_id,
+            lca_id,
+            new_term,
+            checkpoint,
+            reconcile,
+        })
     }
 
     pub async fn coord_state(&self, group_id: &str, linearizable: bool) -> Result<CoordState> {
@@ -940,6 +1314,10 @@ impl GroupActor {
                             let res = self.perform_compaction(0).await;
                             let _ = reply.send(res);
                         }
+                        GroupReq::AnchorCheckpoint { reply } => {
+                            let res = self.anchor_current_checkpoint().await;
+                            let _ = reply.send(res);
+                        }
                         GroupReq::Status { reply } => {
                             let _ = reply.send(self.current_status());
                         }
@@ -1052,7 +1430,44 @@ impl GroupActor {
             .map_err(|e| e.to_string())?;
         self.raft.commit_compaction(snap);
         self.uncompacted_applied = 0;
+        let _ = self.anchor_current_checkpoint().await;
         Ok(snap_idx)
+    }
+
+    async fn anchor_current_checkpoint(&mut self) -> Result<StoredCheckpoint, String> {
+        let state = self.sm.state().clone();
+        let state_json = serde_json::to_string(&state).map_err(|e| e.to_string())?;
+        let state_sha256 = sha256_hex(state_json.as_bytes());
+        let term = self.raft.current_term();
+        let last_index = self.sm.last_applied().min(self.raft.commit_index());
+        let parent_id = self.meta.last_checkpoint_id.clone();
+        let voters: Vec<String> = self.raft.conf().voters.iter().cloned().collect();
+        let checkpoint_id = compute_checkpoint_id(
+            &self.group_id,
+            parent_id.as_deref(),
+            term,
+            last_index,
+            &voters,
+            &state_sha256,
+        );
+        let cp = StoredCheckpoint {
+            checkpoint_id: checkpoint_id.clone(),
+            parent_id,
+            group_id: self.group_id.clone(),
+            term,
+            last_index,
+            voters,
+            state_sha256,
+            state_json,
+        };
+        anchor_checkpoint_doc(&self.node, &cp)
+            .await
+            .map_err(|e| e.to_string())?;
+        if self.meta.last_checkpoint_id.as_deref() != Some(checkpoint_id.as_str()) {
+            self.meta.last_checkpoint_id = Some(checkpoint_id);
+            let _ = self.store.save_group_meta(self.meta.clone()).await;
+        }
+        Ok(cp)
     }
 
     /// Execute actions emitted by `RaftNode`. Returns `false` if durable persistence

@@ -19,5 +19,9 @@ test:
 pack-build:
 	gents config pack build pack --out /tmp/gents.defra_raft-0.1.0.pack
 	gents config pack check pack
+	gents config pack test pack
+
+eval-gents:
+	python3 scripts/eval/run_gents_live_eval.py
 
 verify: lean-check-sorry lean-build tla-check test

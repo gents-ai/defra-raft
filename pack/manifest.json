@@ -4,7 +4,7 @@
   "name": "defra_raft",
   "version": "0.1.0",
   "kind": "documents",
-  "description": "Ad hoc Multi-Raft consensus clusters and linearizable coordination primitives (KV/CAS, fenced leases, durable task queues, swarm barriers, quorum votes) over native DefraDB documents and defra-pinc.",
+  "description": "Ad hoc Multi-Raft consensus clusters, linearizable coordination primitives (KV/CAS, fenced leases, durable task queues, swarm barriers, quorum votes), and DAG-anchored checkpoint recovery over native DefraDB documents and defra-pinc.",
   "authors": ["gents-ai contributors"],
   "dependencies": [],
   "schemas": [
@@ -30,7 +30,8 @@
           "RaftKvView",
           "RaftLeaseView",
           "RaftTaskView",
-          "RaftCommand"
+          "RaftCommand",
+          "RaftCheckpoint"
         ],
         "ops": [
           "query",

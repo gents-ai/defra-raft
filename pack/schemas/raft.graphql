@@ -46,3 +46,14 @@ type RaftCommand {
   status: String
   result_json: String
 }
+
+type RaftCheckpoint {
+  group_id: String
+  checkpoint_id: String
+  parent_checkpoint_id: String
+  term: Int
+  last_index: Int
+  voters_json: String
+  state_sha256: String
+  state_json: String
+}

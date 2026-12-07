@@ -402,6 +402,26 @@ fn normalize_argv_request(req: &Value) -> Result<Value> {
             set_pos(1, "queue");
             "queue_list"
         }
+        ("recovery", "checkpoint") | ("checkpoint", "recovery") | ("anchor", "checkpoint") => {
+            set_pos(0, "group_id");
+            "recovery_checkpoint"
+        }
+        ("recovery", "inspect") | ("inspect", "recovery") => {
+            set_pos(0, "group_id");
+            "recovery_inspect"
+        }
+        ("recovery", "import") | ("import", "checkpoints") => {
+            set_pos(0, "group_id");
+            "recovery_import"
+        }
+        ("recovery", "force") | ("force", "recovery") => {
+            set_pos(0, "group_id");
+            "recovery_force"
+        }
+        ("recovery", "reconcile") | ("reconcile", "recovery") => {
+            set_pos(0, "group_id");
+            "recovery_reconcile"
+        }
         _ => bail!("unknown argv command `{}`", argv.join(" ")),
     };
     out.insert("op".to_owned(), Value::String(op.to_owned()));
@@ -836,6 +856,42 @@ async fn dispatch(host: &Arc<MultiRaftHost>, req: &Value) -> Result<Value> {
                 )
                 .await?;
             Ok(json!({ "index": idx, "output": out }))
+        }
+        "recovery_checkpoint" => {
+            let group_id = req_str(req, "group_id")?;
+            let cp = host.anchor_checkpoint(group_id).await?;
+            Ok(serde_json::to_value(cp)?)
+        }
+        "recovery_inspect" => {
+            let group_id = req_str(req, "group_id")?;
+            let inspection = host.inspect_recovery(group_id).await?;
+            Ok(serde_json::to_value(inspection)?)
+        }
+        "recovery_import" => {
+            let cps_val = req
+                .get("checkpoints")
+                .context("missing array field `checkpoints`")?;
+            let cps: Vec<defra_raft_node::StoredCheckpoint> =
+                serde_json::from_value(cps_val.clone())?;
+            let imported = host.import_checkpoints(&cps).await?;
+            Ok(json!({ "imported": imported }))
+        }
+        "recovery_force" => {
+            let group_id = req_str(req, "group_id")?;
+            let voters = parse_peer_pairs(req, "voters")?;
+            let from_cp = opt_str(req, "from_checkpoint_id");
+            let cp = host.force_recover_group(group_id, voters, from_cp).await?;
+            Ok(serde_json::to_value(cp)?)
+        }
+        "recovery_reconcile" => {
+            let group_id = req_str(req, "group_id")?;
+            let voters = parse_peer_pairs(req, "voters")?;
+            let head_a = opt_str(req, "head_a_id");
+            let head_b = opt_str(req, "head_b_id");
+            let report = host
+                .reconcile_forked_recovery(group_id, voters, head_a, head_b)
+                .await?;
+            Ok(serde_json::to_value(report)?)
         }
         "graphql" => {
             let query = req_str(req, "query")?;

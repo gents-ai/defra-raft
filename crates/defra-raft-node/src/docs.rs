@@ -3,8 +3,9 @@
 //!
 //! Zero `@branchable` collections are used: Raft owns replication and log compaction.
 
-use anyhow::{bail, Result};
-use defra_raft_core::{CoordState, Role, TaskStatus};
+use anyhow::{bail, Context, Result};
+use defra_raft_core::{sha256_hex, CheckpointNode, CoordState, Role, TaskStatus};
+use serde::{Deserialize, Serialize};
 
 use crate::engine::GroupStatus;
 
@@ -56,6 +57,17 @@ type RaftCommand {
   command_json: String
   status: String
   result_json: String
+}
+
+type RaftCheckpoint {
+  group_id: String
+  checkpoint_id: String
+  parent_checkpoint_id: String
+  term: Int
+  last_index: Int
+  voters_json: String
+  state_sha256: String
+  state_json: String
 }
 "#;
 
@@ -145,6 +157,21 @@ type RaftCommand {
   command_json: String
   status: String
   result_json: String
+}
+"#,
+    ),
+    (
+        "RaftCheckpoint",
+        r#"
+type RaftCheckpoint {
+  group_id: String
+  checkpoint_id: String
+  parent_checkpoint_id: String
+  term: Int
+  last_index: Int
+  voters_json: String
+  state_sha256: String
+  state_json: String
 }
 "#,
     ),
@@ -419,4 +446,180 @@ pub async fn project_coord_state(
         }
     }
     Ok(())
+}
+
+/// Content-addressed Raft checkpoint anchored in DefraDB's Merkle-DAG.
+/// Checkpoints are immutable causal vertices (`checkpoint_id -> parent_id`)
+/// that expose exact fork lineage and lowest common ancestors across surviving
+/// peers in the event of catastrophic quorum loss or accidental dual recovery.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredCheckpoint {
+    pub checkpoint_id: String,
+    pub parent_id: Option<String>,
+    pub group_id: String,
+    pub term: u64,
+    pub last_index: u64,
+    pub voters: Vec<String>,
+    pub state_sha256: String,
+    pub state_json: String,
+}
+
+impl StoredCheckpoint {
+    pub fn to_node(&self) -> CheckpointNode {
+        CheckpointNode {
+            checkpoint_id: self.checkpoint_id.clone(),
+            parent_id: self.parent_id.clone(),
+            term: self.term,
+            last_index: self.last_index,
+            state_sha256: self.state_sha256.clone(),
+        }
+    }
+
+    pub fn parse_state(&self) -> Result<CoordState> {
+        let actual = sha256_hex(self.state_json.as_bytes());
+        if actual != self.state_sha256 {
+            bail!(
+                "checkpoint {} sha256 mismatch: expected {}, got {}",
+                self.checkpoint_id,
+                self.state_sha256,
+                actual
+            );
+        }
+        serde_json::from_str(&self.state_json)
+            .with_context(|| format!("decode state_json for checkpoint {}", self.checkpoint_id))
+    }
+}
+
+pub fn compute_checkpoint_id(
+    group_id: &str,
+    parent_id: Option<&str>,
+    term: u64,
+    last_index: u64,
+    voters: &[String],
+    state_sha256: &str,
+) -> String {
+    let mut sorted_voters = voters.to_vec();
+    sorted_voters.sort();
+    let preimage = format!(
+        "{}|{}|{}|{}|{}|{}",
+        group_id,
+        parent_id.unwrap_or(""),
+        term,
+        last_index,
+        sorted_voters.join(","),
+        state_sha256
+    );
+    let digest = sha256_hex(preimage.as_bytes());
+    format!("cp-{}", &digest[..16])
+}
+
+/// Idempotently anchor an immutable `RaftCheckpoint` document into DefraDB.
+pub async fn anchor_checkpoint(node: &defra_node::Node, cp: &StoredCheckpoint) -> Result<()> {
+    let gid = escape_gql(&cp.group_id);
+    let cid = escape_gql(&cp.checkpoint_id);
+    let q = format!(
+        r#"query {{ RaftCheckpoint(filter: {{ group_id: {{ _eq: "{gid}" }}, checkpoint_id: {{ _eq: "{cid}" }} }}) {{ _docID }} }}"#
+    );
+    let existing = node.execute(&q).await;
+    if !existing.has_errors() {
+        let already = existing
+            .data
+            .as_ref()
+            .and_then(|d| d.get("RaftCheckpoint"))
+            .and_then(|v| v.as_array())
+            .is_some_and(|a| !a.is_empty());
+        if already {
+            return Ok(());
+        }
+    }
+    let parent = escape_gql(cp.parent_id.as_deref().unwrap_or(""));
+    let voters_json = escape_gql(&serde_json::to_string(&cp.voters)?);
+    let sha = escape_gql(&cp.state_sha256);
+    let state_json = escape_gql(&cp.state_json);
+    let m = format!(
+        r#"mutation {{ create_RaftCheckpoint(input: {{
+            group_id: "{gid}",
+            checkpoint_id: "{cid}",
+            parent_checkpoint_id: "{parent}",
+            term: {term},
+            last_index: {last_index},
+            voters_json: "{voters_json}",
+            state_sha256: "{sha}",
+            state_json: "{state_json}"
+        }}) {{ _docID }} }}"#,
+        term = cp.term.min(i64::MAX as u64),
+        last_index = cp.last_index.min(i64::MAX as u64),
+    );
+    let res = node.execute(&m).await;
+    if res.has_errors() {
+        bail!("anchor RaftCheckpoint failed: {:?}", res.errors);
+    }
+    Ok(())
+}
+
+/// Read all `RaftCheckpoint` documents for `group_id` from DefraDB (deduped by
+/// `checkpoint_id` and sorted deterministically).
+pub async fn list_checkpoints(
+    node: &defra_node::Node,
+    group_id: &str,
+) -> Result<Vec<StoredCheckpoint>> {
+    let gid = escape_gql(group_id);
+    let q = format!(
+        r#"query {{ RaftCheckpoint(filter: {{ group_id: {{ _eq: "{gid}" }} }}) {{ checkpoint_id parent_checkpoint_id term last_index voters_json state_sha256 state_json }} }}"#
+    );
+    let res = node.execute(&q).await;
+    if res.has_errors() {
+        bail!("query RaftCheckpoint failed: {:?}", res.errors);
+    }
+    let mut by_id: std::collections::BTreeMap<String, StoredCheckpoint> =
+        std::collections::BTreeMap::new();
+    if let Some(rows) = res
+        .data
+        .as_ref()
+        .and_then(|d| d.get("RaftCheckpoint"))
+        .and_then(|v| v.as_array())
+    {
+        for row in rows {
+            let Some(cid) = row.get("checkpoint_id").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let parent_raw = row
+                .get("parent_checkpoint_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let parent_id = if parent_raw.is_empty() {
+                None
+            } else {
+                Some(parent_raw.to_owned())
+            };
+            let term = row.get("term").and_then(|v| v.as_u64()).unwrap_or(0);
+            let last_index = row.get("last_index").and_then(|v| v.as_u64()).unwrap_or(0);
+            let voters: Vec<String> = row
+                .get("voters_json")
+                .and_then(|v| v.as_str())
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_default();
+            let state_sha256 = row
+                .get("state_sha256")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_owned();
+            let state_json = row
+                .get("state_json")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_owned();
+            by_id.entry(cid.to_owned()).or_insert(StoredCheckpoint {
+                checkpoint_id: cid.to_owned(),
+                parent_id,
+                group_id: group_id.to_owned(),
+                term,
+                last_index,
+                voters,
+                state_sha256,
+                state_json,
+            });
+        }
+    }
+    Ok(by_id.into_values().collect())
 }

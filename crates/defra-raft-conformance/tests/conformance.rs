@@ -8,12 +8,12 @@ use defra_raft_conformance::tla::{
 use defra_raft_core::{
     append_decision, apply_barrier_arrive, apply_kv_cas, apply_lock_acquire, apply_lock_release,
     apply_lock_renew, apply_task_ack, apply_task_claim, apply_task_enqueue, apply_task_fail,
-    apply_task_heartbeat, apply_task_nack, compare_log, compute_commit_index, may_advance_commit,
-    may_propose_conf_change, may_serve_read_index, term_action, vote_decision, AppendVerdict,
-    BarrierArrival, BarrierEntry, ConfChangeAction, ConfState, CoordState, DedupEntry,
-    KvCasOutcome, KvEntry, LeaseEntry, LeaseOutcome, LogEntry, LogOrder, LogState, MemberKind, Ord,
-    Role, TaskEntry, TaskOutcome, TaskStatus, TermAction, VoteBallot, VoteGrant, VoteProposal,
-    VoteState,
+    apply_task_heartbeat, apply_task_nack, compare_log, compute_commit_index, inspect_checkpoints,
+    may_advance_commit, may_propose_conf_change, may_serve_read_index, reconcile_forked_state,
+    term_action, vote_decision, AppendVerdict, BarrierArrival, BarrierEntry, CheckpointNode,
+    ConfChangeAction, ConfState, CoordState, DedupEntry, KvCasOutcome, KvEntry, LeaseEntry,
+    LeaseOutcome, LineageKind, LogEntry, LogOrder, LogState, MemberKind, Ord, Role, TaskEntry,
+    TaskOutcome, TaskStatus, TermAction, VoteBallot, VoteGrant, VoteProposal, VoteState,
 };
 
 #[test]
@@ -75,6 +75,8 @@ fn every_emitted_family_has_a_conformance_test() {
         "coordination_sm_task_fail_family",
         "coordination_sm_task_heartbeat_family",
         "coordination_sm_task_nack_family",
+        "defra_raft_recovery_recovery_inspect_checkpoints_family",
+        "defra_raft_recovery_recovery_reconcile_forked_state_family",
     ]
     .into_iter()
     .collect();
@@ -493,6 +495,72 @@ fn coordination_barrier_arrive_conforms_to_lean() {
         BarrierArriveResult {
             released,
             new_state: encode_coord_state(&next),
+        }
+    });
+}
+
+#[test]
+fn recovery_inspect_checkpoints_conforms_to_lean() {
+    use families::defra_raft_recovery_recovery_inspect_checkpoints_family::LineageReport;
+    families::defra_raft_recovery_recovery_inspect_checkpoints_family::replay::<LineageKind>(|i| {
+        let nodes: Vec<CheckpointNode> = i
+            .nodes
+            .iter()
+            .map(|n| CheckpointNode {
+                checkpoint_id: n.checkpoint_id.clone(),
+                parent_id: n.parent_id.clone(),
+                term: n.term,
+                last_index: n.last_index,
+                state_sha256: n.state_sha256.clone(),
+            })
+            .collect();
+        let report = inspect_checkpoints(&nodes);
+        LineageReport {
+            kind: report.kind,
+            head_ids: report.head_ids,
+            lca_id: report.lca_id,
+        }
+    });
+}
+
+#[test]
+fn recovery_reconcile_forked_state_conforms_to_lean() {
+    use families::defra_raft_recovery_recovery_reconcile_forked_state_family::{
+        KvConflict, ReconcileResult, TaskConflict,
+    };
+    families::defra_raft_recovery_recovery_reconcile_forked_state_family::replay::<TaskStatus>(|i| {
+        let lca = i
+            .lca
+            .as_ref()
+            .map(|s| decode_coord_state(&serde_json::to_value(s).unwrap()));
+        let branch_a = decode_coord_state(&serde_json::to_value(&i.branch_a).unwrap());
+        let branch_b = decode_coord_state(&serde_json::to_value(&i.branch_b).unwrap());
+        let res = reconcile_forked_state(lca.as_ref(), &branch_a, &branch_b);
+        ReconcileResult {
+            merged: encode_coord_state(&res.merged),
+            kv_conflicts: res
+                .kv_conflicts
+                .into_iter()
+                .map(|c| KvConflict {
+                    key: c.key,
+                    value_a: c.value_a,
+                    version_a: c.version_a,
+                    value_b: c.value_b,
+                    version_b: c.version_b,
+                })
+                .collect(),
+            task_conflicts: res
+                .task_conflicts
+                .into_iter()
+                .map(|c| TaskConflict {
+                    task_id: c.task_id,
+                    status_a: c.status_a,
+                    result_a: c.result_a,
+                    status_b: c.status_b,
+                    result_b: c.result_b,
+                })
+                .collect(),
+            invalidated_lease_count: res.invalidated_lease_count as u64,
         }
     });
 }

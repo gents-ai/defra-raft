@@ -1,0 +1,59 @@
+{
+  "input": {
+    "argv": ["recovery", "inspect", "swarm-a"],
+    "data_results": {
+      "q1": {
+        "result": {
+          "rows": [
+          {
+            "group_id": "swarm-a",
+            "checkpoint_id": "cp-1",
+            "parent_checkpoint_id": "",
+            "term": 1,
+            "last_index": 10,
+            "voters_json": "[\"did:a\"]",
+            "state_sha256": "sha1"
+          },
+          {
+            "group_id": "swarm-a",
+            "checkpoint_id": "cp-2",
+            "parent_checkpoint_id": "cp-1",
+            "term": 2,
+            "last_index": 20,
+            "voters_json": "[\"did:a\"]",
+            "state_sha256": "sha2"
+          }
+        ]
+        }
+      }
+    }
+  },
+  "expect": {
+    "group_id": "swarm-a",
+    "lineage": {
+      "kind": "linear",
+      "head_ids": ["cp-2"],
+      "lca_id": null
+    },
+    "checkpoints": [
+      {
+        "group_id": "swarm-a",
+        "checkpoint_id": "cp-1",
+        "parent_checkpoint_id": "",
+        "term": 1,
+        "last_index": 10,
+        "voters_json": "[\"did:a\"]",
+        "state_sha256": "sha1"
+      },
+      {
+        "group_id": "swarm-a",
+        "checkpoint_id": "cp-2",
+        "parent_checkpoint_id": "cp-1",
+        "term": 2,
+        "last_index": 20,
+        "voters_json": "[\"did:a\"]",
+        "state_sha256": "sha2"
+      }
+    ]
+  }
+}

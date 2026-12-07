@@ -10,6 +10,7 @@
 //! - Submits commands via Gents deferred `writes` (`op: "insert"`, `fields: {...}`), with
 //!   `principal_did` cryptographically stamped to `caller_did` by the Gents host.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read};
 
 use serde_json::{json, Map, Value};
@@ -62,6 +63,10 @@ fn canonical_action(argv: &[String]) -> (&'static str, &[String]) {
             ("queue_inspect", &argv[2..])
         }
         ("queue", "list") | ("list", "tasks") => ("queue_list", &argv[2..]),
+        ("recovery", "inspect") | ("inspect", "recovery") => ("recovery_inspect", &argv[2..]),
+        ("recovery", "checkpoint") | ("checkpoint", "recovery") | ("anchor", "checkpoint") => {
+            ("recovery_checkpoint", &argv[2..])
+        }
         _ => ("unknown", argv),
     }
 }
@@ -83,9 +88,12 @@ fn data_query(collection: &str, filter: Value, limit: u32, fields: &[&str]) -> V
     })
 }
 
-/// Extract the host's `data_results["q1"]` response, surfacing query errors cleanly
-/// instead of burying `{"error": ...}` inside a normal result field.
-fn query_result(input: &Value, field: &str, single: bool) -> Option<Value> {
+/// Extract `data_results["q1"]` rows from Gents's `RoundResult` envelope
+/// (`{"result": {"rows": [...]}}` or `{"error": ...}`), surfacing errors cleanly.
+fn query_rows_result<F>(input: &Value, f: F) -> Option<Value>
+where
+    F: FnOnce(&[Value]) -> Value,
+{
     let raw = input
         .get("data_results")
         .and_then(Value::as_object)
@@ -93,17 +101,27 @@ fn query_result(input: &Value, field: &str, single: bool) -> Option<Value> {
     if let Some(err) = raw.get("error") {
         return Some(json!({ "error": err }));
     }
-    let rows = raw.get("rows").unwrap_or(raw);
-    if single {
-        let item = rows
-            .as_array()
-            .and_then(|arr| arr.first())
-            .cloned()
-            .unwrap_or_else(|| if rows.is_array() { Value::Null } else { rows.clone() });
-        Some(json!({ field: item }))
-    } else {
-        Some(json!({ field: rows }))
-    }
+    let rows = raw
+        .get("result")
+        .and_then(|r| r.get("rows"))
+        .or_else(|| raw.get("rows"))
+        .and_then(Value::as_array)
+        .or_else(|| raw.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    Some(f(rows))
+}
+
+fn task_row_rank(r: &Value) -> (u8, u64, u64) {
+    let status_rank = match r.get("status").and_then(Value::as_str) {
+        Some("completed") | Some("failed") => 3,
+        Some("claimed") => 2,
+        Some("pending") => 1,
+        _ => 0,
+    };
+    let tok = r.get("fencing_token").and_then(Value::as_u64).unwrap_or(0);
+    let att = r.get("attempts").and_then(Value::as_u64).unwrap_or(0);
+    (status_rank, tok, att)
 }
 
 fn require_nonempty(val: &str, field: &str) -> Result<(), Value> {
@@ -136,7 +154,7 @@ fn handle(input: &Value) -> Value {
     let (action, args) = canonical_action(&argv);
     match action {
         "help" => json!({
-            "answer": "etcdctl-style Raft commands (`{argv, options}`): cluster status, kv get|put|cas|del, lock status|acquire|renew|release, queue enqueue|claim|heartbeat|ack|nack|fail|inspect|list, barrier arrive, vote propose|cast, command status. Verb-first aliases (`enqueue task`, `claim task`, `ack task`, `acquire lock`, `cas kv`, `inspect cluster`) also accepted.",
+            "answer": "etcdctl-style Raft commands (`{argv, options}`): cluster status, recovery inspect|checkpoint, kv get|put|cas|del, lock status|acquire|renew|release, queue enqueue|claim|heartbeat|ack|nack|fail|inspect|list, barrier arrive, vote propose|cast, command status. Verb-first aliases also accepted; actor DID options default to caller_did when omitted.",
             "next_call": { "argv": ["cluster", "status", "<group_id>"] }
         }),
         "cluster_status" => {
@@ -144,13 +162,26 @@ fn handle(input: &Value) -> Value {
             if let Err(err) = require_nonempty(&group_id, "group_id") {
                 return err;
             }
-            if let Some(res) = query_result(input, "status", true) {
+            if let Some(res) = query_rows_result(input, |rows| {
+                let best = rows
+                    .iter()
+                    .max_by_key(|r| {
+                        (
+                            r.get("term").and_then(Value::as_u64).unwrap_or(0),
+                            r.get("commit_index").and_then(Value::as_u64).unwrap_or(0),
+                            r.get("applied_index").and_then(Value::as_u64).unwrap_or(0),
+                        )
+                    })
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                json!({ "status": best })
+            }) {
                 return res;
             }
             data_query(
                 "RaftGroupStatus",
                 json!({ "group_id": { "_eq": group_id } }),
-                1,
+                64,
                 &[
                     "group_id",
                     "self_did",
@@ -170,7 +201,15 @@ fn handle(input: &Value) -> Value {
                 return err;
             }
             let group_id = pos_or_opt(args, 1, &opts, "group_id");
-            if let Some(res) = query_result(input, "command", true) {
+            if let Some(res) = query_rows_result(input, |rows| {
+                let best = rows
+                    .iter()
+                    .find(|r| r.get("status").and_then(Value::as_str) != Some("pending"))
+                    .or_else(|| rows.first())
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                json!({ "command": best })
+            }) {
                 return res;
             }
             let filter = if group_id.is_empty() {
@@ -181,7 +220,7 @@ fn handle(input: &Value) -> Value {
             data_query(
                 "RaftCommand",
                 filter,
-                1,
+                16,
                 &[
                     "group_id",
                     "request_id",
@@ -197,13 +236,20 @@ fn handle(input: &Value) -> Value {
             if let Err(err) = require_nonempty(&group_id, "group_id").and_then(|()| require_nonempty(&key, "key")) {
                 return err;
             }
-            if let Some(res) = query_result(input, "entry", true) {
+            if let Some(res) = query_rows_result(input, |rows| {
+                let best = rows
+                    .iter()
+                    .max_by_key(|r| r.get("version").and_then(Value::as_u64).unwrap_or(0))
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                json!({ "entry": best })
+            }) {
                 return res;
             }
             data_query(
                 "RaftKvView",
                 json!({ "group_id": { "_eq": group_id }, "key": { "_eq": key } }),
-                1,
+                64,
                 &["group_id", "key", "value", "version"],
             )
         }
@@ -213,13 +259,37 @@ fn handle(input: &Value) -> Value {
             if let Err(err) = require_nonempty(&group_id, "group_id").and_then(|()| require_nonempty(&name, "name")) {
                 return err;
             }
-            if let Some(res) = query_result(input, "lease", true) {
+            if let Some(res) = query_rows_result(input, |rows| {
+                let best = rows
+                    .iter()
+                    .max_by_key(|r| {
+                        (
+                            r.get("fencing_token").and_then(Value::as_u64).unwrap_or(0),
+                            r.get("expires_at_tick").and_then(Value::as_u64).unwrap_or(0),
+                            usize::from(
+                                r.get("holder_did")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .is_empty(),
+                            ),
+                        )
+                    })
+                    .filter(|r| {
+                        !r.get("holder_did")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .is_empty()
+                    })
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                json!({ "lease": best })
+            }) {
                 return res;
             }
             data_query(
                 "RaftLeaseView",
                 json!({ "group_id": { "_eq": group_id }, "name": { "_eq": name } }),
-                1,
+                64,
                 &[
                     "group_id",
                     "name",
@@ -235,13 +305,20 @@ fn handle(input: &Value) -> Value {
             if let Err(err) = require_nonempty(&group_id, "group_id").and_then(|()| require_nonempty(&task_id, "task_id")) {
                 return err;
             }
-            if let Some(res) = query_result(input, "task", true) {
+            if let Some(res) = query_rows_result(input, |rows| {
+                let best = rows
+                    .iter()
+                    .max_by_key(|r| task_row_rank(r))
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                json!({ "task": best })
+            }) {
                 return res;
             }
             data_query(
                 "RaftTaskView",
                 json!({ "group_id": { "_eq": group_id }, "task_id": { "_eq": task_id } }),
-                1,
+                64,
                 &[
                     "group_id",
                     "task_id",
@@ -262,13 +339,28 @@ fn handle(input: &Value) -> Value {
                 return err;
             }
             let queue = pos_or_opt(args, 1, &opts, "queue");
-            if let Some(res) = query_result(input, "tasks", false) {
+            if let Some(res) = query_rows_result(input, |rows| {
+                let mut best_by_id: BTreeMap<String, Value> = BTreeMap::new();
+                for r in rows {
+                    let Some(tid) = r.get("task_id").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let replace = best_by_id
+                        .get(tid)
+                        .is_none_or(|cur| task_row_rank(r) >= task_row_rank(cur));
+                    if replace {
+                        best_by_id.insert(tid.to_owned(), r.clone());
+                    }
+                }
+                let tasks: Vec<Value> = best_by_id.into_values().collect();
+                json!({ "tasks": tasks })
+            }) {
                 return res;
             }
             let limit = opts
                 .get("limit")
                 .and_then(Value::as_u64)
-                .map_or(100u32, |v| v.clamp(1, 256) as u32);
+                .map_or(256u32, |v| v.clamp(1, 256) as u32);
             let filter = if queue.is_empty() {
                 json!({ "group_id": { "_eq": group_id } })
             } else {
@@ -536,6 +628,35 @@ fn handle(input: &Value) -> Value {
                 }),
             )
         }
+        "recovery_inspect" => {
+            let group_id = pos_or_opt(args, 0, &opts, "group_id");
+            if let Err(err) = require_nonempty(&group_id, "group_id") {
+                return err;
+            }
+            if let Some(res) = query_rows_result(input, |rows| {
+                analyze_checkpoint_rows(&group_id, rows)
+            }) {
+                return res;
+            }
+            data_query(
+                "RaftCheckpoint",
+                json!({ "group_id": { "_eq": group_id } }),
+                256,
+                &[
+                    "group_id",
+                    "checkpoint_id",
+                    "parent_checkpoint_id",
+                    "term",
+                    "last_index",
+                    "voters_json",
+                    "state_sha256",
+                ],
+            )
+        }
+        "recovery_checkpoint" => {
+            let group_id = pos_or_opt(args, 0, &opts, "group_id");
+            submit_command(&group_id, &opts, json!({ "op": "recovery_checkpoint" }))
+        }
         _ => json!({
             "error": format!("unknown raft command `{}`", argv.join(" ")),
             "next_call": { "argv": ["help"] }
@@ -588,4 +709,75 @@ fn opt_str(opts: &Map<String, Value>, field: &str) -> String {
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_owned()
+}
+
+fn analyze_checkpoint_rows(group_id: &str, rows: &[Value]) -> Value {
+    let mut parents: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let mut checkpoints: Vec<Value> = Vec::new();
+    for row in rows {
+        let Some(cid) = row.get("checkpoint_id").and_then(Value::as_str) else {
+            continue;
+        };
+        if parents.contains_key(cid) {
+            continue;
+        }
+        let parent = row
+            .get("parent_checkpoint_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        parents.insert(cid.to_owned(), parent);
+        checkpoints.push(row.clone());
+    }
+    let referenced: BTreeSet<String> = parents.values().filter_map(Clone::clone).collect();
+    let heads: Vec<String> = parents
+        .keys()
+        .filter(|id| !referenced.contains(*id))
+        .cloned()
+        .collect();
+
+    let ancestors_of = |start: &str| -> Vec<String> {
+        let mut out = Vec::new();
+        let mut visited = BTreeSet::new();
+        let mut cur = start.to_owned();
+        let mut fuel = parents.len() + 1;
+        while fuel > 0 {
+            fuel -= 1;
+            if !visited.insert(cur.clone()) {
+                break;
+            }
+            out.push(cur.clone());
+            match parents.get(&cur).and_then(Clone::clone) {
+                Some(p) => cur = p,
+                None => break,
+            }
+        }
+        out
+    };
+
+    let (kind, head_ids, lca_id) = match heads.as_slice() {
+        [] => {
+            if parents.is_empty() {
+                ("empty", Vec::new(), None)
+            } else {
+                ("forked", parents.keys().cloned().collect(), None)
+            }
+        }
+        [single] => ("linear", vec![single.clone()], None),
+        [h1, h2, ..] => {
+            let anc_b: BTreeSet<String> = ancestors_of(h2).into_iter().collect();
+            let lca = ancestors_of(h1).into_iter().find(|id| anc_b.contains(id));
+            ("forked", heads.clone(), lca)
+        }
+    };
+
+    json!({
+        "group_id": group_id,
+        "lineage": {
+            "kind": kind,
+            "head_ids": head_ids,
+            "lca_id": lca_id
+        },
+        "checkpoints": checkpoints
+    })
 }

@@ -1,0 +1,28 @@
+{
+  "input": {
+    "argv": ["kv", "cas", "swarm-a", "release", "v1"],
+    "options": {
+      "request_id": "cas-1",
+      "expected_version": 0
+    }
+  },
+  "expect": {
+    "answer": "Submitted `kv_cas` (`cas-1`) to Raft group `swarm-a`.",
+    "next_call": {
+      "argv": ["command", "status", "cas-1", "swarm-a"]
+    },
+    "writes": [
+      {
+        "op": "insert",
+        "collection": "RaftCommand",
+        "fields": {
+          "group_id": "swarm-a",
+          "request_id": "cas-1",
+          "command_json": "{\"expected_version\":0,\"key\":\"release\",\"op\":\"kv_cas\",\"value\":\"v1\"}",
+          "status": "pending",
+          "result_json": ""
+        }
+      }
+    ]
+  }
+}

@@ -5,6 +5,7 @@
 pub mod decisions;
 pub mod log;
 pub mod node;
+pub mod recovery;
 pub mod state_machine;
 
 pub use decisions::{
@@ -18,6 +19,10 @@ pub use node::{
     RaftMessage, RaftNode, SnapshotData, SnapshotMeta, DEFAULT_MAX_APPEND_BYTES,
     DEFAULT_MAX_ENTRIES_PER_APPEND, DEFAULT_SNAPSHOT_CHUNK_BYTES, MAX_COMMAND_BYTES,
     MAX_SNAPSHOT_CHUNK_BYTES, MAX_SNAPSHOT_REASSEMBLY_BYTES,
+};
+pub use recovery::{
+    ancestors, dag_head_ids, find_lca, inspect_checkpoints, reconcile_forked_state, CheckpointNode,
+    KvConflict, LineageKind, LineageReport, ReconcileResult, TaskConflict,
 };
 pub use state_machine::{
     advance_clock, apply_barrier_arrive, apply_kv_cas, apply_lock_acquire, apply_lock_release,

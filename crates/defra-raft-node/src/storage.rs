@@ -33,6 +33,10 @@ pub struct GroupMeta {
     /// Mutable DID -> PINC peer address directory (`<peer_id>@<ip>:<port>`).
     /// Updating an entry allows live IP/host mobility with zero Raft reconfig.
     pub peer_addrs: BTreeMap<String, String>,
+    /// Most recent DefraDB Merkle-DAG checkpoint anchored for this group,
+    /// forming the causal `parent_checkpoint_id` chain for quorum-loss recovery.
+    #[serde(default)]
+    pub last_checkpoint_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -233,6 +237,53 @@ impl RegolithRaftStore {
             let mut to_delete = Vec::new();
             {
                 let mut iter = txn.iterator(opts).await?;
+                while let Some(pair) = iter.next().await? {
+                    to_delete.push(pair.key.to_vec());
+                }
+                iter.close().await?;
+            }
+            for key in to_delete {
+                txn.delete(&key).await?;
+            }
+            txn.commit().await?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Atomically replace a group's durable metadata, hard state, and snapshot
+    /// while clearing all obsolete log entries (used by explicit quorum-loss
+    /// force-recovery and DAG-guided fork reconciliation).
+    pub async fn reset_group_for_recovery(
+        &self,
+        meta: GroupMeta,
+        hard_state: HardState,
+        snapshot: SnapshotData,
+    ) -> Result<(), StorageError> {
+        if meta.group_id.is_empty() {
+            return Err(StorageError::EmptyGroupId);
+        }
+        let group_id = meta.group_id.clone();
+        let meta_key = Self::meta_key(&group_id);
+        let meta_val = serde_json::to_vec(&meta)?;
+        let hs_key = Self::hard_state_key(&group_id);
+        let hs_val = serde_json::to_vec(&hard_state)?;
+        let snap_meta_key = Self::snapshot_meta_key(&group_id);
+        let snap_bytes_key = Self::snapshot_bytes_key(&group_id);
+        let legacy_snap_key = Self::snapshot_key(&group_id);
+        let snap_meta_val = serde_json::to_vec(&snapshot.meta)?;
+        let snap_raw = snapshot.bytes;
+        self.run_on_pool(move |store| async move {
+            let mut txn = store.new_txn(false).await?;
+            txn.set(&meta_key, &meta_val).await?;
+            txn.set(&hs_key, &hs_val).await?;
+            txn.set(&snap_meta_key, &snap_meta_val).await?;
+            txn.set(&snap_bytes_key, &snap_raw).await?;
+            let _ = txn.delete(&legacy_snap_key).await;
+            let prefix = Self::log_prefix(&group_id);
+            let mut to_delete = Vec::new();
+            {
+                let mut iter = txn.iterator(IterOptions::new().with_prefix(prefix)).await?;
                 while let Some(pair) = iter.next().await? {
                     to_delete.push(pair.key.to_vec());
                 }
