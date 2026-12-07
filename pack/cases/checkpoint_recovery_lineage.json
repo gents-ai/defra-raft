@@ -1,0 +1,49 @@
+{
+  "case_id": "raft-checkpoint-and-tuning",
+  "split": "validation",
+  "reducer": "all",
+  "stages": [
+    {
+      "stage_id": "tune_and_checkpoint",
+      "prompt": "Using the raft tool, create group `eval-ops` (`req-create-ops`), tune `heartbeat_interval_ticks` to 2 and `snapshot_threshold_entries` to 64 (`req-tune-1`), anchor a DAG checkpoint (`req-cp-1`), and inspect recovery lineage.",
+      "deadline_secs": 120,
+      "settle": true,
+      "capture": [
+        {
+          "kind": "documents",
+          "name": "config",
+          "collection": "RaftGroupConfig",
+          "filter": { "group_id": { "_eq": "eval-ops" } },
+          "fields": ["group_id", "heartbeat_interval_ticks", "snapshot_threshold_entries"]
+        },
+        {
+          "kind": "documents",
+          "name": "checkpoints",
+          "collection": "RaftCheckpoint",
+          "filter": { "group_id": { "_eq": "eval-ops" } },
+          "fields": ["group_id", "checkpoint_id", "state_sha256"]
+        }
+      ],
+      "checks": [
+        {
+          "check": "captured_fields_match",
+          "params": {
+            "name": "config",
+            "expect": [
+              { "field": "heartbeat_interval_ticks", "equals": 2 },
+              { "field": "snapshot_threshold_entries", "equals": 64 }
+            ]
+          },
+          "tier": "acceptance",
+          "weight": 1
+        },
+        {
+          "check": "captured_rows_count",
+          "params": { "name": "checkpoints", "min": 1 },
+          "tier": "acceptance",
+          "weight": 2
+        }
+      ]
+    }
+  ]
+}

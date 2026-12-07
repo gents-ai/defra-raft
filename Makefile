@@ -1,4 +1,4 @@
-.PHONY: lean-build lean-check-sorry lean-regen tla-check test pack-build verify
+.PHONY: lean-build lean-check-sorry lean-regen tla-check test actor-build pack-build verify
 
 lean-build:
 	cd proofs/lean && lake build
@@ -13,18 +13,23 @@ tla-check:
 	python3 proofs/tla/scripts/tla_check.py check-headers
 	python3 proofs/tla/scripts/tla_check.py run --all
 
+actor-build:
+	cargo build --manifest-path pack/plugins/raft_actor/Cargo.toml --target wasm32-wasip1 --release
+	@STAGE=$$(mktemp -d) && \
+		cp pack/plugins/raft_actor/afb.toml pack/plugins/raft_actor/manifold.json "$$STAGE/" && \
+		mkdir -p "$$STAGE/source" "$$STAGE/precompiled/wasm32-wasip1" && \
+		cp pack/plugins/raft_actor/source/*.rs "$$STAGE/source/" && \
+		cp pack/plugins/raft_actor/target/wasm32-wasip1/release/raft_actor.wasm "$$STAGE/precompiled/wasm32-wasip1/main.wasm" && \
+		(cd "$$STAGE" && COPYFILE_DISABLE=1 tar -cf - afb.toml manifold.json precompiled/wasm32-wasip1/main.wasm source/main.rs source/host.rs source/store.rs source/groups.rs) | zstd -q -f -o pack/plugins/raft_actor.afb && \
+		rm -rf "$$STAGE"
+
 test:
 	RUST_MIN_STACK=16777216 cargo test --workspace
+	cargo test --manifest-path pack/plugins/raft_actor/Cargo.toml
 
-pack-build:
+pack-build: actor-build
 	gents config pack build pack --out /tmp/gents.defra_raft-0.1.0.pack
 	gents config pack check pack
 	gents config pack test pack
 
-eval-gents:
-	python3 scripts/eval/run_gents_live_eval.py
-
-eval-ui:
-	python3 scripts/eval/visualizer.py --port 8787 --sandbox
-
-verify: lean-check-sorry lean-build tla-check test
+verify: lean-check-sorry lean-build tla-check test actor-build

@@ -1,0 +1,990 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine as _;
+use defra_raft_core::{
+    advance_clock, sha256_hex, ConfChangeAction, ConfState, CoordCommand, CoordState,
+    CoordinationStateMachine, EntryPayload, GroupTuning, HardState, MemberKind, ProposeError,
+    RaftAction, RaftConfig, RaftMessage, RaftNode, ReplicatedCommand, Role, StateMachine,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::host::{HostClient, KvWriteOp};
+use crate::store::{
+    anchor_checkpoint, announce_self_peer, load_all_groups, load_known_peers, persist_entries_ops,
+    persist_snapshot_ops, project_coord_state, project_group_status, put_hard_state_op,
+    put_meta_op, update_command_doc, GroupMeta, GroupStatusSnapshot, LoadedGroup,
+};
+
+pub const RAFT_RPC_PROTOCOL: &str = "raft/rpc/1";
+const BULK_THRESHOLD_BYTES: usize = 48 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RaftEnvelope {
+    pub group_id: String,
+    pub from_did: String,
+    pub to_did: String,
+    pub msg: RaftMessage,
+}
+
+struct Rng64(u64);
+
+impl Rng64 {
+    fn from_seed_str(seed: &str) -> Self {
+        let hex = sha256_hex(seed.as_bytes());
+        let v = u64::from_str_radix(&hex[..16], 16).unwrap_or(0x9e37_79b9_7f4a_7c15);
+        Self(v.max(1))
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    fn range_inclusive(&mut self, lo: u64, hi: u64) -> u64 {
+        if hi <= lo {
+            return lo;
+        }
+        let span = hi - lo + 1;
+        lo + (self.next_u64() % span)
+    }
+}
+
+struct GroupRuntime {
+    meta: GroupMeta,
+    raft: RaftNode,
+    sm: CoordinationStateMachine,
+    active_tuning: GroupTuning,
+    last_stamped_tick: u64,
+    uncompacted_applied: u64,
+    pending_cmd_docs: BTreeMap<(u64, u64), String>,
+    pending_conf_docs: BTreeMap<(u64, u64), String>,
+    in_flight_doc_ids: BTreeSet<String>,
+    halted: bool,
+}
+
+impl GroupRuntime {
+    fn status_snapshot(&self) -> GroupStatusSnapshot {
+        GroupStatusSnapshot {
+            group_id: self.meta.group_id.clone(),
+            self_did: self.raft.self_did().to_owned(),
+            role: self.raft.role(),
+            term: self.raft.current_term(),
+            leader_did: self.raft.leader_did().map(str::to_owned),
+            commit_index: self.raft.commit_index(),
+            applied_index: self.sm.last_applied(),
+            voters: self.raft.conf().voters.clone(),
+            learners: self.raft.conf().learners.clone(),
+        }
+    }
+
+    fn is_authorized_rpc(&self, did: &str, msg: &RaftMessage) -> bool {
+        let election_or_transfer = matches!(
+            msg,
+            RaftMessage::PreVoteReq(_)
+                | RaftMessage::RequestVoteReq(_)
+                | RaftMessage::TimeoutNow { .. }
+        );
+        match self.raft.conf().member_kind(did) {
+            MemberKind::Voter => true,
+            MemberKind::Learner => !election_or_transfer,
+            MemberKind::Absent => {
+                self.raft.conf().member_kind(self.raft.self_did()) == MemberKind::Absent
+                    && self.meta.peer_addrs.contains_key(did)
+            }
+        }
+    }
+
+    fn stamp_leader_tick(&mut self, cmd: &CoordCommand, now_ms: u64) -> Option<u64> {
+        let explicit = cmd.now_tick()?;
+        let raw = if explicit > 0 { explicit } else { now_ms.max(1) };
+        let floor = self.sm.state().clock_tick.max(self.last_stamped_tick);
+        let stamped = advance_clock(floor, raw);
+        self.last_stamped_tick = stamped;
+        Some(stamped)
+    }
+
+    fn from_loaded(self_did: &str, loaded: LoadedGroup, rng: &mut Rng64) -> Self {
+        let mut sm = CoordinationStateMachine::new();
+        if let Some(snap) = &loaded.snapshot {
+            if let Ok(coord) = serde_json::from_slice::<CoordState>(&snap.bytes) {
+                if coord.last_applied_index == snap.meta.index {
+                    sm.restore(coord);
+                }
+            }
+        }
+        let tuning = sm.state().tuning.clone();
+        let mut cfg = RaftConfig::new(self_did);
+        cfg.election_timeout_ticks =
+            rng.range_inclusive(tuning.election_timeout_min_ticks, tuning.election_timeout_max_ticks);
+        cfg.heartbeat_interval_ticks = tuning.heartbeat_interval_ticks;
+        cfg.max_entries_per_append = tuning.max_entries_per_append as usize;
+        cfg.max_append_bytes = tuning.max_append_bytes as usize;
+        cfg.snapshot_chunk_bytes = tuning.snapshot_chunk_bytes as usize;
+        let raft = RaftNode::new(
+            cfg,
+            loaded.hard_state,
+            loaded.snapshot,
+            loaded.entries,
+            loaded.meta.initial_conf.clone(),
+        );
+        let last_stamped_tick = sm.state().clock_tick;
+        Self {
+            meta: loaded.meta,
+            raft,
+            sm,
+            active_tuning: tuning,
+            last_stamped_tick,
+            uncompacted_applied: 0,
+            pending_cmd_docs: BTreeMap::new(),
+            pending_conf_docs: BTreeMap::new(),
+            in_flight_doc_ids: BTreeSet::new(),
+            halted: false,
+        }
+    }
+}
+
+pub struct MultiRaftActor {
+    self_did: String,
+    known_peers: BTreeMap<String, String>,
+    groups: BTreeMap<String, GroupRuntime>,
+    rng: Rng64,
+    last_now_ms: u64,
+}
+
+impl MultiRaftActor {
+    pub fn boot<H>(host: &mut H) -> Result<Self, String>
+    where
+        H: HostClient,
+    {
+        let info = host.node_info()?;
+        let self_did = info.self_did;
+        let p2p_addr = info.listen_addrs.first().cloned().unwrap_or_default();
+        announce_self_peer(host, &self_did, &p2p_addr);
+
+        let mut known_peers = load_known_peers(host);
+        if !self_did.is_empty() && !p2p_addr.is_empty() {
+            known_peers.insert(self_did.clone(), p2p_addr);
+        }
+
+        let mut rng = Rng64::from_seed_str(&self_did);
+        let mut groups = BTreeMap::new();
+        for loaded in load_all_groups(host)? {
+            let gid = loaded.meta.group_id.clone();
+            let mut rt = GroupRuntime::from_loaded(&self_did, loaded, &mut rng);
+            for (did, addr) in &known_peers {
+                rt.meta
+                    .peer_addrs
+                    .entry(did.clone())
+                    .or_insert_with(|| addr.clone());
+            }
+            project_group_status(host, &rt.status_snapshot());
+            project_coord_state(host, &gid, rt.sm.state());
+            groups.insert(gid, rt);
+        }
+
+        let mut actor = Self {
+            self_did,
+            known_peers,
+            groups,
+            rng,
+            last_now_ms: 1,
+        };
+        actor.scan_pending_commands(host);
+        Ok(actor)
+    }
+
+    pub fn min_tick_ms(&self) -> u64 {
+        self.groups
+            .values()
+            .filter(|g| !g.halted)
+            .map(|g| g.active_tuning.tick_ms)
+            .min()
+            .unwrap_or(50)
+            .clamp(10, 5_000)
+    }
+
+    pub fn on_tick<H>(&mut self, host: &mut H, now_ms: u64)
+    where
+        H: HostClient,
+    {
+        self.last_now_ms = self.last_now_ms.max(now_ms);
+        let group_ids: Vec<String> = self.groups.keys().cloned().collect();
+        for gid in group_ids {
+            let actions = match self.groups.get_mut(&gid) {
+                Some(g) if !g.halted => g.raft.tick(),
+                _ => continue,
+            };
+            self.execute_actions(host, &gid, actions);
+        }
+        self.scan_pending_commands(host);
+    }
+
+    pub fn on_collection_changed<H>(&mut self, host: &mut H, collection: &str)
+    where
+        H: HostClient,
+    {
+        if collection == "RaftPeer" {
+            self.refresh_peers(host);
+        }
+        if collection == "RaftCommand" {
+            self.scan_pending_commands(host);
+        }
+    }
+
+    pub fn on_p2p<H>(
+        &mut self,
+        host: &mut H,
+        protocol: &str,
+        peer_id: &str,
+        verified_from_did: &str,
+        payload_b64: &str,
+    ) where
+        H: HostClient,
+    {
+        if protocol != RAFT_RPC_PROTOCOL {
+            return;
+        }
+        let Ok(raw) = B64.decode(payload_b64) else {
+            return;
+        };
+        let Ok(env) = serde_json::from_slice::<RaftEnvelope>(&raw) else {
+            return;
+        };
+        // Anti-spoofing: both envelope.from_did and inner RaftMessage::sender_did
+        // must match the cryptographically verified P2P sender DID.
+        if env.from_did != verified_from_did || env.msg.sender_did() != verified_from_did {
+            return;
+        }
+        if !self.self_did.is_empty() && env.to_did != self.self_did {
+            return;
+        }
+
+        let actions = {
+            let Some(g) = self.groups.get_mut(&env.group_id) else {
+                return;
+            };
+            if g.halted || !g.is_authorized_rpc(verified_from_did, &env.msg) {
+                return;
+            }
+            if !peer_id.is_empty() {
+                g.meta
+                    .peer_addrs
+                    .entry(verified_from_did.to_owned())
+                    .or_insert_with(|| peer_id.to_owned());
+            }
+            g.raft.step_message_with_validator(env.msg, |snap| {
+                serde_json::from_slice::<CoordState>(&snap.bytes)
+                    .is_ok_and(|c| c.last_applied_index == snap.meta.index)
+            })
+        };
+        self.execute_actions(host, &env.group_id, actions);
+    }
+
+    fn refresh_peers<H>(&mut self, host: &mut H)
+    where
+        H: HostClient,
+    {
+        let fresh = load_known_peers(host);
+        for (did, addr) in fresh {
+            self.known_peers.insert(did.clone(), addr.clone());
+            for g in self.groups.values_mut() {
+                if g.meta.peer_addrs.get(&did).map(String::as_str) != Some(addr.as_str()) {
+                    g.meta.peer_addrs.insert(did.clone(), addr.clone());
+                    if let Ok(op) = put_meta_op(&g.meta) {
+                        let _ = host.kv_batch(vec![op]);
+                    }
+                }
+            }
+        }
+    }
+
+    fn scan_pending_commands<H>(&mut self, host: &mut H)
+    where
+        H: HostClient,
+    {
+        let Ok(rows) = host.doc_query(
+            "RaftCommand",
+            &["_docID", "group_id", "request_id", "principal_did", "command_json"],
+            Some(json!({ "status": { "_eq": "pending" } })),
+            Some(64),
+        ) else {
+            return;
+        };
+        for row in rows {
+            let (Some(doc_id), Some(group_id), Some(cmd_json)) = (
+                row.get("_docID").and_then(Value::as_str),
+                row.get("group_id").and_then(Value::as_str),
+                row.get("command_json").and_then(Value::as_str),
+            ) else {
+                continue;
+            };
+            if self
+                .groups
+                .get(group_id)
+                .is_some_and(|g| g.in_flight_doc_ids.contains(doc_id))
+            {
+                continue;
+            }
+            let request_id = row
+                .get("request_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let principal = row
+                .get("principal_did")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            self.handle_command_doc(host, doc_id, group_id, request_id, principal, cmd_json);
+        }
+    }
+
+    fn handle_command_doc<H>(
+        &mut self,
+        host: &mut H,
+        doc_id: &str,
+        group_id: &str,
+        request_id: Option<String>,
+        principal: &str,
+        cmd_json: &str,
+    ) where
+        H: HostClient,
+    {
+        let parsed: Value = match serde_json::from_str(cmd_json) {
+            Ok(v) => v,
+            Err(e) => {
+                update_command_doc(host, doc_id, "error", &json!({ "error": format!("invalid command_json: {e}") }));
+                return;
+            }
+        };
+        match parsed.get("op").and_then(Value::as_str) {
+            Some("cluster_create") => {
+                match self.handle_cluster_create(host, group_id, &parsed) {
+                    Ok(res) => update_command_doc(host, doc_id, "committed", &res),
+                    Err(err) => update_command_doc(host, doc_id, "error", &json!({ "error": err })),
+                }
+            }
+            Some("recovery_checkpoint") => {
+                match self.anchor_group_checkpoint(host, group_id) {
+                    Ok(res) => update_command_doc(host, doc_id, "committed", &res),
+                    Err(err) => update_command_doc(host, doc_id, "error", &json!({ "error": err })),
+                }
+            }
+            Some("conf_change") => {
+                self.handle_conf_change_doc(host, doc_id, group_id, &parsed);
+            }
+            Some("transfer_leader") => {
+                let target = parsed
+                    .get("target_did")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let res = self
+                    .groups
+                    .get_mut(group_id)
+                    .ok_or_else(|| format!("unknown raft group `{group_id}`"))
+                    .and_then(|g| g.raft.transfer_leader(target).map_err(|e| e.to_string()));
+                match res {
+                    Ok(actions) => {
+                        self.execute_actions(host, group_id, actions);
+                        update_command_doc(host, doc_id, "committed", &json!({ "transferred_to": target }));
+                    }
+                    Err(err) => update_command_doc(host, doc_id, "error", &json!({ "error": err })),
+                }
+            }
+            Some("group_tune") => {
+                let Some(g) = self.groups.get(group_id) else {
+                    update_command_doc(host, doc_id, "error", &json!({ "error": format!("unknown raft group `{group_id}`") }));
+                    return;
+                };
+                let mut tuning = g.sm.state().tuning.clone();
+                if let Some(v) = parsed.get("tick_ms").and_then(Value::as_u64) { tuning.tick_ms = v; }
+                if let Some(v) = parsed.get("election_timeout_min_ticks").and_then(Value::as_u64) { tuning.election_timeout_min_ticks = v; }
+                if let Some(v) = parsed.get("election_timeout_max_ticks").and_then(Value::as_u64) { tuning.election_timeout_max_ticks = v; }
+                if let Some(v) = parsed.get("heartbeat_interval_ticks").and_then(Value::as_u64) { tuning.heartbeat_interval_ticks = v; }
+                if let Some(v) = parsed.get("snapshot_threshold_entries").and_then(Value::as_u64) { tuning.snapshot_threshold_entries = v; }
+                if let Some(v) = parsed.get("max_entries_per_append").and_then(Value::as_u64) { tuning.max_entries_per_append = v; }
+                if let Some(v) = parsed.get("max_append_bytes").and_then(Value::as_u64) { tuning.max_append_bytes = v; }
+                if let Some(v) = parsed.get("snapshot_chunk_bytes").and_then(Value::as_u64) { tuning.snapshot_chunk_bytes = v; }
+                self.propose_coord_doc(
+                    host,
+                    doc_id,
+                    group_id,
+                    request_id,
+                    Some(principal.to_owned()),
+                    CoordCommand::GroupTune { tuning },
+                );
+            }
+            _ => {
+                let mut cmd: CoordCommand = match serde_json::from_value(parsed) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        update_command_doc(host, doc_id, "error", &json!({ "error": format!("invalid command_json: {e}") }));
+                        return;
+                    }
+                };
+                if !principal.is_empty() {
+                    if let Some(actor) = cmd.actor_did_mut().filter(|a| a.is_empty()) {
+                        *actor = principal.to_owned();
+                    }
+                }
+                self.propose_coord_doc(host, doc_id, group_id, request_id, Some(principal.to_owned()), cmd);
+            }
+        }
+    }
+
+    fn handle_cluster_create<H>(
+        &mut self,
+        host: &mut H,
+        group_id: &str,
+        parsed: &Value,
+    ) -> Result<Value, String>
+    where
+        H: HostClient,
+    {
+        if group_id.is_empty() {
+            return Err("group_id must be non-empty".into());
+        }
+        if self.groups.contains_key(group_id) {
+            let st = self.groups[group_id].status_snapshot();
+            return Ok(json!({ "group_id": group_id, "voters": st.voters, "already_exists": true }));
+        }
+        self.refresh_peers(host);
+        let mut voters: Vec<String> = parsed
+            .get("voters")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if voters.is_empty() {
+            voters = self.known_peers.keys().cloned().collect();
+        }
+        if voters.is_empty() && !self.self_did.is_empty() {
+            voters.push(self.self_did.clone());
+        }
+        voters.sort();
+        voters.dedup();
+
+        let mut peer_addrs = self.known_peers.clone();
+        if let Some(map) = parsed.get("peer_addrs").and_then(Value::as_object) {
+            for (k, v) in map {
+                if let Some(addr) = v.as_str() {
+                    peer_addrs.insert(k.clone(), addr.to_owned());
+                }
+            }
+        }
+        let conf = ConfState::with_voters(voters.clone());
+        let meta = GroupMeta {
+            group_id: group_id.to_owned(),
+            initial_conf: conf,
+            peer_addrs,
+            last_checkpoint_id: None,
+        };
+        let op = put_meta_op(&meta)?;
+        host.kv_batch(vec![op])?;
+
+        let loaded = LoadedGroup {
+            meta,
+            hard_state: HardState::default(),
+            snapshot: None,
+            entries: Vec::new(),
+        };
+        let rt = GroupRuntime::from_loaded(&self.self_did, loaded, &mut self.rng);
+        project_group_status(host, &rt.status_snapshot());
+        project_coord_state(host, group_id, rt.sm.state());
+        self.groups.insert(group_id.to_owned(), rt);
+        Ok(json!({ "group_id": group_id, "voters": voters }))
+    }
+
+    fn handle_conf_change_doc<H>(
+        &mut self,
+        host: &mut H,
+        doc_id: &str,
+        group_id: &str,
+        parsed: &Value,
+    ) where
+        H: HostClient,
+    {
+        let action: ConfChangeAction = match parsed
+            .get("action")
+            .cloned()
+            .and_then(|v| serde_json::from_value(v).ok())
+        {
+            Some(a) => a,
+            None => {
+                update_command_doc(host, doc_id, "error", &json!({ "error": "invalid conf_change action" }));
+                return;
+            }
+        };
+        let target_did = parsed
+            .get("target_did")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let target_addr = parsed
+            .get("target_addr")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+
+        let result = {
+            let Some(g) = self.groups.get_mut(group_id) else {
+                update_command_doc(host, doc_id, "error", &json!({ "error": format!("unknown raft group `{group_id}`") }));
+                return;
+            };
+            let term = g.raft.current_term();
+            match g
+                .raft
+                .propose_conf_change_with_addr(action, target_did.clone(), target_addr.clone())
+            {
+                Ok((idx, actions)) => {
+                    if let Some(addr) = target_addr {
+                        g.meta.peer_addrs.insert(target_did, addr);
+                        if let Ok(op) = put_meta_op(&g.meta) {
+                            let _ = host.kv_batch(vec![op]);
+                        }
+                    }
+                    g.pending_conf_docs.insert((term, idx), doc_id.to_owned());
+                    g.in_flight_doc_ids.insert(doc_id.to_owned());
+                    Ok(actions)
+                }
+                Err(err) => Err(err.to_string()),
+            }
+        };
+        match result {
+            Ok(actions) => self.execute_actions(host, group_id, actions),
+            Err(err) => update_command_doc(host, doc_id, "error", &json!({ "error": err })),
+        }
+    }
+
+    fn propose_coord_doc<H>(
+        &mut self,
+        host: &mut H,
+        doc_id: &str,
+        group_id: &str,
+        request_id: Option<String>,
+        principal_did: Option<String>,
+        cmd: CoordCommand,
+    ) where
+        H: HostClient,
+    {
+        let now_ms = self.last_now_ms;
+        let result = {
+            let Some(g) = self.groups.get_mut(group_id) else {
+                update_command_doc(host, doc_id, "error", &json!({ "error": format!("unknown raft group `{group_id}`") }));
+                return;
+            };
+            let envelope = ReplicatedCommand {
+                request_id,
+                leader_tick: g.stamp_leader_tick(&cmd, now_ms),
+                principal_did,
+                cmd,
+            };
+            let bytes = match serde_json::to_vec(&envelope) {
+                Ok(b) => b,
+                Err(e) => {
+                    update_command_doc(host, doc_id, "error", &json!({ "error": e.to_string() }));
+                    return;
+                }
+            };
+            let term = g.raft.current_term();
+            match g.raft.propose_command(bytes) {
+                Ok((idx, actions)) => {
+                    g.pending_cmd_docs.insert((term, idx), doc_id.to_owned());
+                    g.in_flight_doc_ids.insert(doc_id.to_owned());
+                    Ok(actions)
+                }
+                Err(err) => Err(err.to_string()),
+            }
+        };
+        match result {
+            Ok(actions) => self.execute_actions(host, group_id, actions),
+            Err(err) => update_command_doc(host, doc_id, "error", &json!({ "error": err })),
+        }
+    }
+
+    fn anchor_group_checkpoint<H>(&mut self, host: &mut H, group_id: &str) -> Result<Value, String>
+    where
+        H: HostClient,
+    {
+        let Some(g) = self.groups.get_mut(group_id) else {
+            return Err(format!("unknown raft group `{group_id}`"));
+        };
+        let parent_ids: Vec<String> = g.meta.last_checkpoint_id.clone().into_iter().collect();
+        let term = g.raft.current_term();
+        let last_index = g.sm.last_applied().min(g.raft.commit_index());
+        let voters = g.raft.conf().voters.clone();
+        let (checkpoint_id, state_sha256) = anchor_checkpoint(
+            host,
+            group_id,
+            &parent_ids,
+            term,
+            last_index,
+            &voters,
+            g.sm.state(),
+        )?;
+        if g.meta.last_checkpoint_id.as_deref() != Some(checkpoint_id.as_str()) {
+            g.meta.last_checkpoint_id = Some(checkpoint_id.clone());
+            if let Ok(op) = put_meta_op(&g.meta) {
+                let _ = host.kv_batch(vec![op]);
+            }
+        }
+        Ok(json!({
+            "checkpoint_id": checkpoint_id,
+            "parent_ids": parent_ids,
+            "term": term,
+            "last_index": last_index,
+            "state_sha256": state_sha256,
+        }))
+    }
+
+    fn execute_actions<H>(&mut self, host: &mut H, group_id: &str, actions: Vec<RaftAction>)
+    where
+        H: HostClient,
+    {
+        let mut kv_ops: Vec<KvWriteOp> = Vec::new();
+        let mut outbound: Vec<(String, RaftMessage)> = Vec::new();
+        let mut commit_target: Option<u64> = None;
+        let mut status_dirty = false;
+        let mut restored_snap: Option<(CoordState, ConfState)> = None;
+        let mut displaced_errors: Vec<(String, String)> = Vec::new();
+
+        {
+            let Some(g) = self.groups.get_mut(group_id) else {
+                return;
+            };
+            for action in actions {
+                match action {
+                    RaftAction::PersistHardState(hs) => {
+                        match put_hard_state_op(group_id, &hs) {
+                            Ok(op) => kv_ops.push(op),
+                            Err(err) => {
+                                Self::halt_group(host, g, &err);
+                                return;
+                            }
+                        }
+                        status_dirty = true;
+                    }
+                    RaftAction::PersistEntries {
+                        truncate_from,
+                        entries,
+                    } => {
+                        if let Some(from_idx) = truncate_from {
+                            let disp_p: Vec<_> = g
+                                .pending_cmd_docs
+                                .keys()
+                                .copied()
+                                .filter(|&(_, idx)| idx >= from_idx)
+                                .collect();
+                            for key @ (term, index) in disp_p {
+                                if let Some(doc_id) = g.pending_cmd_docs.remove(&key) {
+                                    g.in_flight_doc_ids.remove(&doc_id);
+                                    displaced_errors.push((
+                                        doc_id,
+                                        ProposeError::OutcomeUnknown { index, term }.to_string(),
+                                    ));
+                                }
+                            }
+                            let disp_c: Vec<_> = g
+                                .pending_conf_docs
+                                .keys()
+                                .copied()
+                                .filter(|&(_, idx)| idx >= from_idx)
+                                .collect();
+                            for key in disp_c {
+                                if let Some(doc_id) = g.pending_conf_docs.remove(&key) {
+                                    g.in_flight_doc_ids.remove(&doc_id);
+                                    displaced_errors.push((
+                                        doc_id,
+                                        "uncommitted conf change truncated by new leader".into(),
+                                    ));
+                                }
+                            }
+                        }
+                        match persist_entries_ops(group_id, truncate_from, &entries) {
+                            Ok(ops) => kv_ops.extend(ops),
+                            Err(err) => {
+                                Self::halt_group(host, g, &err);
+                                return;
+                            }
+                        }
+                    }
+                    RaftAction::PersistSnapshot {
+                        snapshot,
+                        clear_all_entries,
+                    } => {
+                        let coord = match serde_json::from_slice::<CoordState>(&snapshot.bytes) {
+                            Ok(c) if c.last_applied_index == snapshot.meta.index => c,
+                            _ => {
+                                Self::halt_group(host, g, "corrupt snapshot payload");
+                                return;
+                            }
+                        };
+                        let snap_conf = snapshot.meta.conf.clone();
+                        match persist_snapshot_ops(group_id, &snapshot, clear_all_entries) {
+                            Ok(ops) => kv_ops.extend(ops),
+                            Err(err) => {
+                                Self::halt_group(host, g, &err);
+                                return;
+                            }
+                        }
+                        restored_snap = Some((coord, snap_conf));
+                        status_dirty = true;
+                    }
+                    RaftAction::Send { to_did, msg } => outbound.push((to_did, msg)),
+                    RaftAction::CommitUpTo(idx) => {
+                        commit_target = Some(commit_target.map_or(idx, |c| c.max(idx)));
+                        status_dirty = true;
+                    }
+                    RaftAction::RedrawElectionTimeout | RaftAction::LeaderChanged(_) => {
+                        status_dirty = true;
+                        let next_timeout = self.rng.range_inclusive(
+                            g.active_tuning.election_timeout_min_ticks,
+                            g.active_tuning.election_timeout_max_ticks,
+                        );
+                        g.raft.set_election_timeout_ticks(next_timeout);
+                    }
+                    RaftAction::ReadIndexReady { .. } | RaftAction::ReadIndexFailed { .. } => {}
+                }
+            }
+        }
+
+        // Phase 1: Single atomic crash-durable KV commit BEFORE any network Send!
+        if !kv_ops.is_empty() {
+            if let Err(err) = host.kv_batch(kv_ops) {
+                if let Some(g) = self.groups.get_mut(group_id) {
+                    Self::halt_group(host, g, &format!("durable kv_batch failed: {err}"));
+                }
+                return;
+            }
+        }
+
+        for (doc_id, err) in displaced_errors {
+            update_command_doc(host, &doc_id, "error", &json!({ "error": err }));
+        }
+
+        if let Some((coord, snap_conf)) = restored_snap {
+            if let Some(g) = self.groups.get_mut(group_id) {
+                if snap_conf.member_kind(g.raft.self_did()) != MemberKind::Absent {
+                    let before = g.meta.peer_addrs.len();
+                    g.meta
+                        .peer_addrs
+                        .retain(|did, _| snap_conf.member_kind(did) != MemberKind::Absent);
+                    if g.meta.peer_addrs.len() != before {
+                        if let Ok(op) = put_meta_op(&g.meta) {
+                            let _ = host.kv_batch(vec![op]);
+                        }
+                    }
+                }
+                g.sm.restore(coord);
+                Self::sync_tuning(g);
+                project_coord_state(host, group_id, g.sm.state());
+            }
+        }
+
+        // Phase 2: Send outbound RPCs over DID-verified /gents/pack-stream/1.
+        for (to_did, msg) in outbound {
+            let peer_addr = self
+                .groups
+                .get(group_id)
+                .and_then(|g| g.meta.peer_addrs.get(&to_did).cloned())
+                .or_else(|| self.known_peers.get(&to_did).cloned());
+            let Some(peer_addr) = peer_addr else {
+                continue;
+            };
+            let is_snap = matches!(msg, RaftMessage::InstallSnapshotReq(_));
+            let env = RaftEnvelope {
+                group_id: group_id.to_owned(),
+                from_did: self.self_did.clone(),
+                to_did,
+                msg,
+            };
+            if let Ok(bytes) = serde_json::to_vec(&env) {
+                let bulk = is_snap || bytes.len() > BULK_THRESHOLD_BYTES;
+                let _ = host.p2p_send(&peer_addr, RAFT_RPC_PROTOCOL, &bytes, bulk);
+            }
+        }
+
+        // Phase 3: Apply newly committed entries deterministically.
+        let mut applied_any = false;
+        let mut should_compact = false;
+        if let Some(target) = commit_target {
+            let mut completed_docs: Vec<(String, Value)> = Vec::new();
+            let mut meta_to_save: Option<GroupMeta> = None;
+
+            if let Some(g) = self.groups.get_mut(group_id) {
+                for idx in (g.sm.last_applied() + 1)..=target {
+                    let Some(entry) = g.raft.entry_at(idx).cloned() else {
+                        Self::halt_group(host, g, &format!("missing committed entry at {idx}"));
+                        return;
+                    };
+                    match entry.payload {
+                        EntryPayload::Noop => {
+                            g.sm.advance_applied(entry.index);
+                            applied_any = true;
+                        }
+                        EntryPayload::ConfChange {
+                            action,
+                            target_did,
+                            target_addr,
+                            ..
+                        } => {
+                            if let Some(addr) = target_addr {
+                                g.meta.peer_addrs.insert(target_did.clone(), addr);
+                                meta_to_save = Some(g.meta.clone());
+                            }
+                            if action == ConfChangeAction::RemoveMember
+                                && g.raft.conf().member_kind(&target_did) == MemberKind::Absent
+                            {
+                                g.meta.peer_addrs.remove(&target_did);
+                                meta_to_save = Some(g.meta.clone());
+                            }
+                            g.sm.advance_applied(entry.index);
+                            if let Some(doc_id) = g.pending_conf_docs.remove(&(entry.term, entry.index)) {
+                                g.in_flight_doc_ids.remove(&doc_id);
+                                completed_docs.push((doc_id, json!({ "index": entry.index })));
+                            }
+                            applied_any = true;
+                            status_dirty = true;
+                        }
+                        EntryPayload::Command { data } => {
+                            let Ok(env) = serde_json::from_slice::<ReplicatedCommand>(&data) else {
+                                Self::halt_group(host, g, "undecodable committed command");
+                                return;
+                            };
+                            let (result_idx, out) = g.sm.apply_replicated(entry.index, entry.term, env);
+                            if let Some(doc_id) = g.pending_cmd_docs.remove(&(entry.term, entry.index)) {
+                                g.in_flight_doc_ids.remove(&doc_id);
+                                completed_docs.push((
+                                    doc_id,
+                                    json!({ "index": result_idx, "output": out }),
+                                ));
+                            }
+                            applied_any = true;
+                            g.uncompacted_applied += 1;
+                        }
+                    }
+                }
+                if applied_any {
+                    Self::sync_tuning(g);
+                }
+                if g.uncompacted_applied >= g.active_tuning.snapshot_threshold_entries
+                    && !g.raft.has_inflight_snapshot_transfers()
+                {
+                    should_compact = true;
+                }
+            }
+
+            if let Some(meta) = meta_to_save {
+                if let Ok(op) = put_meta_op(&meta) {
+                    let _ = host.kv_batch(vec![op]);
+                }
+            }
+            for (doc_id, val) in completed_docs {
+                update_command_doc(host, &doc_id, "committed", &val);
+            }
+            if applied_any {
+                if let Some(g) = self.groups.get(group_id) {
+                    project_coord_state(host, group_id, g.sm.state());
+                }
+            }
+            if should_compact {
+                self.compact_group(host, group_id, 16);
+            }
+        }
+
+        // Fail pending command docs if this node stepped down from Leader.
+        let mut stepdown_errors = Vec::new();
+        if let Some(g) = self.groups.get_mut(group_id) {
+            if g.raft.role() != Role::Leader {
+                for ((term, index), doc_id) in std::mem::take(&mut g.pending_cmd_docs) {
+                    g.in_flight_doc_ids.remove(&doc_id);
+                    stepdown_errors.push((
+                        doc_id,
+                        ProposeError::OutcomeUnknown { index, term }.to_string(),
+                    ));
+                }
+                let not_leader = ProposeError::NotLeader {
+                    leader: g.raft.leader_did().map(str::to_owned),
+                }
+                .to_string();
+                for (_, doc_id) in std::mem::take(&mut g.pending_conf_docs) {
+                    g.in_flight_doc_ids.remove(&doc_id);
+                    stepdown_errors.push((doc_id, not_leader.clone()));
+                }
+            }
+        }
+        for (doc_id, err) in stepdown_errors {
+            update_command_doc(host, &doc_id, "error", &json!({ "error": err }));
+        }
+
+        if status_dirty {
+            if let Some(g) = self.groups.get(group_id) {
+                project_group_status(host, &g.status_snapshot());
+            }
+        }
+    }
+
+    fn compact_group<H>(&mut self, host: &mut H, group_id: &str, keep_trailing: u64)
+    where
+        H: HostClient,
+    {
+        let snap = {
+            let Some(g) = self.groups.get_mut(group_id) else {
+                return;
+            };
+            let applied = g.sm.last_applied().min(g.raft.commit_index());
+            if applied <= g.raft.snapshot_index()
+                || (keep_trailing > 0
+                    && applied.saturating_sub(g.raft.snapshot_index()) <= keep_trailing)
+            {
+                return;
+            }
+            let Ok(bytes) = serde_json::to_vec(g.sm.state()) else {
+                return;
+            };
+            let Some(snap) = g.raft.prepare_snapshot(applied, bytes) else {
+                g.uncompacted_applied = 0;
+                return;
+            };
+            snap
+        };
+        if let Ok(ops) = persist_snapshot_ops(group_id, &snap, false) {
+            if host.kv_batch(ops).is_ok() {
+                if let Some(g) = self.groups.get_mut(group_id) {
+                    g.raft.commit_compaction(snap);
+                    g.uncompacted_applied = 0;
+                }
+                let _ = self.anchor_group_checkpoint(host, group_id);
+            }
+        }
+    }
+
+    fn sync_tuning(g: &mut GroupRuntime) {
+        let next = g.sm.state().tuning.clone();
+        if next != g.active_tuning {
+            g.raft.apply_tuning(&next);
+            g.active_tuning = next;
+        }
+    }
+
+    fn halt_group<H>(host: &mut H, g: &mut GroupRuntime, reason: &str)
+    where
+        H: HostClient,
+    {
+        g.halted = true;
+        for (_, doc_id) in std::mem::take(&mut g.pending_cmd_docs) {
+            g.in_flight_doc_ids.remove(&doc_id);
+            update_command_doc(host, &doc_id, "error", &json!({ "error": reason }));
+        }
+        for (_, doc_id) in std::mem::take(&mut g.pending_conf_docs) {
+            g.in_flight_doc_ids.remove(&doc_id);
+            update_command_doc(host, &doc_id, "error", &json!({ "error": reason }));
+        }
+    }
+}

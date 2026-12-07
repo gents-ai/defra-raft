@@ -195,32 +195,29 @@ fn crate_dependencies_follow_the_layers() {
     };
 
     let core_deps = parse_deps("crates/defra-raft-core/Cargo.toml");
-    for forbidden in [
-        "tokio",
-        "defra-node",
-        "defra-raft-node",
-        "defra-raft-cli",
-        "libp2p",
-        "defra-pinc",
-        "reqwest",
-    ] {
-        assert!(
-            !core_deps.contains(forbidden),
-            "defra-raft-core must stay pure/WASM-ready (found forbidden dep `{forbidden}`)"
-        );
+    let actor_deps = parse_deps("pack/plugins/raft_actor/Cargo.toml");
+    for (label, deps) in [("defra-raft-core", &core_deps), ("raft_actor", &actor_deps)] {
+        for forbidden in [
+            "tokio",
+            "defra-node",
+            "defra-raft-node",
+            "defra-raft-cli",
+            "libp2p",
+            "defra-pinc",
+            "reqwest",
+        ] {
+            assert!(
+                !deps.contains(forbidden),
+                "{label} must stay pure/WASM-ready with zero tokio or native runtime deps (found `{forbidden}`)"
+            );
+        }
     }
-
-    let node_deps = parse_deps("crates/defra-raft-node/Cargo.toml");
-    assert!(
-        !node_deps.contains("defra-raft-cli"),
-        "defra-raft-node must not depend on defra-raft-cli"
-    );
 
     let pack_deps = parse_deps("pack/plugins/raft/Cargo.toml");
     assert_eq!(
         pack_deps,
         BTreeSet::from(["serde_json".to_owned()]),
-        "WASM pack plugin must stay standalone with only serde_json"
+        "WASM raft tool plugin must stay standalone with only serde_json"
     );
 }
 

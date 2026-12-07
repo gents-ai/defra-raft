@@ -1,0 +1,13 @@
+[format]
+version = "1.0"
+
+[package]
+entry = "source/main.rs"
+language = "rust"
+name = "raft_actor"
+namespace = "gents"
+version = "0.1.0"
+
+[runtime]
+min = "0.1.0"
+target = "wasm32-wasip1"

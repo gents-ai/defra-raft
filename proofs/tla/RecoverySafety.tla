@@ -1,6 +1,6 @@
 ---- MODULE RecoverySafety ----
 \* lean: none
-\* crates: defra-raft-core, defra-raft-node
+\* crates: defra-raft-core
 \* Models quorum-loss recovery & DAG-anchored checkpoint lineage corresponding
 \* to Lean owners DefraRaft.Recovery.inspectCheckpoints and
 \* DefraRaft.Recovery.reconcileForkedState.

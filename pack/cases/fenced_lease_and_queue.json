@@ -1,0 +1,50 @@
+{
+  "case_id": "raft-fenced-lease-and-queue",
+  "split": "validation",
+  "reducer": "all",
+  "stages": [
+    {
+      "stage_id": "lease_and_task_lifecycle",
+      "prompt": "Using the raft tool, create group `eval-jobs` (`req-create-jobs`), acquire a fenced lease named `deploy` with ttl_ticks 30000 (`req-lock-1`), enqueue task `job-1` onto queue `amygdala` with payload `{\"step\":\"summarize\"}` (`req-enq-1`), claim it (`req-claim-1`), and acknowledge it (`req-ack-1`) with the returned fencing_token and result `{\"ok\":true}`.",
+      "deadline_secs": 120,
+      "settle": true,
+      "capture": [
+        {
+          "kind": "documents",
+          "name": "lease",
+          "collection": "RaftLeaseView",
+          "filter": { "group_id": { "_eq": "eval-jobs" }, "name": { "_eq": "deploy" } },
+          "fields": ["group_id", "name", "holder_did", "fencing_token"]
+        },
+        {
+          "kind": "documents",
+          "name": "task",
+          "collection": "RaftTaskView",
+          "filter": { "group_id": { "_eq": "eval-jobs" }, "task_id": { "_eq": "job-1" } },
+          "fields": ["group_id", "task_id", "queue", "status", "result"]
+        }
+      ],
+      "checks": [
+        {
+          "check": "captured_rows_count",
+          "params": { "name": "lease", "min": 1 },
+          "tier": "acceptance",
+          "weight": 1
+        },
+        {
+          "check": "captured_fields_match",
+          "params": {
+            "name": "task",
+            "expect": [
+              { "field": "task_id", "equals": "job-1" },
+              { "field": "queue", "equals": "amygdala" },
+              { "field": "status", "equals": "completed" }
+            ]
+          },
+          "tier": "acceptance",
+          "weight": 2
+        }
+      ]
+    }
+  ]
+}

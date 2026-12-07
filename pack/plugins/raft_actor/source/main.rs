@@ -1,0 +1,498 @@
+mod groups;
+mod host;
+mod store;
+
+use groups::MultiRaftActor;
+use host::{ActorEvent, HostClient};
+
+pub fn run_event_loop<H>(host: &mut H) -> Result<(), String>
+where
+    H: HostClient,
+{
+    let mut actor = MultiRaftActor::boot(host)?;
+    loop {
+        let timeout_ms = actor.min_tick_ms();
+        match host.next_event(timeout_ms)? {
+            ActorEvent::Tick { now_ms } => actor.on_tick(host, now_ms),
+            ActorEvent::P2p {
+                protocol,
+                peer_id,
+                from_did,
+                payload_b64,
+            } => actor.on_p2p(host, &protocol, &peer_id, &from_did, &payload_b64),
+            ActorEvent::CollectionChanged { collection } => {
+                actor.on_collection_changed(host, &collection)
+            }
+            ActorEvent::Shutdown => break,
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_arch = "wasm32")]
+fn main() {
+    let mut host = host::WasmHost;
+    if let Err(err) = run_event_loop(&mut host) {
+        eprintln!("raft_actor error: {err}");
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn main() {
+    eprintln!("raft_actor is a wasm32-wasip1 Gents background pack actor");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::engine::general_purpose::STANDARD as B64;
+    use base64::Engine as _;
+    use serde_json::{json, Map, Value};
+    use std::collections::{BTreeMap, VecDeque};
+
+    struct SimNode {
+        did: String,
+        addr: String,
+        kv: BTreeMap<Vec<u8>, Vec<u8>>,
+        docs: BTreeMap<String, Vec<Map<String, Value>>>,
+        next_doc_id: u64,
+        outbox: VecDeque<(String, String, Vec<u8>)>,
+    }
+
+    impl SimNode {
+        fn new(did: &str, addr: &str) -> Self {
+            Self {
+                did: did.to_owned(),
+                addr: addr.to_owned(),
+                kv: BTreeMap::new(),
+                docs: BTreeMap::new(),
+                next_doc_id: 1,
+                outbox: VecDeque::new(),
+            }
+        }
+
+        fn insert_doc(&mut self, col: &str, mut fields: Map<String, Value>) -> String {
+            let id = format!("doc-{}", self.next_doc_id);
+            self.next_doc_id += 1;
+            fields.insert("_docID".into(), json!(id));
+            self.docs.entry(col.to_owned()).or_default().push(fields);
+            id
+        }
+    }
+
+    impl HostClient for SimNode {
+        fn raw_call(&mut self, req: &Value) -> Result<Value, String> {
+            let op = req.get("op").and_then(Value::as_str).unwrap_or("");
+            match op {
+                "node_info" => Ok(json!({
+                    "ok": true,
+                    "self_did": self.did,
+                    "listen_addrs": [self.addr],
+                })),
+                "kv_scan" => {
+                    let prefix = B64
+                        .decode(req.get("prefix_b64").and_then(Value::as_str).unwrap_or(""))
+                        .unwrap();
+                    let entries: Vec<[String; 2]> = self
+                        .kv
+                        .iter()
+                        .filter(|(k, _)| k.starts_with(&prefix))
+                        .map(|(k, v)| [B64.encode(k), B64.encode(v)])
+                        .collect();
+                    Ok(json!({ "ok": true, "entries": entries }))
+                }
+                "kv_batch" => {
+                    for op in req.get("ops").and_then(Value::as_array).unwrap() {
+                        match op.get("op").and_then(Value::as_str).unwrap() {
+                            "put" => {
+                                let k = B64.decode(op["key_b64"].as_str().unwrap()).unwrap();
+                                let v = B64.decode(op["value_b64"].as_str().unwrap()).unwrap();
+                                self.kv.insert(k, v);
+                            }
+                            "delete" => {
+                                let k = B64.decode(op["key_b64"].as_str().unwrap()).unwrap();
+                                self.kv.remove(&k);
+                            }
+                            "delete_prefix" => {
+                                let p = B64.decode(op["prefix_b64"].as_str().unwrap()).unwrap();
+                                self.kv.retain(|k, _| !k.starts_with(&p));
+                            }
+                            "delete_range" => {
+                                let p = B64.decode(op["prefix_b64"].as_str().unwrap()).unwrap();
+                                let s = op["start_b64"].as_str().map(|x| B64.decode(x).unwrap());
+                                let e = op["end_b64"].as_str().map(|x| B64.decode(x).unwrap());
+                                self.kv.retain(|k, _| {
+                                    if !k.starts_with(&p) {
+                                        return true;
+                                    }
+                                    let ge_s = s.as_ref().is_none_or(|st| k >= st);
+                                    let lt_e = e.as_ref().is_none_or(|en| k < en);
+                                    !(ge_s && lt_e)
+                                });
+                            }
+                            other => return Err(format!("unknown kv op {other}")),
+                        }
+                    }
+                    Ok(json!({ "ok": true }))
+                }
+                "p2p_send" => {
+                    let addr = req["peer_addr"].as_str().unwrap().to_owned();
+                    let proto = req["protocol"].as_str().unwrap().to_owned();
+                    let payload = B64.decode(req["payload_b64"].as_str().unwrap()).unwrap();
+                    self.outbox.push_back((addr, proto, payload));
+                    Ok(json!({ "ok": true }))
+                }
+                "doc_query" => {
+                    let col = req["collection"].as_str().unwrap();
+                    let filter = req.get("filter").and_then(Value::as_object);
+                    let rows: Vec<Value> = self
+                        .docs
+                        .get(col)
+                        .into_iter()
+                        .flatten()
+                        .filter(|row| match filter {
+                            None => true,
+                            Some(f) => f.iter().all(|(k, cond)| {
+                                cond.get("_eq")
+                                    .is_none_or(|expected| row.get(k) == Some(expected))
+                            }),
+                        })
+                        .cloned()
+                        .map(Value::Object)
+                        .collect();
+                    Ok(json!({ "ok": true, "rows": rows }))
+                }
+                "doc_mutate" => {
+                    let col = req["collection"].as_str().unwrap();
+                    let action = req["action"].as_str().unwrap();
+                    let fields = req["fields"].as_object().cloned().unwrap_or_default();
+                    match action {
+                        "create" => {
+                            self.insert_doc(col, fields);
+                        }
+                        "update" => {
+                            let id = req["doc_id"].as_str().unwrap();
+                            if let Some(rows) = self.docs.get_mut(col) {
+                                if let Some(row) = rows
+                                    .iter_mut()
+                                    .find(|r| r.get("_docID").and_then(Value::as_str) == Some(id))
+                                {
+                                    for (k, v) in fields {
+                                        row.insert(k, v);
+                                    }
+                                }
+                            }
+                        }
+                        "delete" => {
+                            let id = req["doc_id"].as_str().unwrap();
+                            if let Some(rows) = self.docs.get_mut(col) {
+                                rows.retain(|r| r.get("_docID").and_then(Value::as_str) != Some(id));
+                            }
+                        }
+                        _ => {}
+                    }
+                    Ok(json!({ "ok": true }))
+                }
+                _ => Ok(json!({ "ok": true, "event": { "kind": "shutdown" } })),
+            }
+        }
+    }
+
+    struct SimCluster {
+        dids: Vec<String>,
+        addrs: Vec<String>,
+        hosts: Vec<SimNode>,
+        actors: Vec<MultiRaftActor>,
+        isolated: std::collections::BTreeSet<usize>,
+        step: u64,
+    }
+
+    impl SimCluster {
+        fn new(n: usize) -> Self {
+            let dids: Vec<String> = (1..=n).map(|i| format!("did:key:n{i}")).collect();
+            let addrs: Vec<String> = (1..=n).map(|i| format!("addr-{i}")).collect();
+            let mut hosts: Vec<SimNode> = dids
+                .iter()
+                .zip(addrs.iter())
+                .map(|(d, a)| SimNode::new(d, a))
+                .collect();
+            let actors: Vec<MultiRaftActor> = hosts
+                .iter_mut()
+                .map(|h| MultiRaftActor::boot(h).expect("boot"))
+                .collect();
+            Self {
+                dids,
+                addrs,
+                hosts,
+                actors,
+                isolated: Default::default(),
+                step: 0,
+            }
+        }
+
+        fn submit_cmd(
+            &mut self,
+            node: usize,
+            group_id: &str,
+            request_id: &str,
+            principal: &str,
+            cmd_body: Value,
+        ) -> String {
+            let mut cmd = Map::new();
+            cmd.insert("group_id".into(), json!(group_id));
+            cmd.insert("request_id".into(), json!(request_id));
+            cmd.insert("principal_did".into(), json!(principal));
+            cmd.insert("command_json".into(), json!(cmd_body.to_string()));
+            cmd.insert("status".into(), json!("pending"));
+            cmd.insert("result_json".into(), json!(""));
+            let id = self.hosts[node].insert_doc("RaftCommand", cmd);
+            self.actors[node].on_collection_changed(&mut self.hosts[node], "RaftCommand");
+            id
+        }
+
+        fn create_group(&mut self, group_id: &str) {
+            let mut peer_addrs = Map::new();
+            for (d, a) in self.dids.iter().zip(self.addrs.iter()) {
+                peer_addrs.insert(d.clone(), json!(a));
+            }
+            for i in 0..self.hosts.len() {
+                self.submit_cmd(
+                    i,
+                    group_id,
+                    "create-1",
+                    "did:key:op",
+                    json!({ "op": "cluster_create", "voters": self.dids, "peer_addrs": peer_addrs }),
+                );
+            }
+        }
+
+        fn drive(&mut self, ticks: u64) {
+            for _ in 0..ticks {
+                self.step += 1;
+                let now_ms = self.step * 50;
+                for i in 0..self.hosts.len() {
+                    self.actors[i].on_tick(&mut self.hosts[i], now_ms);
+                }
+                for src in 0..self.hosts.len() {
+                    let from_did = self.hosts[src].did.clone();
+                    let from_addr = self.hosts[src].addr.clone();
+                    while let Some((to_addr, proto, payload)) = self.hosts[src].outbox.pop_front() {
+                        if self.isolated.contains(&src) {
+                            continue;
+                        }
+                        if let Some(dst) = self.addrs.iter().position(|a| *a == to_addr) {
+                            if !self.isolated.contains(&dst) {
+                                self.actors[dst].on_p2p(
+                                    &mut self.hosts[dst],
+                                    &proto,
+                                    &from_addr,
+                                    &from_did,
+                                    &B64.encode(&payload),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        fn leader(&self, group_id: &str) -> Option<usize> {
+            (0..self.hosts.len()).find(|&i| {
+                !self.isolated.contains(&i)
+                    && self.hosts[i]
+                        .docs
+                        .get("RaftGroupStatus")
+                        .is_some_and(|rows| {
+                            rows.iter().any(|r| {
+                                r.get("group_id").and_then(Value::as_str) == Some(group_id)
+                                    && r.get("role").and_then(Value::as_str) == Some("leader")
+                            })
+                        })
+            })
+        }
+
+        fn wait_leader(&mut self, group_id: &str) -> usize {
+            for _ in 0..80 {
+                if let Some(l) = self.leader(group_id) {
+                    return l;
+                }
+                self.drive(1);
+            }
+            panic!("no leader elected for {group_id}");
+        }
+
+        fn cmd_row(&self, node: usize, doc_id: &str) -> &Map<String, Value> {
+            self.hosts[node]
+                .docs
+                .get("RaftCommand")
+                .unwrap()
+                .iter()
+                .find(|r| r.get("_docID").and_then(Value::as_str) == Some(doc_id))
+                .unwrap()
+        }
+    }
+
+    #[test]
+    fn three_node_wasm_actor_elects_leader_replicates_kv_and_survives_restart() {
+        let mut c = SimCluster::new(3);
+        c.create_group("swarm-a");
+        let leader = c.wait_leader("swarm-a");
+
+        let cmd_id = c.submit_cmd(
+            leader,
+            "swarm-a",
+            "req-kv-1",
+            "did:key:agent1",
+            json!({ "op": "kv_cas", "key": "release", "value": "v1", "expected_version": 0 }),
+        );
+        c.drive(20);
+
+        assert_eq!(
+            c.cmd_row(leader, &cmd_id).get("status").and_then(Value::as_str),
+            Some("committed")
+        );
+        for i in 0..3 {
+            let kv_rows = c.hosts[i].docs.get("RaftKvView").expect("RaftKvView projected");
+            assert!(
+                kv_rows.iter().any(|r| {
+                    r.get("key").and_then(Value::as_str) == Some("release")
+                        && r.get("value").and_then(Value::as_str) == Some("v1")
+                        && r.get("version").and_then(Value::as_i64).is_some_and(|v| v >= 1)
+                }),
+                "node {i} missing replicated kv entry: {kv_rows:?}"
+            );
+        }
+
+        c.hosts[0].docs.clear();
+        let rebooted = MultiRaftActor::boot(&mut c.hosts[0]).expect("reboot node 0");
+        assert!(rebooted.min_tick_ms() >= 10);
+        assert!(c.hosts[0].docs.contains_key("RaftGroupStatus"));
+    }
+
+    #[test]
+    fn lease_and_task_queue_fencing_across_cluster() {
+        let mut c = SimCluster::new(3);
+        c.create_group("jobs");
+        let leader = c.wait_leader("jobs");
+
+        let lock_id = c.submit_cmd(
+            leader,
+            "jobs",
+            "lock-1",
+            "did:key:worker-a",
+            json!({ "op": "lock_acquire", "name": "deploy", "holder_did": "", "ttl_ticks": 30_000, "now_tick": 0 }),
+        );
+        let enq_id = c.submit_cmd(
+            leader,
+            "jobs",
+            "enq-1",
+            "did:key:worker-a",
+            json!({ "op": "task_enqueue", "queue": "amygdala", "task_id": "t-1", "payload": "{\"k\":1}" }),
+        );
+        let claim_id = c.submit_cmd(
+            leader,
+            "jobs",
+            "claim-1",
+            "did:key:worker-a",
+            json!({ "op": "task_claim", "queue": "amygdala", "worker_did": "", "ttl_ticks": 30_000, "now_tick": 0 }),
+        );
+        c.drive(25);
+
+        assert_eq!(c.cmd_row(leader, &lock_id)["status"], "committed");
+        assert_eq!(c.cmd_row(leader, &enq_id)["status"], "committed");
+        let claim_res: Value = serde_json::from_str(
+            c.cmd_row(leader, &claim_id)["result_json"].as_str().unwrap(),
+        )
+        .unwrap();
+        let token = claim_res["output"]["fencing_token"].as_u64().expect("fencing_token");
+
+        // Stale token ack must be rejected; valid token ack completes task across all 3 nodes.
+        let bad_ack = c.submit_cmd(
+            leader,
+            "jobs",
+            "ack-bad",
+            "did:key:worker-a",
+            json!({ "op": "task_ack", "task_id": "t-1", "worker_did": "", "fencing_token": token + 99, "result": "stale" }),
+        );
+        let good_ack = c.submit_cmd(
+            leader,
+            "jobs",
+            "ack-ok",
+            "did:key:worker-a",
+            json!({ "op": "task_ack", "task_id": "t-1", "worker_did": "", "fencing_token": token, "result": "done" }),
+        );
+        c.drive(25);
+
+        let bad_res: Value = serde_json::from_str(
+            c.cmd_row(leader, &bad_ack)["result_json"].as_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(bad_res["output"]["outcome"], "stale_token");
+        for i in 0..3 {
+            let tasks = c.hosts[i].docs.get("RaftTaskView").expect("RaftTaskView");
+            assert!(tasks.iter().any(|t| {
+                t["task_id"] == "t-1" && t["status"] == "completed" && t["result"] == "done"
+            }));
+        }
+        assert_eq!(c.cmd_row(leader, &good_ack)["status"], "committed");
+    }
+
+    #[test]
+    fn leader_failover_and_checkpoint_anchoring() {
+        let mut c = SimCluster::new(3);
+        c.create_group("ha");
+        let first_leader = c.wait_leader("ha");
+
+        c.submit_cmd(
+            first_leader,
+            "ha",
+            "kv-before",
+            "did:key:op",
+            json!({ "op": "kv_put", "key": "epoch", "value": "1" }),
+        );
+        c.drive(20);
+
+        // Isolate the first leader; the remaining quorum elects a new leader and commits.
+        c.isolated.insert(first_leader);
+        let next_leader = c.wait_leader("ha");
+        assert_ne!(next_leader, first_leader);
+
+        let cp_id = c.submit_cmd(
+            next_leader,
+            "ha",
+            "cp-1",
+            "did:key:op",
+            json!({ "op": "recovery_checkpoint" }),
+        );
+        c.drive(10);
+        assert_eq!(c.cmd_row(next_leader, &cp_id)["status"], "committed");
+        let cps = c.hosts[next_leader]
+            .docs
+            .get("RaftCheckpoint")
+            .expect("RaftCheckpoint anchored");
+        assert_eq!(cps.len(), 1);
+    }
+
+    #[test]
+    fn rejects_spoofed_and_unauthorized_p2p_rpcs() {
+        let mut c = SimCluster::new(3);
+        c.create_group("sec");
+        let leader = c.wait_leader("sec");
+
+        // Spoofed envelope where verified_from_did != envelope.from_did is dropped silently.
+        let spoof = json!({
+            "group_id": "sec",
+            "from_did": "did:key:n1",
+            "to_did": c.dids[leader],
+            "msg": { "type": "timeout_now", "term": 999, "from_did": "did:key:n1" }
+        });
+        c.actors[leader].on_p2p(
+            &mut c.hosts[leader],
+            groups::RAFT_RPC_PROTOCOL,
+            "addr-evil",
+            "did:key:attacker",
+            &B64.encode(spoof.to_string().as_bytes()),
+        );
+        assert_eq!(c.leader("sec"), Some(leader));
+    }
+}

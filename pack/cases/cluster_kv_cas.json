@@ -1,0 +1,72 @@
+{
+  "case_id": "raft-cluster-kv-cas",
+  "split": "train",
+  "reducer": "all",
+  "stages": [
+    {
+      "stage_id": "create_cluster",
+      "prompt": "Using the raft tool, create a Raft group named `eval-kv` with request_id `req-create-kv` and verify its cluster status.",
+      "deadline_secs": 120,
+      "settle": true,
+      "capture": [
+        {
+          "kind": "documents",
+          "name": "group_status",
+          "collection": "RaftGroupStatus",
+          "filter": { "group_id": { "_eq": "eval-kv" } },
+          "fields": ["group_id", "role", "term", "commit_index"]
+        }
+      ],
+      "checks": [
+        {
+          "check": "captured_rows_count",
+          "params": { "name": "group_status", "min": 1 },
+          "tier": "acceptance",
+          "weight": 1
+        }
+      ]
+    },
+    {
+      "stage_id": "cas_key",
+      "prompt": "In Raft group `eval-kv`, write key `release` with value `v1` using KV CAS from expected_version 0 (`req-cas-1`), then atomically advance `release` to `v2` using KV CAS (`req-cas-2`).",
+      "deadline_secs": 120,
+      "settle": true,
+      "capture": [
+        {
+          "kind": "documents",
+          "name": "kv_entry",
+          "collection": "RaftKvView",
+          "filter": { "group_id": { "_eq": "eval-kv" }, "key": { "_eq": "release" } },
+          "fields": ["group_id", "key", "value", "version"]
+        },
+        {
+          "kind": "documents",
+          "name": "commands",
+          "collection": "RaftCommand",
+          "filter": { "group_id": { "_eq": "eval-kv" }, "status": { "_eq": "committed" } },
+          "fields": ["group_id", "request_id", "status"]
+        }
+      ],
+      "checks": [
+        {
+          "check": "captured_fields_match",
+          "params": {
+            "name": "kv_entry",
+            "expect": [
+              { "field": "key", "equals": "release" },
+              { "field": "value", "equals": "v2" }
+            ]
+          },
+          "tier": "acceptance",
+          "weight": 2
+        },
+        {
+          "check": "captured_rows_count",
+          "params": { "name": "commands", "min": 3 },
+          "tier": "acceptance",
+          "weight": 1
+        }
+      ]
+    }
+  ]
+}

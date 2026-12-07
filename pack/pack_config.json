@@ -10,5 +10,17 @@
         ]
       }
     }
+  ],
+  "eval_definitions": [
+    {
+      "definition_id": "defra-raft-coordination",
+      "comparability_version": 1,
+      "subject": { "kind": "agent" },
+      "cases": [
+        "./cases/cluster_kv_cas.json",
+        "./cases/fenced_lease_and_queue.json",
+        "./cases/checkpoint_recovery_lineage.json"
+      ]
+    }
   ]
 }

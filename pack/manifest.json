@@ -4,7 +4,7 @@
   "name": "defra_raft",
   "version": "0.1.0",
   "kind": "documents",
-  "description": "Ad hoc Multi-Raft consensus clusters, linearizable coordination primitives (KV/CAS, fenced leases, durable task queues, swarm barriers, quorum votes), and DAG-anchored checkpoint recovery over native DefraDB documents and defra-pinc.",
+  "description": "Ad hoc Multi-Raft consensus clusters, linearizable coordination primitives (KV/CAS, fenced leases, durable task queues, swarm barriers, quorum votes), and DAG-anchored checkpoint recovery running purely as a Gents WASM background pack actor.",
   "authors": ["gents-ai contributors"],
   "dependencies": [],
   "schemas": [
@@ -58,6 +58,51 @@
           }
         }
       }
+    },
+    {
+      "name": "raft_actor",
+      "description": "Persistent in-process WASM Multi-Raft background actor managing ad hoc consensus groups, crash-durable local WAL KV, DID-verified P2P RPC streams, and DefraDB coordination views.",
+      "artifact": "plugins/raft_actor.afb",
+      "language": "rust",
+      "source": "plugins/raft_actor",
+      "host_imports": ["host_call"],
+      "actor": {
+        "local_kv": true,
+        "p2p_protocols": ["raft/rpc/1"],
+        "watch_collections": [
+          "RaftPeer",
+          "RaftGroupStatus",
+          "RaftGroupConfig",
+          "RaftCommand"
+        ],
+        "tick_ms": 50
+      },
+      "limits": {
+        "memory_mib": 128,
+        "wall_clock_secs": 60,
+        "max_output_mib": 1
+      },
+      "data": {
+        "collections": [
+          "RaftPeer",
+          "RaftGroupStatus",
+          "RaftGroupConfig",
+          "RaftKvView",
+          "RaftLeaseView",
+          "RaftTaskView",
+          "RaftCommand",
+          "RaftCheckpoint"
+        ],
+        "ops": [
+          "query",
+          "insert",
+          "update",
+          "delete"
+        ]
+      },
+      "input_schema": {
+        "type": "object"
+      }
     }
   ],
   "assets": [
@@ -65,6 +110,10 @@
     "pack_config.json",
     "schemas/raft.graphql",
     "plugins/raft.afb",
-    "plugins/raft/TOOL.md"
+    "plugins/raft/TOOL.md",
+    "plugins/raft_actor.afb",
+    "cases/cluster_kv_cas.json",
+    "cases/fenced_lease_and_queue.json",
+    "cases/checkpoint_recovery_lineage.json"
   ]
 }
