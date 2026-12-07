@@ -621,7 +621,6 @@ class Controller:
         with self._lock:
             if self.mode in ("eval", "booting"):
                 return False
-            self._teardown_sandbox_locked()
             self.mode = "booting"
             self.backend = backend or live_eval.BACKEND_PRESET
             self.model = model or live_eval.MODEL_NAME
@@ -632,6 +631,8 @@ class Controller:
         return True
 
     def _boot_sandbox_bg(self, backend: str, model: str) -> None:
+        with self._lock:
+            self._teardown_sandbox_locked()
         self.bus.reset()
         self.bus.emit(
             "run_meta",
@@ -832,7 +833,6 @@ class Controller:
         with self._lock:
             if self.mode in ("eval", "booting"):
                 return False
-            self._teardown_sandbox_locked()
             self.mode = "eval"
             self.backend = backend or live_eval.BACKEND_PRESET
             self.model = model or live_eval.MODEL_NAME
@@ -842,6 +842,8 @@ class Controller:
         return True
 
     def _run_eval_bg(self, backend: str, model: str) -> None:
+        with self._lock:
+            self._teardown_sandbox_locked()
         self.bus.reset()
         self.bus.emit(
             "run_meta",
@@ -1013,14 +1015,25 @@ def make_handler(bus: EventBus, ctrl: Controller):
         def log_message(self, format: str, *args) -> None:
             return
 
+        def _send_cors(self) -> None:
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+
         def _send_json(self, code: int, payload: dict) -> None:
             body = json.dumps(payload).encode("utf-8")
             self.send_response(code)
+            self._send_cors()
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(body)
+
+        def do_OPTIONS(self) -> None:
+            self.send_response(HTTPStatus.NO_CONTENT)
+            self._send_cors()
+            self.end_headers()
 
         def _read_json(self) -> dict:
             length = int(self.headers.get("Content-Length", "0") or 0)
@@ -1048,6 +1061,7 @@ def make_handler(bus: EventBus, ctrl: Controller):
 
             if path == "/api/events":
                 self.send_response(HTTPStatus.OK)
+                self._send_cors()
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Cache-Control", "no-cache")
                 self.send_header("Connection", "keep-alive")
@@ -1075,6 +1089,7 @@ def make_handler(bus: EventBus, ctrl: Controller):
 
         def do_POST(self) -> None:
             path = urlparse(self.path).path
+            print(f"[eval-ui] POST {path}", flush=True)
             req = self._read_json()
             try:
                 if path == "/api/run":

@@ -889,23 +889,31 @@ function handleEvent(ev) {
   else if (kind === "log") { state.logs.push({ ts, level: data.level || "info", msg: data.msg }); renderLogs(); }
 }
 
+const API_BASE = window.location.protocol === "file:" ? "http://127.0.0.1:8787" : "";
+
 async function postJson(url, body = {}) {
-  const res = await fetch(url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok && data.error) {
-    state.logs.push({ ts: Date.now() / 1000, level: "error", msg: data.error });
+  try {
+    const res = await fetch(API_BASE + url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok && data.error) {
+      state.logs.push({ ts: Date.now() / 1000, level: "error", msg: data.error });
+      renderLogs();
+    }
+    return data;
+  } catch (err) {
+    state.logs.push({ ts: Date.now() / 1000, level: "error", msg: `Request to ${API_BASE + url} failed: ${err}` });
     renderLogs();
+    return { error: String(err) };
   }
-  return data;
 }
 
 function connectSSE() {
   const pill = document.getElementById("ssePill");
-  const es = new EventSource("/api/events");
+  const es = new EventSource(API_BASE + "/api/events");
   es.onopen = () => { pill.className = "pill live"; pill.innerHTML = `<span class="dot pulse"></span>LIVE SSE`; };
   es.onmessage = (msg) => { try { handleEvent(JSON.parse(msg.data)); } catch (_) {} };
   es.onerror = () => { pill.className = "pill warn"; pill.textContent = "RECONNECTING"; };
@@ -914,7 +922,7 @@ function connectSSE() {
 async function init() {
   renderAll();
   try {
-    const st = await fetch("/api/status").then(r => r.json());
+    const st = await fetch(API_BASE + "/api/status").then(r => r.json());
     document.getElementById("backendSelect").value = st.backend || "openrouter";
     document.getElementById("modelInput").value = st.model || "openai/gpt-4.1-mini";
   } catch (_) {}
