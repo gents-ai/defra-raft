@@ -47,7 +47,10 @@ pub struct HardState {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum EntryPayload {
     Noop,
-    Command { data: Vec<u8> },
+    Command {
+        #[serde(with = "serde_bytes")]
+        data: Vec<u8>,
+    },
     ConfChange {
         action: ConfChangeAction,
         target_did: String,
@@ -74,6 +77,7 @@ pub struct SnapshotMeta {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapshotData {
     pub meta: SnapshotMeta,
+    #[serde(with = "serde_bytes")]
     pub bytes: Vec<u8>,
 }
 
@@ -124,6 +128,7 @@ pub struct InstallSnapReq {
     pub offset: u64,
     pub total_bytes: u64,
     pub sha256: String,
+    #[serde(with = "serde_bytes")]
     pub data: Vec<u8>,
     pub done: bool,
 }
@@ -350,9 +355,14 @@ impl RaftNode {
     pub fn last_term(&self) -> u64 { self.entries.last().map_or(self.snapshot_meta.term, |e| e.term) }
 
     pub fn entry_at(&self, index: u64) -> Option<&RaftEntry> {
-        (index > self.snapshot_meta.index)
-            .then(|| self.entries.iter().find(|e| e.index == index))
-            .flatten()
+        let base = self.snapshot_meta.index.saturating_add(1);
+        let offset = index.checked_sub(base)?;
+        if let Some(entry) = self.entries.get(offset as usize) {
+            if entry.index == index {
+                return Some(entry);
+            }
+        }
+        self.entries.iter().find(|e| e.index == index)
     }
 
     pub fn term_at(&self, index: u64) -> Option<u64> {
@@ -363,7 +373,15 @@ impl RaftNode {
         } else if index < self.snapshot_meta.index {
             None
         } else {
-            self.entries.iter().find(|e| e.index == index).map(|e| e.term)
+            self.entry_at(index).map(|e| e.term)
+        }
+    }
+
+    pub(super) fn prev_log_matches(&self, prev_index: u64, prev_term: u64) -> bool {
+        if prev_index == 0 {
+            prev_term == 0
+        } else {
+            self.term_at(prev_index) == Some(prev_term)
         }
     }
 
@@ -561,18 +579,55 @@ impl RaftNode {
 
     /// Propose an opaque state-machine command on the leader.
     pub fn propose_command(&mut self, data: Vec<u8>) -> Result<(u64, Vec<RaftAction>), ProposeError> {
+        let (indices, actions) = self.propose_commands_batch(vec![data])?;
+        Ok((indices[0], actions))
+    }
+
+    /// Propose a batch of state-machine commands on the leader in a single atomic
+    /// `PersistEntries` WAL batch and a single `AppendEntries` broadcast round.
+    pub fn propose_commands_batch(
+        &mut self,
+        batch: Vec<Vec<u8>>,
+    ) -> Result<(Vec<u64>, Vec<RaftAction>), ProposeError> {
         self.require_leader()?;
         if let Some(target_did) = &self.lead_transferee {
             return Err(ProposeError::TransferInProgress { target_did: target_did.clone() });
         }
-        if data.len() > MAX_COMMAND_BYTES {
-            return Err(ProposeError::EntryTooLarge { size: data.len(), max: MAX_COMMAND_BYTES });
+        if batch.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        for data in &batch {
+            if data.len() > MAX_COMMAND_BYTES {
+                return Err(ProposeError::EntryTooLarge { size: data.len(), max: MAX_COMMAND_BYTES });
+            }
         }
         let mut actions = Vec::new();
-        let index = self.append_local_entry(EntryPayload::Command { data }, &mut actions);
+        let mut indices = Vec::with_capacity(batch.len());
+        let mut appended = Vec::with_capacity(batch.len());
+        let mut next_idx = self.last_index().saturating_add(1);
+        let term = self.hard_state.current_term;
+        for data in batch {
+            let entry = RaftEntry {
+                index: next_idx,
+                term,
+                payload: EntryPayload::Command { data },
+            };
+            indices.push(next_idx);
+            self.entries.push(entry.clone());
+            appended.push(entry);
+            next_idx = next_idx.saturating_add(1);
+        }
+        let last_idx = self.last_index();
+        self.match_index.insert(self.cfg.self_did.clone(), last_idx);
+        self.next_index
+            .insert(self.cfg.self_did.clone(), last_idx.saturating_add(1));
+        actions.push(RaftAction::PersistEntries {
+            truncate_from: None,
+            entries: appended,
+        });
         self.maybe_advance_commit(&mut actions);
         self.broadcast_append_entries(None, &mut actions);
-        Ok((index, actions))
+        Ok((indices, actions))
     }
 
     /// Propose a single-server DID membership change (`AddLearner`, `PromoteVoter`, `RemoveMember`).

@@ -4,12 +4,10 @@
 use std::collections::BTreeSet;
 
 use crate::decisions::{
-    append_decision, may_serve_read_index, term_action, AppendVerdict, MemberKind, Role,
-    TermAction,
+    append_decision, may_advance_commit, may_serve_read_index, term_action, AppendVerdict,
+    MemberKind, Role, TermAction,
 };
-use crate::log::{
-    cmp_nat, compute_commit_index, compute_next_index_on_conflict, is_quorum,
-};
+use crate::log::{cmp_nat, is_quorum};
 
 use super::{
     sha256_hex, AppendReq, AppendResp, EntryPayload, IncomingSnapshot, InstallSnapReq,
@@ -214,9 +212,7 @@ impl RaftNode {
             return;
         }
         let t_cmp = cmp_nat(req.term, self.hard_state.current_term);
-        let prev_matches = self
-            .log_state_view()
-            .prev_log_matches(req.prev_log_index, req.prev_log_term);
+        let prev_matches = self.prev_log_matches(req.prev_log_index, req.prev_log_term);
         let verdict = append_decision(t_cmp, self.role, prev_matches);
 
         match verdict {
@@ -236,7 +232,7 @@ impl RaftNode {
                     if inc.index <= self.snapshot_meta.index {
                         continue;
                     }
-                    if let Some(existing) = self.entries.iter().find(|e| e.index == inc.index) {
+                    if let Some(existing) = self.entry_at(inc.index) {
                         if existing.term == inc.term {
                             continue;
                         }
@@ -254,7 +250,15 @@ impl RaftNode {
                         }
                         truncate_from = Some(inc.index);
                     }
-                    self.entries.retain(|e| e.index < inc.index);
+                    let base = self.snapshot_meta.index.saturating_add(1);
+                    let cut = inc.index.saturating_sub(base) as usize;
+                    if cut <= self.entries.len()
+                        && self.entries.get(cut).is_none_or(|e| e.index == inc.index)
+                    {
+                        self.entries.truncate(cut);
+                    } else {
+                        self.entries.retain(|e| e.index < inc.index);
+                    }
                     let tail = req.entries[pos..].to_vec();
                     self.entries.extend(tail.clone());
                     to_persist = tail;
@@ -346,13 +350,25 @@ impl RaftNode {
         } else {
             let prev_match = self.match_index.get(&resp.from_did).copied().unwrap_or(0);
             let current_next = self.next_index.get(&resp.from_did).copied().unwrap_or(1);
-            let next_idx = compute_next_index_on_conflict(
-                &self.log_state_view(),
-                prev_match,
-                current_next,
-                resp.conflict_term,
-                resp.conflict_index,
-            );
+            // Zero-clone fast-backup matching Lean `RaftCore.computeNextIndexOnConflict`.
+            let raw_next = match (resp.conflict_term, resp.conflict_index) {
+                (Some(ct), Some(ci)) => self
+                    .entries
+                    .iter()
+                    .rev()
+                    .find(|e| e.term == ct)
+                    .map(|e| e.index.saturating_add(1))
+                    .unwrap_or_else(|| {
+                        if self.snapshot_meta.index > 0 && self.snapshot_meta.term == ct {
+                            self.snapshot_meta.index.saturating_add(1)
+                        } else {
+                            ci.max(1)
+                        }
+                    }),
+                (_, Some(ci)) => ci.max(1),
+                (_, None) => current_next.saturating_sub(1).max(1),
+            };
+            let next_idx = raw_next.max(prev_match.saturating_add(1));
             self.next_index.insert(resp.from_did.clone(), next_idx);
             self.send_append_or_snapshot(&resp.from_did, self.max_read_ctx(), actions);
         }
@@ -537,18 +553,31 @@ impl RaftNode {
         if self.role != Role::Leader {
             return;
         }
-        let voter_matches: Vec<u64> = self
-            .conf
-            .voters
-            .iter()
-            .map(|v| self.match_index.get(v).copied().unwrap_or(0))
-            .collect();
-        let new_commit = compute_commit_index(
-            self.hard_state.current_term,
-            self.commit_index,
-            &self.log_state_view(),
-            &voter_matches,
-        );
+        let total = self.conf.voters.len();
+        if total == 0 {
+            return;
+        }
+        let current_term = self.hard_state.current_term;
+        // Zero-clone reverse scan: the highest current-term index with voter quorum is optimal.
+        let mut new_commit = self.commit_index;
+        for entry in self.entries.iter().rev() {
+            if entry.index <= self.commit_index || entry.term < current_term {
+                break;
+            }
+            if entry.term != current_term {
+                continue;
+            }
+            let count = self
+                .conf
+                .voters
+                .iter()
+                .filter(|v| self.match_index.get(*v).copied().unwrap_or(0) >= entry.index)
+                .count();
+            if may_advance_commit(true, is_quorum(count, total), entry.index > new_commit) {
+                new_commit = entry.index;
+                break;
+            }
+        }
         if new_commit > self.commit_index {
             self.commit_index = new_commit;
             actions.push(RaftAction::CommitUpTo(new_commit));
@@ -643,7 +672,15 @@ impl RaftNode {
         let max_bytes = self.cfg.max_append_bytes.max(1);
         let mut entries = Vec::new();
         let mut approx_bytes = 0usize;
-        for e in self.entries.iter().filter(|e| e.index >= next_idx) {
+        let base = self.snapshot_meta.index.saturating_add(1);
+        let start_pos = next_idx.saturating_sub(base) as usize;
+        let slice = if start_pos < self.entries.len() && self.entries[start_pos].index == next_idx {
+            &self.entries[start_pos..]
+        } else {
+            let pos = self.entries.partition_point(|e| e.index < next_idx);
+            &self.entries[pos..]
+        };
+        for e in slice {
             let entry_bytes = match &e.payload {
                 EntryPayload::Noop => 32,
                 EntryPayload::Command { data } => data.len() + 64,

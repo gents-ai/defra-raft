@@ -1,13 +1,85 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use defra_raft_core::{
-    sha256_hex, ConfState, CoordState, GroupTuning, HardState, RaftEntry, Role, SnapshotData,
-    TaskStatus,
+    sha256_hex, ConfState, CoordCommand, CoordOutput, CoordState, GroupTuning, HardState,
+    KvEntry, LeaseEntry, RaftEntry, Role, SnapshotData, TaskEntry, TaskStatus,
 };
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use crate::host::{HostClient, KvWriteOp};
+
+pub fn cbor_encode<T: Serialize>(value: &T) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::new();
+    ciborium::into_writer(value, &mut buf).map_err(|e| format!("cbor encode: {e}"))?;
+    Ok(buf)
+}
+
+pub fn cbor_decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
+    ciborium::from_reader(bytes).map_err(|e| format!("cbor decode: {e}"))
+}
+
+#[derive(Debug, Default)]
+pub struct ViewDocCache {
+    pub status_doc_id: Option<String>,
+    pub config_doc_id: Option<String>,
+    pub kv_doc_ids: BTreeMap<String, String>,
+    pub lease_doc_ids: BTreeMap<String, String>,
+    pub task_doc_ids: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Default)]
+pub struct DirtyViews {
+    pub tuning: bool,
+    pub kv_keys: BTreeSet<String>,
+    pub lease_names: BTreeSet<String>,
+    pub task_ids: BTreeSet<String>,
+}
+
+impl DirtyViews {
+    pub fn record(&mut self, cmd: &CoordCommand, out: &CoordOutput) {
+        match cmd {
+            CoordCommand::KvPut { key, .. }
+            | CoordCommand::KvCas { key, .. }
+            | CoordCommand::KvDelete { key, .. } => {
+                self.kv_keys.insert(key.clone());
+            }
+            CoordCommand::LockAcquire { name, .. }
+            | CoordCommand::LockRenew { name, .. }
+            | CoordCommand::LockRelease { name, .. } => {
+                self.lease_names.insert(name.clone());
+            }
+            CoordCommand::TaskEnqueue { task_id, .. }
+            | CoordCommand::TaskHeartbeat { task_id, .. }
+            | CoordCommand::TaskAck { task_id, .. }
+            | CoordCommand::TaskNack { task_id, .. }
+            | CoordCommand::TaskFail { task_id, .. } => {
+                self.task_ids.insert(task_id.clone());
+            }
+            CoordCommand::TaskClaim { .. } => {
+                if let CoordOutput::TaskClaim {
+                    task_id: Some(tid), ..
+                } = out
+                {
+                    self.task_ids.insert(tid.clone());
+                }
+            }
+            CoordCommand::GroupTune { .. } => {
+                self.tuning = true;
+            }
+            CoordCommand::BarrierArrive { .. }
+            | CoordCommand::VotePropose { .. }
+            | CoordCommand::VoteCast { .. } => {}
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        !self.tuning
+            && self.kv_keys.is_empty()
+            && self.lease_names.is_empty()
+            && self.task_ids.is_empty()
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GroupMeta {
@@ -54,12 +126,12 @@ pub fn log_key(group_id: &str, index: u64) -> Vec<u8> {
 }
 
 pub fn put_meta_op(meta: &GroupMeta) -> Result<KvWriteOp, String> {
-    let val = serde_json::to_vec(meta).map_err(|e| format!("encode meta: {e}"))?;
+    let val = cbor_encode(meta)?;
     Ok(KvWriteOp::put(&group_key(&meta.group_id, b"/meta"), &val))
 }
 
 pub fn put_hard_state_op(group_id: &str, hs: &HardState) -> Result<KvWriteOp, String> {
-    let val = serde_json::to_vec(hs).map_err(|e| format!("encode hard_state: {e}"))?;
+    let val = cbor_encode(hs)?;
     Ok(KvWriteOp::put(&group_key(group_id, b"/hs"), &val))
 }
 
@@ -77,7 +149,7 @@ pub fn persist_entries_ops(
         ));
     }
     for entry in entries {
-        let val = serde_json::to_vec(entry).map_err(|e| format!("encode entry: {e}"))?;
+        let val = cbor_encode(entry)?;
         ops.push(KvWriteOp::put(&log_key(group_id, entry.index), &val));
     }
     Ok(ops)
@@ -88,7 +160,7 @@ pub fn persist_snapshot_ops(
     snapshot: &SnapshotData,
     clear_all_entries: bool,
 ) -> Result<Vec<KvWriteOp>, String> {
-    let val = serde_json::to_vec(snapshot).map_err(|e| format!("encode snapshot: {e}"))?;
+    let val = cbor_encode(snapshot)?;
     let mut ops = vec![KvWriteOp::put(&group_key(group_id, b"/snap"), &val)];
     if clear_all_entries {
         ops.push(KvWriteOp::delete_prefix(&log_prefix(group_id)));
@@ -134,19 +206,19 @@ where
         };
         if suffix == b"/meta" {
             let meta: GroupMeta =
-                serde_json::from_slice(&val).map_err(|e| format!("decode meta for {gid}: {e}"))?;
+                cbor_decode(&val).map_err(|e| format!("decode meta for {gid}: {e}"))?;
             metas.insert(gid.to_owned(), meta);
         } else if suffix == b"/hs" {
             let hs: HardState =
-                serde_json::from_slice(&val).map_err(|e| format!("decode hs for {gid}: {e}"))?;
+                cbor_decode(&val).map_err(|e| format!("decode hs for {gid}: {e}"))?;
             hard_states.insert(gid.to_owned(), hs);
         } else if suffix == b"/snap" {
             let snap: SnapshotData =
-                serde_json::from_slice(&val).map_err(|e| format!("decode snap for {gid}: {e}"))?;
+                cbor_decode(&val).map_err(|e| format!("decode snap for {gid}: {e}"))?;
             snapshots.insert(gid.to_owned(), snap);
         } else if suffix.starts_with(b"/log/") {
-            let entry: RaftEntry = serde_json::from_slice(&val)
-                .map_err(|e| format!("decode log entry for {gid}: {e}"))?;
+            let entry: RaftEntry =
+                cbor_decode(&val).map_err(|e| format!("decode log entry for {gid}: {e}"))?;
             logs.entry(gid.to_owned()).or_default().push(entry);
         }
     }
@@ -241,9 +313,16 @@ fn upsert_group_singleton<H>(
     collection: &str,
     group_id: &str,
     mut fields: Map<String, Value>,
+    cached_id: &mut Option<String>,
 ) where
     H: HostClient,
 {
+    if let Some(doc_id) = cached_id.as_deref() {
+        if host.doc_update(collection, doc_id, fields.clone()).is_ok() {
+            return;
+        }
+        *cached_id = None;
+    }
     let Ok(rows) = host.doc_query(
         collection,
         &["_docID"],
@@ -254,13 +333,16 @@ fn upsert_group_singleton<H>(
     };
     if let Some(doc_id) = rows.first().and_then(|r| r.get("_docID")).and_then(Value::as_str) {
         let _ = host.doc_update(collection, doc_id, fields);
+        *cached_id = Some(doc_id.to_owned());
     } else {
         fields.insert("group_id".into(), json!(group_id));
-        let _ = host.doc_create(collection, fields);
+        if let Ok(Some(doc_id)) = host.doc_create(collection, fields) {
+            *cached_id = Some(doc_id);
+        }
     }
 }
 
-pub fn project_group_status<H>(host: &mut H, st: &GroupStatusSnapshot)
+pub fn project_group_status<H>(host: &mut H, st: &GroupStatusSnapshot, cache: &mut ViewDocCache)
 where
     H: HostClient,
 {
@@ -279,11 +361,21 @@ where
         "learners_json".into(),
         json!(serde_json::to_string(&st.learners).unwrap_or_else(|_| "[]".into())),
     );
-    upsert_group_singleton(host, "RaftGroupStatus", &st.group_id, fields);
+    upsert_group_singleton(
+        host,
+        "RaftGroupStatus",
+        &st.group_id,
+        fields,
+        &mut cache.status_doc_id,
+    );
 }
 
-pub fn project_group_config<H>(host: &mut H, group_id: &str, t: &GroupTuning)
-where
+pub fn project_group_config<H>(
+    host: &mut H,
+    group_id: &str,
+    t: &GroupTuning,
+    cache: &mut ViewDocCache,
+) where
     H: HostClient,
 {
     let mut fields = Map::new();
@@ -295,9 +387,46 @@ where
     fields.insert("max_entries_per_append".into(), json!(gql_i64(t.max_entries_per_append)));
     fields.insert("max_append_bytes".into(), json!(gql_i64(t.max_append_bytes)));
     fields.insert("snapshot_chunk_bytes".into(), json!(gql_i64(t.snapshot_chunk_bytes)));
-    upsert_group_singleton(host, "RaftGroupConfig", group_id, fields);
+    upsert_group_singleton(
+        host,
+        "RaftGroupConfig",
+        group_id,
+        fields,
+        &mut cache.config_doc_id,
+    );
 }
 
+fn kv_fields(e: &KvEntry) -> Map<String, Value> {
+    let mut f = Map::new();
+    f.insert("value".into(), json!(e.value));
+    f.insert("version".into(), json!(gql_i64(e.version)));
+    f
+}
+
+fn lease_fields(l: &LeaseEntry) -> Map<String, Value> {
+    let mut f = Map::new();
+    f.insert("holder_did".into(), json!(l.holder_did));
+    f.insert("fencing_token".into(), json!(gql_i64(l.fencing_token)));
+    f.insert("expires_at_tick".into(), json!(gql_i64(l.expires_at_tick)));
+    f
+}
+
+fn task_fields(t: &TaskEntry, is_create: bool) -> Map<String, Value> {
+    let mut f = Map::new();
+    if is_create {
+        f.insert("queue".into(), json!(t.queue));
+        f.insert("payload".into(), json!(t.payload));
+    }
+    f.insert("status".into(), json!(task_status_str(t.status)));
+    f.insert("holder_did".into(), json!(t.holder_did.as_deref().unwrap_or("")));
+    f.insert("fencing_token".into(), json!(gql_i64(t.fencing_token)));
+    f.insert("lease_expires_at_tick".into(), json!(gql_i64(t.lease_expires_at_tick)));
+    f.insert("attempts".into(), json!(gql_i64(t.attempts)));
+    f.insert("result".into(), json!(t.result));
+    f
+}
+
+#[allow(clippy::too_many_arguments)]
 fn reconcile_view<H, T, FK, FF>(
     host: &mut H,
     collection: &str,
@@ -306,11 +435,13 @@ fn reconcile_view<H, T, FK, FF>(
     items: &[T],
     key_of: FK,
     fields_of: FF,
+    doc_cache: &mut BTreeMap<String, String>,
 ) where
     H: HostClient,
     FK: Fn(&T) -> &str,
     FF: Fn(&T, bool) -> Map<String, Value>,
 {
+    doc_cache.clear();
     let Ok(rows) = host.doc_query(
         collection,
         &["_docID", key_field],
@@ -333,6 +464,7 @@ fn reconcile_view<H, T, FK, FF>(
         let ids = existing.remove(key).unwrap_or_default();
         if let Some(id) = ids.first() {
             let _ = host.doc_update(collection, id, fields_of(item, false));
+            doc_cache.insert(key.to_owned(), id.clone());
             for dup in ids.iter().skip(1) {
                 let _ = host.doc_delete(collection, dup);
             }
@@ -340,7 +472,9 @@ fn reconcile_view<H, T, FK, FF>(
             let mut fields = fields_of(item, true);
             fields.insert("group_id".into(), json!(group_id));
             fields.insert(key_field.into(), json!(key));
-            let _ = host.doc_create(collection, fields);
+            if let Ok(Some(id)) = host.doc_create(collection, fields) {
+                doc_cache.insert(key.to_owned(), id);
+            }
         }
     }
     for stale in existing.into_values().flatten() {
@@ -348,19 +482,98 @@ fn reconcile_view<H, T, FK, FF>(
     }
 }
 
-pub fn project_coord_state<H>(host: &mut H, group_id: &str, state: &CoordState)
-where
+struct ViewTarget<'a> {
+    collection: &'a str,
+    key_field: &'a str,
+    group_id: &'a str,
+    key: &'a str,
+}
+
+fn upsert_single_view<H, T, FF>(
+    host: &mut H,
+    target: ViewTarget<'_>,
+    item: Option<&T>,
+    fields_of: FF,
+    doc_cache: &mut BTreeMap<String, String>,
+) where
+    H: HostClient,
+    FF: Fn(&T, bool) -> Map<String, Value>,
+{
+    let ViewTarget { collection, key_field, group_id, key } = target;
+    match item {
+        Some(val) => {
+            if let Some(doc_id) = doc_cache.get(key).cloned() {
+                if host.doc_update(collection, &doc_id, fields_of(val, false)).is_ok() {
+                    return;
+                }
+                doc_cache.remove(key);
+            }
+            if let Ok(rows) = host.doc_query(
+                collection,
+                &["_docID"],
+                Some(json!({
+                    "group_id": { "_eq": group_id },
+                    key_field: { "_eq": key }
+                })),
+                Some(1),
+            ) {
+                if let Some(doc_id) = rows.first().and_then(|r| r.get("_docID")).and_then(Value::as_str) {
+                    let _ = host.doc_update(collection, doc_id, fields_of(val, false));
+                    doc_cache.insert(key.to_owned(), doc_id.to_owned());
+                    return;
+                }
+            }
+            let mut fields = fields_of(val, true);
+            fields.insert("group_id".into(), json!(group_id));
+            fields.insert(key_field.into(), json!(key));
+            if let Ok(Some(id)) = host.doc_create(collection, fields) {
+                doc_cache.insert(key.to_owned(), id);
+            }
+        }
+        None => {
+            if let Some(doc_id) = doc_cache.remove(key) {
+                let _ = host.doc_delete(collection, &doc_id);
+                return;
+            }
+            if let Ok(rows) = host.doc_query(
+                collection,
+                &["_docID"],
+                Some(json!({
+                    "group_id": { "_eq": group_id },
+                    key_field: { "_eq": key }
+                })),
+                Some(4),
+            ) {
+                for row in rows {
+                    if let Some(doc_id) = row.get("_docID").and_then(Value::as_str) {
+                        let _ = host.doc_delete(collection, doc_id);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Full view reconciliation used ONLY on cold boot, group creation, or snapshot install.
+pub fn project_coord_state<H>(
+    host: &mut H,
+    group_id: &str,
+    state: &CoordState,
+    cache: &mut ViewDocCache,
+) where
     H: HostClient,
 {
-    project_group_config(host, group_id, &state.tuning);
-
-    reconcile_view(host, "RaftKvView", "key", group_id, &state.kv, |e| &e.key, |e, _| {
-        let mut f = Map::new();
-        f.insert("value".into(), json!(e.value));
-        f.insert("version".into(), json!(gql_i64(e.version)));
-        f
-    });
-
+    project_group_config(host, group_id, &state.tuning, cache);
+    reconcile_view(
+        host,
+        "RaftKvView",
+        "key",
+        group_id,
+        &state.kv,
+        |e| &e.key,
+        |e, _| kv_fields(e),
+        &mut cache.kv_doc_ids,
+    );
     reconcile_view(
         host,
         "RaftLeaseView",
@@ -368,15 +581,9 @@ where
         group_id,
         &state.leases,
         |l| &l.name,
-        |l, _| {
-            let mut f = Map::new();
-            f.insert("holder_did".into(), json!(l.holder_did));
-            f.insert("fencing_token".into(), json!(gql_i64(l.fencing_token)));
-            f.insert("expires_at_tick".into(), json!(gql_i64(l.expires_at_tick)));
-            f
-        },
+        |l, _| lease_fields(l),
+        &mut cache.lease_doc_ids,
     );
-
     reconcile_view(
         host,
         "RaftTaskView",
@@ -384,21 +591,54 @@ where
         group_id,
         &state.tasks,
         |t| &t.task_id,
-        |t, is_create| {
-            let mut f = Map::new();
-            if is_create {
-                f.insert("queue".into(), json!(t.queue));
-                f.insert("payload".into(), json!(t.payload));
-            }
-            f.insert("status".into(), json!(task_status_str(t.status)));
-            f.insert("holder_did".into(), json!(t.holder_did.as_deref().unwrap_or("")));
-            f.insert("fencing_token".into(), json!(gql_i64(t.fencing_token)));
-            f.insert("lease_expires_at_tick".into(), json!(gql_i64(t.lease_expires_at_tick)));
-            f.insert("attempts".into(), json!(gql_i64(t.attempts)));
-            f.insert("result".into(), json!(t.result));
-            f
-        },
+        task_fields,
+        &mut cache.task_doc_ids,
     );
+}
+
+/// O(1)-per-key incremental view projection for newly committed commands.
+pub fn project_dirty_views<H>(
+    host: &mut H,
+    group_id: &str,
+    state: &CoordState,
+    dirty: &DirtyViews,
+    cache: &mut ViewDocCache,
+) where
+    H: HostClient,
+{
+    if dirty.tuning {
+        project_group_config(host, group_id, &state.tuning, cache);
+    }
+    for key in &dirty.kv_keys {
+        let item = state.kv.iter().find(|e| e.key == *key);
+        upsert_single_view(
+            host,
+            ViewTarget { collection: "RaftKvView", key_field: "key", group_id, key },
+            item,
+            |e, _| kv_fields(e),
+            &mut cache.kv_doc_ids,
+        );
+    }
+    for name in &dirty.lease_names {
+        let item = state.leases.iter().find(|l| l.name == *name);
+        upsert_single_view(
+            host,
+            ViewTarget { collection: "RaftLeaseView", key_field: "name", group_id, key: name },
+            item,
+            |l, _| lease_fields(l),
+            &mut cache.lease_doc_ids,
+        );
+    }
+    for tid in &dirty.task_ids {
+        let item = state.tasks.iter().find(|t| t.task_id == *tid);
+        upsert_single_view(
+            host,
+            ViewTarget { collection: "RaftTaskView", key_field: "task_id", group_id, key: tid },
+            item,
+            task_fields,
+            &mut cache.task_doc_ids,
+        );
+    }
 }
 
 pub fn anchor_checkpoint<H>(

@@ -167,14 +167,22 @@ pub trait HostClient {
             .unwrap_or_default())
     }
 
-    fn doc_create(&mut self, collection: &str, fields: Map<String, Value>) -> Result<(), String> {
+    fn doc_create(
+        &mut self,
+        collection: &str,
+        fields: Map<String, Value>,
+    ) -> Result<Option<String>, String> {
         let resp = self.raw_call(&json!({
             "op": "doc_mutate",
             "action": "create",
             "collection": collection,
             "fields": fields,
         }))?;
-        ensure_ok(&resp)
+        ensure_ok(&resp)?;
+        Ok(resp
+            .get("doc_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned))
     }
 
     fn doc_update(

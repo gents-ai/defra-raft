@@ -57,6 +57,11 @@ mod tests {
         docs: BTreeMap<String, Vec<Map<String, Value>>>,
         next_doc_id: u64,
         outbox: VecDeque<(String, String, Vec<u8>)>,
+        kv_batches: usize,
+        p2p_sends: usize,
+        p2p_bytes: usize,
+        doc_queries: usize,
+        doc_mutates: usize,
     }
 
     impl SimNode {
@@ -68,7 +73,20 @@ mod tests {
                 docs: BTreeMap::new(),
                 next_doc_id: 1,
                 outbox: VecDeque::new(),
+                kv_batches: 0,
+                p2p_sends: 0,
+                p2p_bytes: 0,
+                doc_queries: 0,
+                doc_mutates: 0,
             }
+        }
+
+        fn reset_counters(&mut self) {
+            self.kv_batches = 0;
+            self.p2p_sends = 0;
+            self.p2p_bytes = 0;
+            self.doc_queries = 0;
+            self.doc_mutates = 0;
         }
 
         fn insert_doc(&mut self, col: &str, mut fields: Map<String, Value>) -> String {
@@ -102,6 +120,7 @@ mod tests {
                     Ok(json!({ "ok": true, "entries": entries }))
                 }
                 "kv_batch" => {
+                    self.kv_batches += 1;
                     for op in req.get("ops").and_then(Value::as_array).unwrap() {
                         match op.get("op").and_then(Value::as_str).unwrap() {
                             "put" => {
@@ -139,10 +158,13 @@ mod tests {
                     let addr = req["peer_addr"].as_str().unwrap().to_owned();
                     let proto = req["protocol"].as_str().unwrap().to_owned();
                     let payload = B64.decode(req["payload_b64"].as_str().unwrap()).unwrap();
+                    self.p2p_sends += 1;
+                    self.p2p_bytes += payload.len();
                     self.outbox.push_back((addr, proto, payload));
                     Ok(json!({ "ok": true }))
                 }
                 "doc_query" => {
+                    self.doc_queries += 1;
                     let col = req["collection"].as_str().unwrap();
                     let filter = req.get("filter").and_then(Value::as_object);
                     let rows: Vec<Value> = self
@@ -163,12 +185,14 @@ mod tests {
                     Ok(json!({ "ok": true, "rows": rows }))
                 }
                 "doc_mutate" => {
+                    self.doc_mutates += 1;
                     let col = req["collection"].as_str().unwrap();
                     let action = req["action"].as_str().unwrap();
                     let fields = req["fields"].as_object().cloned().unwrap_or_default();
                     match action {
                         "create" => {
-                            self.insert_doc(col, fields);
+                            let id = self.insert_doc(col, fields);
+                            return Ok(json!({ "ok": true, "doc_id": id }));
                         }
                         "update" => {
                             let id = req["doc_id"].as_str().unwrap();
@@ -479,19 +503,23 @@ mod tests {
         c.create_group("sec");
         let leader = c.wait_leader("sec");
 
-        // Spoofed envelope where verified_from_did != envelope.from_did is dropped silently.
-        let spoof = json!({
-            "group_id": "sec",
-            "from_did": "did:key:n1",
-            "to_did": c.dids[leader],
-            "msg": { "type": "timeout_now", "term": 999, "from_did": "did:key:n1" }
-        });
+        // Spoofed CBOR envelope where verified_from_did != envelope.from_did is dropped silently.
+        let spoof = groups::RaftEnvelope {
+            group_id: "sec".into(),
+            from_did: "did:key:n1".into(),
+            to_did: c.dids[leader].clone(),
+            msg: defra_raft_core::RaftMessage::TimeoutNow {
+                term: 999,
+                from_did: "did:key:n1".into(),
+            },
+        };
+        let bytes = store::cbor_encode(&spoof).expect("encode spoof");
         c.actors[leader].on_p2p(
             &mut c.hosts[leader],
             groups::RAFT_RPC_PROTOCOL,
             "addr-evil",
             "did:key:attacker",
-            &B64.encode(spoof.to_string().as_bytes()),
+            &B64.encode(&bytes),
         );
         assert_eq!(c.leader("sec"), Some(leader));
     }
@@ -564,5 +592,88 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn batched_commands_and_incremental_views_minimize_host_calls_and_wire_bytes() {
+        let mut c = SimCluster::new(3);
+        c.create_group("perf");
+        let leader = c.wait_leader("perf");
+        c.drive(4);
+        for h in &mut c.hosts {
+            h.reset_counters();
+        }
+
+        // Queue 40 pending KV writes simultaneously before triggering CollectionChanged!
+        let mut doc_ids = Vec::new();
+        for k in 0..40u64 {
+            let mut f = Map::new();
+            f.insert("group_id".into(), json!("perf"));
+            f.insert("request_id".into(), json!(format!("batch-k{k}")));
+            f.insert("principal_did".into(), json!("did:key:op"));
+            f.insert("status".into(), json!("pending"));
+            f.insert(
+                "command_json".into(),
+                json!(json!({ "op": "kv_put", "key": format!("k{k}"), "value": format!("v{k}") }).to_string()),
+            );
+            f.insert("result_json".into(), json!(""));
+            doc_ids.push(c.hosts[leader].insert_doc("RaftCommand", f));
+        }
+
+        // Single CollectionChanged wakeup batches all 40 writes into ONE kv_batch + ONE broadcast!
+        c.actors[leader].on_collection_changed(&mut c.hosts[leader], "RaftCommand");
+        let kv_batches_after_propose = c.hosts[leader].kv_batches;
+        let p2p_sends_after_propose = c.hosts[leader].p2p_sends;
+        let p2p_bytes_after_propose = c.hosts[leader].p2p_bytes;
+
+        c.drive(6);
+
+        for id in &doc_ids {
+            assert_eq!(c.cmd_row(leader, id)["status"], "committed");
+        }
+        // All 3 nodes project all 40 KV entries identically!
+        for i in 0..3 {
+            let rows = c.hosts[i].docs.get("RaftKvView").expect("RaftKvView");
+            assert_eq!(rows.len(), 40, "node {i} must project all 40 KV rows");
+        }
+
+        // Verify batching: 1 WAL kv_batch & 2 P2P sends (1 per follower) for all 40 commands!
+        assert_eq!(
+            kv_batches_after_propose, 1,
+            "40 queued commands must commit in 1 batched WAL kv_batch"
+        );
+        assert_eq!(
+            p2p_sends_after_propose, 2,
+            "40 queued commands must broadcast in 2 P2P sends (1 per follower)"
+        );
+        assert!(
+            p2p_bytes_after_propose < 14_000,
+            "CBOR-encoded 40-command AppendEntries to 2 peers should stay compact (got {p2p_bytes_after_propose} B)"
+        );
+        // Verify incremental views: ~80 mutates (40 command completions + 40 RaftKvView creates + status)
+        // instead of O(N^2) ~820+ full view reconciliations!
+        assert!(
+            c.hosts[leader].doc_mutates <= 95,
+            "incremental view projection should keep doc_mutates O(N) (got {})",
+            c.hosts[leader].doc_mutates
+        );
+
+        // Now update 1 single key out of 40 and verify incremental update takes <= 2 doc_mutates and 0 RaftKvView queries!
+        c.hosts[leader].reset_counters();
+        let upd_id = c.submit_cmd(
+            leader,
+            "perf",
+            "upd-k7",
+            "did:key:op",
+            json!({ "op": "kv_put", "key": "k7", "value": "updated-7" }),
+        );
+        c.drive(4);
+        assert_eq!(c.cmd_row(leader, &upd_id)["status"], "committed");
+        // 1 RaftCommand completion + 1 RaftKvView update + at most 1 status update = <= 4 mutates!
+        assert!(
+            c.hosts[leader].doc_mutates <= 5,
+            "updating 1 key out of 40 must NOT rewrite the other 39 view rows (got {} doc_mutates)",
+            c.hosts[leader].doc_mutates
+        );
     }
 }

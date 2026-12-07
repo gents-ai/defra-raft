@@ -12,9 +12,10 @@ use serde_json::{json, Value};
 
 use crate::host::{HostClient, KvWriteOp};
 use crate::store::{
-    anchor_checkpoint, announce_self_peer, load_all_groups, load_known_peers, persist_entries_ops,
-    persist_snapshot_ops, project_coord_state, project_group_status, put_hard_state_op,
-    put_meta_op, update_command_doc, GroupMeta, GroupStatusSnapshot, LoadedGroup,
+    anchor_checkpoint, announce_self_peer, cbor_decode, cbor_encode, load_all_groups,
+    load_known_peers, persist_entries_ops, persist_snapshot_ops, project_coord_state,
+    project_dirty_views, project_group_status, put_hard_state_op, put_meta_op, update_command_doc,
+    DirtyViews, GroupMeta, GroupStatusSnapshot, LoadedGroup, ViewDocCache,
 };
 
 pub const RAFT_RPC_PROTOCOL: &str = "raft/rpc/1";
@@ -54,6 +55,13 @@ impl Rng64 {
     }
 }
 
+struct PendingCoordItem {
+    doc_id: String,
+    request_id: Option<String>,
+    principal_did: Option<String>,
+    cmd: CoordCommand,
+}
+
 struct GroupRuntime {
     meta: GroupMeta,
     raft: RaftNode,
@@ -64,6 +72,7 @@ struct GroupRuntime {
     pending_cmd_docs: BTreeMap<(u64, u64), String>,
     pending_conf_docs: BTreeMap<(u64, u64), String>,
     in_flight_doc_ids: BTreeSet<String>,
+    view_cache: ViewDocCache,
     halted: bool,
 }
 
@@ -143,6 +152,7 @@ impl GroupRuntime {
             pending_cmd_docs: BTreeMap::new(),
             pending_conf_docs: BTreeMap::new(),
             in_flight_doc_ids: BTreeSet::new(),
+            view_cache: ViewDocCache::default(),
             halted: false,
         }
     }
@@ -182,8 +192,9 @@ impl MultiRaftActor {
                     .entry(did.clone())
                     .or_insert_with(|| addr.clone());
             }
-            project_group_status(host, &rt.status_snapshot());
-            project_coord_state(host, &gid, rt.sm.state());
+            let status = rt.status_snapshot();
+            project_group_status(host, &status, &mut rt.view_cache);
+            project_coord_state(host, &gid, rt.sm.state(), &mut rt.view_cache);
             groups.insert(gid, rt);
         }
 
@@ -252,7 +263,7 @@ impl MultiRaftActor {
         let Ok(raw) = B64.decode(payload_b64) else {
             return;
         };
-        let Ok(env) = serde_json::from_slice::<RaftEnvelope>(&raw) else {
+        let Ok(env) = cbor_decode::<RaftEnvelope>(&raw) else {
             return;
         };
         // Anti-spoofing: both envelope.from_did and inner RaftMessage::sender_did
@@ -315,6 +326,7 @@ impl MultiRaftActor {
         ) else {
             return;
         };
+        let mut batched_coords: BTreeMap<String, Vec<PendingCoordItem>> = BTreeMap::new();
         for row in rows {
             let (Some(doc_id), Some(group_id), Some(cmd_json)) = (
                 row.get("_docID").and_then(Value::as_str),
@@ -339,26 +351,41 @@ impl MultiRaftActor {
                 .get("principal_did")
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            self.handle_command_doc(host, doc_id, group_id, request_id, principal, cmd_json);
+            if let Some(cmd) =
+                self.parse_or_handle_admin_doc(host, doc_id, group_id, principal, cmd_json)
+            {
+                batched_coords
+                    .entry(group_id.to_owned())
+                    .or_default()
+                    .push(PendingCoordItem {
+                        doc_id: doc_id.to_owned(),
+                        request_id,
+                        principal_did: Some(principal.to_owned()),
+                        cmd,
+                    });
+            }
+        }
+        for (group_id, items) in batched_coords {
+            self.propose_coord_batch(host, &group_id, items);
         }
     }
 
-    fn handle_command_doc<H>(
+    fn parse_or_handle_admin_doc<H>(
         &mut self,
         host: &mut H,
         doc_id: &str,
         group_id: &str,
-        request_id: Option<String>,
         principal: &str,
         cmd_json: &str,
-    ) where
+    ) -> Option<CoordCommand>
+    where
         H: HostClient,
     {
         let parsed: Value = match serde_json::from_str(cmd_json) {
             Ok(v) => v,
             Err(e) => {
                 update_command_doc(host, doc_id, "error", &json!({ "error": format!("invalid command_json: {e}") }));
-                return;
+                return None;
             }
         };
         match parsed.get("op").and_then(Value::as_str) {
@@ -367,15 +394,18 @@ impl MultiRaftActor {
                     Ok(res) => update_command_doc(host, doc_id, "committed", &res),
                     Err(err) => update_command_doc(host, doc_id, "error", &json!({ "error": err })),
                 }
+                None
             }
             Some("recovery_checkpoint") => {
                 match self.anchor_group_checkpoint(host, group_id) {
                     Ok(res) => update_command_doc(host, doc_id, "committed", &res),
                     Err(err) => update_command_doc(host, doc_id, "error", &json!({ "error": err })),
                 }
+                None
             }
             Some("conf_change") => {
                 self.handle_conf_change_doc(host, doc_id, group_id, &parsed);
+                None
             }
             Some("transfer_leader") => {
                 let target = parsed
@@ -394,11 +424,12 @@ impl MultiRaftActor {
                     }
                     Err(err) => update_command_doc(host, doc_id, "error", &json!({ "error": err })),
                 }
+                None
             }
             Some("group_tune") => {
                 let Some(g) = self.groups.get(group_id) else {
                     update_command_doc(host, doc_id, "error", &json!({ "error": format!("unknown raft group `{group_id}`") }));
-                    return;
+                    return None;
                 };
                 let mut tuning = g.sm.state().tuning.clone();
                 if let Some(v) = parsed.get("tick_ms").and_then(Value::as_u64) { tuning.tick_ms = v; }
@@ -409,21 +440,14 @@ impl MultiRaftActor {
                 if let Some(v) = parsed.get("max_entries_per_append").and_then(Value::as_u64) { tuning.max_entries_per_append = v; }
                 if let Some(v) = parsed.get("max_append_bytes").and_then(Value::as_u64) { tuning.max_append_bytes = v; }
                 if let Some(v) = parsed.get("snapshot_chunk_bytes").and_then(Value::as_u64) { tuning.snapshot_chunk_bytes = v; }
-                self.propose_coord_doc(
-                    host,
-                    doc_id,
-                    group_id,
-                    request_id,
-                    Some(principal.to_owned()),
-                    CoordCommand::GroupTune { tuning },
-                );
+                Some(CoordCommand::GroupTune { tuning })
             }
             _ => {
                 let mut cmd: CoordCommand = match serde_json::from_value(parsed) {
                     Ok(c) => c,
                     Err(e) => {
                         update_command_doc(host, doc_id, "error", &json!({ "error": format!("invalid command_json: {e}") }));
-                        return;
+                        return None;
                     }
                 };
                 if !principal.is_empty() {
@@ -431,7 +455,7 @@ impl MultiRaftActor {
                         *actor = principal.to_owned();
                     }
                 }
-                self.propose_coord_doc(host, doc_id, group_id, request_id, Some(principal.to_owned()), cmd);
+                Some(cmd)
             }
         }
     }
@@ -495,9 +519,10 @@ impl MultiRaftActor {
             snapshot: None,
             entries: Vec::new(),
         };
-        let rt = GroupRuntime::from_loaded(&self.self_did, loaded, &mut self.rng);
-        project_group_status(host, &rt.status_snapshot());
-        project_coord_state(host, group_id, rt.sm.state());
+        let mut rt = GroupRuntime::from_loaded(&self.self_did, loaded, &mut self.rng);
+        let status = rt.status_snapshot();
+        project_group_status(host, &status, &mut rt.view_cache);
+        project_coord_state(host, group_id, rt.sm.state(), &mut rt.view_cache);
         self.groups.insert(group_id.to_owned(), rt);
         Ok(json!({ "group_id": group_id, "voters": voters }))
     }
@@ -562,49 +587,71 @@ impl MultiRaftActor {
         }
     }
 
-    fn propose_coord_doc<H>(
+    fn propose_coord_batch<H>(
         &mut self,
         host: &mut H,
-        doc_id: &str,
         group_id: &str,
-        request_id: Option<String>,
-        principal_did: Option<String>,
-        cmd: CoordCommand,
+        items: Vec<PendingCoordItem>,
     ) where
         H: HostClient,
     {
+        if items.is_empty() {
+            return;
+        }
         let now_ms = self.last_now_ms;
+        let mut encode_errors: Vec<(String, String)> = Vec::new();
         let result = {
             let Some(g) = self.groups.get_mut(group_id) else {
-                update_command_doc(host, doc_id, "error", &json!({ "error": format!("unknown raft group `{group_id}`") }));
+                let err = format!("unknown raft group `{group_id}`");
+                for item in items {
+                    update_command_doc(host, &item.doc_id, "error", &json!({ "error": err }));
+                }
                 return;
             };
-            let envelope = ReplicatedCommand {
-                request_id,
-                leader_tick: g.stamp_leader_tick(&cmd, now_ms),
-                principal_did,
-                cmd,
-            };
-            let bytes = match serde_json::to_vec(&envelope) {
-                Ok(b) => b,
-                Err(e) => {
-                    update_command_doc(host, doc_id, "error", &json!({ "error": e.to_string() }));
-                    return;
+            let mut valid_docs = Vec::with_capacity(items.len());
+            let mut batch_bytes = Vec::with_capacity(items.len());
+            for item in items {
+                let envelope = ReplicatedCommand {
+                    request_id: item.request_id,
+                    leader_tick: g.stamp_leader_tick(&item.cmd, now_ms),
+                    principal_did: item.principal_did,
+                    cmd: item.cmd,
+                };
+                match cbor_encode(&envelope) {
+                    Ok(bytes) => {
+                        valid_docs.push(item.doc_id);
+                        batch_bytes.push(bytes);
+                    }
+                    Err(err) => encode_errors.push((item.doc_id, err)),
                 }
-            };
-            let term = g.raft.current_term();
-            match g.raft.propose_command(bytes) {
-                Ok((idx, actions)) => {
-                    g.pending_cmd_docs.insert((term, idx), doc_id.to_owned());
-                    g.in_flight_doc_ids.insert(doc_id.to_owned());
-                    Ok(actions)
+            }
+            if batch_bytes.is_empty() {
+                Ok(Vec::new())
+            } else {
+                let term = g.raft.current_term();
+                match g.raft.propose_commands_batch(batch_bytes) {
+                    Ok((indices, actions)) => {
+                        for (doc_id, idx) in valid_docs.into_iter().zip(indices) {
+                            g.pending_cmd_docs.insert((term, idx), doc_id.clone());
+                            g.in_flight_doc_ids.insert(doc_id);
+                        }
+                        Ok(actions)
+                    }
+                    Err(err) => Err((valid_docs, err.to_string())),
                 }
-                Err(err) => Err(err.to_string()),
             }
         };
+        for (doc_id, err) in encode_errors {
+            update_command_doc(host, &doc_id, "error", &json!({ "error": err }));
+        }
         match result {
-            Ok(actions) => self.execute_actions(host, group_id, actions),
-            Err(err) => update_command_doc(host, doc_id, "error", &json!({ "error": err })),
+            Ok(actions) if !actions.is_empty() => self.execute_actions(host, group_id, actions),
+            Ok(_) => {}
+            Err((docs, err)) => {
+                for doc_id in docs {
+                    update_command_doc(host, &doc_id, "error", &json!({ "error": err }));
+                }
+            }
         }
     }
 
@@ -783,11 +830,11 @@ impl MultiRaftActor {
                 }
                 g.sm.restore(coord);
                 Self::sync_tuning(g);
-                project_coord_state(host, group_id, g.sm.state());
+                project_coord_state(host, group_id, g.sm.state(), &mut g.view_cache);
             }
         }
 
-        // Phase 2: Send outbound RPCs over DID-verified /gents/pack-stream/1.
+        // Phase 2: Send compact CBOR outbound RPCs over DID-verified /gents/pack-stream/1.
         for (to_did, msg) in outbound {
             let peer_addr = self
                 .groups
@@ -804,20 +851,21 @@ impl MultiRaftActor {
                 to_did,
                 msg,
             };
-            if let Ok(bytes) = serde_json::to_vec(&env) {
+            if let Ok(bytes) = cbor_encode(&env) {
                 let bulk = is_snap || bytes.len() > BULK_THRESHOLD_BYTES;
                 let _ = host.p2p_send(&peer_addr, RAFT_RPC_PROTOCOL, &bytes, bulk);
             }
         }
 
-        // Phase 3: Apply newly committed entries deterministically.
-        let mut applied_any = false;
+        // Phase 3: Apply newly committed entries deterministically and project ONLY dirty views.
+        let mut dirty_views = DirtyViews::default();
         let mut should_compact = false;
         if let Some(target) = commit_target {
             let mut completed_docs: Vec<(String, Value)> = Vec::new();
             let mut meta_to_save: Option<GroupMeta> = None;
 
             if let Some(g) = self.groups.get_mut(group_id) {
+                let mut applied_any = false;
                 for idx in (g.sm.last_applied() + 1)..=target {
                     let Some(entry) = g.raft.entry_at(idx).cloned() else {
                         Self::halt_group(host, g, &format!("missing committed entry at {idx}"));
@@ -853,11 +901,13 @@ impl MultiRaftActor {
                             status_dirty = true;
                         }
                         EntryPayload::Command { data } => {
-                            let Ok(env) = serde_json::from_slice::<ReplicatedCommand>(&data) else {
+                            let Ok(env) = cbor_decode::<ReplicatedCommand>(&data) else {
                                 Self::halt_group(host, g, "undecodable committed command");
                                 return;
                             };
+                            let cmd_for_dirty = env.cmd.clone();
                             let (result_idx, out) = g.sm.apply_replicated(entry.index, entry.term, env);
+                            dirty_views.record(&cmd_for_dirty, &out);
                             if let Some(doc_id) = g.pending_cmd_docs.remove(&(entry.term, entry.index)) {
                                 g.in_flight_doc_ids.remove(&doc_id);
                                 completed_docs.push((
@@ -888,9 +938,9 @@ impl MultiRaftActor {
             for (doc_id, val) in completed_docs {
                 update_command_doc(host, &doc_id, "committed", &val);
             }
-            if applied_any {
-                if let Some(g) = self.groups.get(group_id) {
-                    project_coord_state(host, group_id, g.sm.state());
+            if !dirty_views.is_empty() {
+                if let Some(g) = self.groups.get_mut(group_id) {
+                    project_dirty_views(host, group_id, g.sm.state(), &dirty_views, &mut g.view_cache);
                 }
             }
             if should_compact {
@@ -924,8 +974,9 @@ impl MultiRaftActor {
         }
 
         if status_dirty {
-            if let Some(g) = self.groups.get(group_id) {
-                project_group_status(host, &g.status_snapshot());
+            if let Some(g) = self.groups.get_mut(group_id) {
+                let status = g.status_snapshot();
+                project_group_status(host, &status, &mut g.view_cache);
             }
         }
     }

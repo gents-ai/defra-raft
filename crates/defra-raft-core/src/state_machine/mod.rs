@@ -5,6 +5,7 @@
 
 pub mod transitions;
 
+use std::collections::BTreeMap;
 use std::fmt::Debug;
 
 use serde::de::DeserializeOwned;
@@ -313,11 +314,23 @@ pub enum CoordOutput {
 #[derive(Debug, Clone, Default)]
 pub struct CoordinationStateMachine {
     state: CoordState,
+    /// O(log D) lookup index mirroring `state.dedup` (keyed by `(request_id, principal_did)`).
+    dedup_index: BTreeMap<(String, Option<String>), (String, u64, String)>,
 }
 
 impl CoordinationStateMachine {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn rebuild_dedup_index(&mut self) {
+        self.dedup_index.clear();
+        for d in &self.state.dedup {
+            self.dedup_index.insert(
+                (d.request_id.clone(), d.principal_did.clone()),
+                (d.cmd_sha256.clone(), d.commit_index, d.outcome.clone()),
+            );
+        }
     }
 
     pub fn state(&self) -> &CoordState {
@@ -358,13 +371,12 @@ impl CoordinationStateMachine {
         }
         let cmd_sha256 = sha256_hex(&serde_json::to_vec(&normalized).unwrap_or_default());
         if let Some(ref rid) = envelope.request_id {
-            if let Some(existing) = self
-                .state
-                .dedup
-                .iter()
-                .find(|d| d.request_id == *rid && d.principal_did == envelope.principal_did)
+            if let Some((existing_sha, prev_idx, outcome_json)) = self
+                .dedup_index
+                .get(&(rid.clone(), envelope.principal_did.clone()))
+                .cloned()
             {
-                if existing.cmd_sha256 != cmd_sha256 {
+                if existing_sha != cmd_sha256 {
                     self.advance_applied(index);
                     return (
                         index,
@@ -373,8 +385,7 @@ impl CoordinationStateMachine {
                         },
                     );
                 }
-                if let Ok(prev_out) = serde_json::from_str::<CoordOutput>(&existing.outcome) {
-                    let prev_idx = existing.commit_index;
+                if let Ok(prev_out) = serde_json::from_str::<CoordOutput>(&outcome_json) {
                     self.advance_applied(index);
                     return (prev_idx, prev_out);
                 }
@@ -438,6 +449,10 @@ impl CoordinationStateMachine {
     ) {
         let Some(rid) = request_id else { return; };
         if let Ok(outcome) = serde_json::to_string(out) {
+            self.dedup_index.insert(
+                (rid.clone(), principal_did.clone()),
+                (cmd_sha256.clone(), index, outcome.clone()),
+            );
             self.state.dedup.push(DedupEntry {
                 request_id: rid,
                 principal_did,
@@ -447,7 +462,10 @@ impl CoordinationStateMachine {
             });
             if self.state.dedup.len() > MAX_DEDUP_ENTRIES {
                 let excess = self.state.dedup.len() - MAX_DEDUP_ENTRIES;
-                self.state.dedup.drain(0..excess);
+                for evicted in self.state.dedup.drain(0..excess) {
+                    self.dedup_index
+                        .remove(&(evicted.request_id, evicted.principal_did));
+                }
             }
         }
     }
@@ -672,6 +690,7 @@ impl StateMachine for CoordinationStateMachine {
 
     fn restore(&mut self, snapshot: Self::Snapshot) {
         self.state = snapshot;
+        self.rebuild_dedup_index();
     }
 
     fn last_applied(&self) -> u64 {
