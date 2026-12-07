@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>defra-raft // Live Gents Eval Visualizer</title>
+<title>defra-raft // Interactive Local Sandbox &amp; Live Eval Visualizer</title>
 <style>
   :root {
     --bg: #080c12;
@@ -39,56 +39,32 @@
     line-height: 1.45;
   }
 
-  /* Header */
   header {
     position: sticky;
     top: 0;
     z-index: 20;
-    background: rgba(8, 12, 18, 0.92);
+    background: rgba(8, 12, 18, 0.94);
     backdrop-filter: blur(10px);
     border-bottom: 1px solid var(--border);
     padding: 12px 20px;
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 16px;
+    gap: 14px;
     flex-wrap: wrap;
   }
-  .brand {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-  }
+  .brand { display: flex; align-items: center; gap: 12px; }
   .brand-mark {
-    width: 30px;
-    height: 30px;
-    border-radius: 8px;
+    width: 30px; height: 30px; border-radius: 8px;
     background: linear-gradient(135deg, #10b981, #38bdf8);
-    display: grid;
-    place-items: center;
-    font-family: var(--mono);
-    font-weight: 800;
-    color: #061018;
-    font-size: 13px;
+    display: grid; place-items: center;
+    font-family: var(--mono); font-weight: 800; color: #061018; font-size: 13px;
     box-shadow: 0 0 18px rgba(16, 185, 129, 0.35);
   }
-  .brand h1 {
-    margin: 0;
-    font-size: 15px;
-    font-weight: 700;
-    letter-spacing: 0.02em;
-  }
-  .brand .sub {
-    font-family: var(--mono);
-    font-size: 11px;
-    color: var(--muted);
-  }
-  .controls {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    flex-wrap: wrap;
-  }
+  .brand h1 { margin: 0; font-size: 15px; font-weight: 700; }
+  .brand .sub { font-family: var(--mono); font-size: 11px; color: var(--muted); }
+  .controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
   select, input[type="text"] {
     background: var(--panel);
     border: 1px solid var(--border);
@@ -100,400 +76,242 @@
     outline: none;
   }
   select:focus, input:focus { border-color: var(--cyan); }
-  button.run-btn {
-    background: linear-gradient(135deg, #10b981, #059669);
-    color: #04130d;
+
+  button.btn {
     font-weight: 700;
-    font-size: 12.5px;
-    border: none;
+    font-size: 12px;
     border-radius: 7px;
-    padding: 8px 16px;
+    padding: 7px 13px;
     cursor: pointer;
     display: inline-flex;
     align-items: center;
-    gap: 7px;
-    box-shadow: 0 0 18px rgba(16, 185, 129, 0.3);
+    gap: 6px;
+    border: 1px solid transparent;
     transition: transform 0.12s ease, opacity 0.15s ease;
   }
-  button.run-btn:hover:not(:disabled) { transform: translateY(-1px); }
-  button.run-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+  button.btn:hover:not(:disabled) { transform: translateY(-1px); }
+  button.btn:disabled { opacity: 0.4; cursor: not-allowed; }
+  button.btn-primary {
+    background: linear-gradient(135deg, #10b981, #059669);
+    color: #04130d;
+    box-shadow: 0 0 16px rgba(16, 185, 129, 0.25);
+  }
+  button.btn-cyan {
+    background: linear-gradient(135deg, #38bdf8, #0284c7);
+    color: #04131f;
+  }
+  button.btn-danger {
+    background: var(--crimson-bg);
+    color: var(--crimson);
+    border-color: rgba(244, 63, 94, 0.5);
+  }
+  button.btn-amber {
+    background: var(--amber-bg);
+    color: var(--amber);
+    border-color: rgba(245, 158, 11, 0.45);
+  }
+  button.btn-ghost {
+    background: var(--panel-2);
+    color: var(--text);
+    border-color: var(--border-hi);
+  }
+  button.btn-sm { padding: 4px 9px; font-size: 11px; }
+
   .pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    font-family: var(--mono);
-    font-size: 11px;
-    font-weight: 600;
-    padding: 4px 10px;
-    border-radius: 999px;
-    border: 1px solid var(--border);
-    background: var(--panel);
-    color: var(--muted);
+    display: inline-flex; align-items: center; gap: 6px;
+    font-family: var(--mono); font-size: 11px; font-weight: 600;
+    padding: 4px 10px; border-radius: 999px;
+    border: 1px solid var(--border); background: var(--panel); color: var(--muted);
   }
   .pill.live { border-color: rgba(16, 185, 129, 0.5); color: var(--emerald); background: var(--emerald-bg); }
   .pill.running { border-color: rgba(56, 189, 248, 0.5); color: var(--cyan); background: var(--cyan-bg); }
   .pill.pass { border-color: rgba(16, 185, 129, 0.7); color: var(--emerald); background: var(--emerald-bg); }
   .pill.fail { border-color: rgba(244, 63, 94, 0.7); color: var(--crimson); background: var(--crimson-bg); }
   .pill.warn { border-color: rgba(245, 158, 11, 0.6); color: var(--amber); background: var(--amber-bg); }
-  .dot {
-    width: 7px; height: 7px; border-radius: 50%; background: currentColor;
-  }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
   .dot.pulse { animation: pulse 1.3s infinite; }
   @keyframes pulse {
     0%, 100% { opacity: 1; transform: scale(1); }
     50% { opacity: 0.35; transform: scale(0.75); }
   }
 
+  /* Sandbox Banner */
+  .sandbox-bar {
+    display: none;
+    padding: 10px 20px;
+    border-bottom: 1px solid rgba(56, 189, 248, 0.35);
+    background: rgba(14, 30, 48, 0.85);
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    font-family: var(--mono);
+    font-size: 11.5px;
+  }
+  .sandbox-bar.active { display: flex; }
+  .cli-copy {
+    background: #060b12;
+    border: 1px solid var(--border-hi);
+    color: #7dd3fc;
+    padding: 5px 10px;
+    border-radius: 6px;
+    user-select: all;
+  }
+
   /* Stepper */
   .stepper {
-    display: flex;
-    gap: 8px;
-    padding: 10px 20px;
+    display: flex; gap: 8px; padding: 9px 20px;
     border-bottom: 1px solid var(--border);
-    background: rgba(14, 21, 32, 0.65);
-    overflow-x: auto;
+    background: rgba(14, 21, 32, 0.65); overflow-x: auto;
   }
   .step {
-    flex: 1 1 170px;
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 7px 11px;
-    border-radius: 8px;
-    border: 1px solid var(--border);
-    background: var(--panel);
-    color: var(--muted);
-    font-size: 11.5px;
-    transition: all 0.2s ease;
+    flex: 1 1 160px; display: flex; align-items: center; gap: 8px;
+    padding: 6px 10px; border-radius: 8px;
+    border: 1px solid var(--border); background: var(--panel); color: var(--muted); font-size: 11.5px;
   }
   .step .num {
-    width: 20px; height: 20px; border-radius: 50%;
-    display: grid; place-items: center;
-    font-family: var(--mono); font-size: 11px; font-weight: 700;
-    background: var(--panel-2); border: 1px solid var(--border-hi);
-    flex-shrink: 0;
+    width: 19px; height: 19px; border-radius: 50%; display: grid; place-items: center;
+    font-family: var(--mono); font-size: 10.5px; font-weight: 700;
+    background: var(--panel-2); border: 1px solid var(--border-hi); flex-shrink: 0;
   }
-  .step.running {
-    border-color: rgba(56, 189, 248, 0.65);
-    background: rgba(56, 189, 248, 0.09);
-    color: var(--text);
-  }
+  .step.running { border-color: rgba(56, 189, 248, 0.65); background: rgba(56, 189, 248, 0.09); color: var(--text); }
   .step.running .num { background: var(--cyan); color: #05131f; border-color: var(--cyan); }
-  .step.done {
-    border-color: rgba(16, 185, 129, 0.5);
-    background: rgba(16, 185, 129, 0.07);
-    color: var(--text);
-  }
+  .step.done { border-color: rgba(16, 185, 129, 0.5); background: rgba(16, 185, 129, 0.07); color: var(--text); }
   .step.done .num { background: var(--emerald); color: #04150e; border-color: var(--emerald); }
 
-  /* Main Grid */
+  /* Grid */
   main {
     padding: 16px 20px 28px;
     display: grid;
-    grid-template-columns: 1.08fr 0.92fr;
+    grid-template-columns: 1.06fr 0.94fr;
     gap: 16px;
     max-width: 1680px;
     margin: 0 auto;
   }
-  @media (max-width: 1100px) {
-    main { grid-template-columns: 1fr; }
-  }
+  @media (max-width: 1100px) { main { grid-template-columns: 1fr; } }
   .card {
-    background: var(--panel);
-    border: 1px solid var(--border);
-    border-radius: 12px;
-    overflow: hidden;
-    display: flex;
-    flex-direction: column;
+    background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+    overflow: hidden; display: flex; flex-direction: column;
   }
   .card.wide { grid-column: 1 / -1; }
   .card-head {
-    padding: 11px 15px;
-    border-bottom: 1px solid var(--border);
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
+    padding: 10px 14px; border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
     background: rgba(18, 28, 43, 0.7);
   }
   .card-head h2 {
-    margin: 0;
-    font-size: 12.5px;
-    font-weight: 700;
-    text-transform: uppercase;
-    letter-spacing: 0.07em;
-    color: #c9daf0;
-    display: flex;
-    align-items: center;
-    gap: 8px;
+    margin: 0; font-size: 12px; font-weight: 700; text-transform: uppercase;
+    letter-spacing: 0.07em; color: #c9daf0;
   }
+  .card-actions { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
   .card-body { padding: 14px 15px; flex: 1; }
 
   /* Topology SVG */
   .topo-wrap {
-    position: relative;
     background:
       linear-gradient(rgba(30, 45, 66, 0.25) 1px, transparent 1px),
       linear-gradient(90deg, rgba(30, 45, 66, 0.25) 1px, transparent 1px),
       #0a1019;
     background-size: 24px 24px;
-    border: 1px solid var(--border);
-    border-radius: 10px;
-    padding: 8px;
+    border: 1px solid var(--border); border-radius: 10px; padding: 8px;
   }
   svg.topo { width: 100%; height: 325px; display: block; }
-  .node-ring { transition: stroke 0.25s ease, filter 0.25s ease; }
-  .packet {
-    filter: drop-shadow(0 0 6px #38bdf8);
-  }
+  .packet { filter: drop-shadow(0 0 6px #38bdf8); }
   .topo-legend {
-    display: flex;
-    justify-content: space-between;
-    flex-wrap: wrap;
-    gap: 10px;
-    margin-top: 10px;
-    font-family: var(--mono);
-    font-size: 11px;
-    color: var(--muted);
+    display: flex; justify-content: space-between; flex-wrap: wrap; gap: 10px;
+    margin-top: 10px; font-family: var(--mono); font-size: 11px; color: var(--muted);
   }
 
-  /* Agent & Command Feed */
-  .agent-banner {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 8px;
-    margin-bottom: 12px;
-    padding: 9px 11px;
-    border-radius: 8px;
+  /* Interactive Chat */
+  .chat-box {
+    display: flex; gap: 8px; margin-bottom: 8px;
+  }
+  .chat-box input { flex: 1; }
+  .quick-prompts {
+    display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 11px;
+  }
+  .quick-chip {
     background: var(--panel-2);
-    border: 1px solid var(--border);
+    border: 1px solid var(--border-hi);
+    color: #b7cde6;
     font-family: var(--mono);
-    font-size: 11px;
+    font-size: 10.5px;
+    padding: 4px 8px;
+    border-radius: 6px;
+    cursor: pointer;
+  }
+  .quick-chip:hover { border-color: var(--cyan); color: var(--cyan); }
+
+  .agent-banner {
+    display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 10px;
+    padding: 8px 11px; border-radius: 8px;
+    background: var(--panel-2); border: 1px solid var(--border);
+    font-family: var(--mono); font-size: 11px;
   }
   .agent-banner .kv-tag { color: var(--muted); }
-  .agent-banner .kv-tag b { color: var(--text); font-weight: 600; }
-  .turns-box {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    margin-bottom: 12px;
-  }
-  .turn-card {
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    background: #0b111b;
-    padding: 9px 11px;
-  }
-  .turn-card .turn-hdr {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    font-weight: 600;
-    font-size: 12px;
-    margin-bottom: 5px;
-  }
+  .agent-banner .kv-tag b { color: var(--text); }
+
+  .turns-box { display: flex; flex-direction: column; gap: 8px; margin-bottom: 12px; max-height: 215px; overflow-y: auto; }
+  .turn-card { border: 1px solid var(--border); border-radius: 8px; background: #0b111b; padding: 9px 11px; }
+  .turn-card .turn-hdr { display: flex; align-items: center; justify-content: space-between; font-weight: 600; font-size: 12px; margin-bottom: 5px; gap: 8px; }
+  .turn-prompt { font-family: var(--mono); font-size: 10.8px; color: var(--cyan); margin-bottom: 5px; }
   .turn-reply {
-    font-family: var(--mono);
-    font-size: 11.2px;
-    color: #c8d9ee;
-    white-space: pre-wrap;
-    max-height: 155px;
-    overflow-y: auto;
-    background: rgba(18, 28, 43, 0.55);
-    padding: 8px 10px;
-    border-radius: 6px;
-    border: 1px solid rgba(30, 45, 66, 0.7);
+    font-family: var(--mono); font-size: 11.2px; color: #c8d9ee; white-space: pre-wrap;
+    max-height: 140px; overflow-y: auto; background: rgba(18, 28, 43, 0.55);
+    padding: 7px 9px; border-radius: 6px; border: 1px solid rgba(30, 45, 66, 0.7);
   }
-  .cmd-feed {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    max-height: 310px;
-    overflow-y: auto;
-    padding-right: 2px;
-  }
+  .cmd-feed { display: flex; flex-direction: column; gap: 8px; max-height: 270px; overflow-y: auto; }
   .cmd-item {
-    border: 1px solid var(--border);
-    border-left: 3px solid var(--cyan);
-    border-radius: 8px;
-    background: #0b121c;
-    padding: 8px 10px;
-    font-family: var(--mono);
-    font-size: 11.2px;
-    animation: slideIn 0.22s ease;
+    border: 1px solid var(--border); border-left: 3px solid var(--cyan);
+    border-radius: 8px; background: #0b121c; padding: 8px 10px;
+    font-family: var(--mono); font-size: 11.2px;
   }
   .cmd-item.committed { border-left-color: var(--emerald); }
   .cmd-item.error { border-left-color: var(--crimson); }
-  @keyframes slideIn {
-    from { opacity: 0; transform: translateY(-4px); }
-    to { opacity: 1; transform: translateY(0); }
-  }
-  .cmd-top {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    flex-wrap: wrap;
-    margin-bottom: 4px;
-  }
-  .op-badge {
-    background: var(--cyan-bg);
-    color: var(--cyan);
-    border: 1px solid rgba(56, 189, 248, 0.4);
-    padding: 1px 7px;
-    border-radius: 5px;
-    font-weight: 700;
-  }
-  .token-badge {
-    background: var(--amber-bg);
-    color: var(--amber);
-    border: 1px solid rgba(245, 158, 11, 0.45);
-    padding: 1px 6px;
-    border-radius: 5px;
-    font-weight: 700;
-  }
-  .did-badge {
-    background: var(--emerald-bg);
-    color: var(--emerald);
-    border: 1px solid rgba(16, 185, 129, 0.4);
-    padding: 1px 6px;
-    border-radius: 5px;
-    font-size: 10.5px;
-  }
-  .cmd-detail {
-    color: var(--muted);
-    word-break: break-all;
-    font-size: 10.8px;
-  }
+  .cmd-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-bottom: 4px; }
+  .op-badge { background: var(--cyan-bg); color: var(--cyan); border: 1px solid rgba(56, 189, 248, 0.4); padding: 1px 7px; border-radius: 5px; font-weight: 700; }
+  .token-badge { background: var(--amber-bg); color: var(--amber); border: 1px solid rgba(245, 158, 11, 0.45); padding: 1px 6px; border-radius: 5px; font-weight: 700; }
+  .did-badge { background: var(--emerald-bg); color: var(--emerald); border: 1px solid rgba(16, 185, 129, 0.4); padding: 1px 6px; border-radius: 5px; font-size: 10.5px; }
+  .cmd-detail { color: var(--muted); word-break: break-all; font-size: 10.8px; }
 
-  /* State Machine Panels */
-  .sm-grid {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 12px;
-  }
-  .sm-section {
-    background: #0a1019;
-    border: 1px solid var(--border);
-    border-radius: 9px;
-    padding: 10px 12px;
-  }
+  /* State Machine */
+  .sm-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  .sm-section { background: #0a1019; border: 1px solid var(--border); border-radius: 9px; padding: 10px 12px; }
   .sm-section.full { grid-column: 1 / -1; }
-  .sm-section h3 {
-    margin: 0 0 8px;
-    font-family: var(--mono);
-    font-size: 11px;
-    text-transform: uppercase;
-    letter-spacing: 0.06em;
-    color: var(--muted);
-    display: flex;
-    justify-content: space-between;
-  }
-  .sm-empty {
-    color: #536781;
-    font-family: var(--mono);
-    font-size: 11px;
-    font-style: italic;
-  }
-  table.mini {
-    width: 100%;
-    border-collapse: collapse;
-    font-family: var(--mono);
-    font-size: 11.2px;
-  }
-  table.mini th, table.mini td {
-    text-align: left;
-    padding: 5px 6px;
-    border-bottom: 1px solid rgba(30, 45, 66, 0.6);
-  }
+  .sm-section h3 { margin: 0 0 8px; font-family: var(--mono); font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); display: flex; justify-content: space-between; }
+  .sm-empty { color: #536781; font-family: var(--mono); font-size: 11px; font-style: italic; }
+  table.mini { width: 100%; border-collapse: collapse; font-family: var(--mono); font-size: 11.2px; }
+  table.mini th, table.mini td { text-align: left; padding: 5px 6px; border-bottom: 1px solid rgba(30, 45, 66, 0.6); }
   table.mini th { color: var(--muted); font-weight: 600; font-size: 10.5px; }
   .task-card {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    flex-wrap: wrap;
-    padding: 8px 10px;
-    border-radius: 7px;
-    background: var(--panel-2);
-    border: 1px solid var(--border-hi);
-    font-family: var(--mono);
-    font-size: 11.2px;
-    margin-bottom: 6px;
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    padding: 8px 10px; border-radius: 7px; background: var(--panel-2); border: 1px solid var(--border-hi);
+    font-family: var(--mono); font-size: 11.2px; margin-bottom: 6px;
   }
-  .status-chip {
-    padding: 2px 7px;
-    border-radius: 999px;
-    font-size: 10.5px;
-    font-weight: 700;
-    text-transform: uppercase;
-  }
+  .status-chip { padding: 2px 7px; border-radius: 999px; font-size: 10.5px; font-weight: 700; text-transform: uppercase; }
   .status-pending { background: var(--violet-bg); color: var(--violet); }
   .status-claimed { background: var(--amber-bg); color: var(--amber); }
   .status-completed { background: var(--emerald-bg); color: var(--emerald); }
   .status-failed { background: var(--crimson-bg); color: var(--crimson); }
 
-  /* DAG SVG */
   svg.dag {
-    width: 100%;
-    height: 255px;
-    display: block;
-    background:
-      radial-gradient(circle at 50% 50%, rgba(167, 139, 250, 0.05), transparent 65%),
-      #0a1019;
-    border: 1px solid var(--border);
-    border-radius: 10px;
+    width: 100%; height: 250px; display: block;
+    background: radial-gradient(circle at 50% 50%, rgba(167, 139, 250, 0.05), transparent 65%), #0a1019;
+    border: 1px solid var(--border); border-radius: 10px;
   }
-  .dag-meta {
-    display: flex;
-    gap: 8px;
-    flex-wrap: wrap;
-    margin-top: 10px;
-    font-family: var(--mono);
-    font-size: 11px;
-  }
+  .dag-meta { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; font-family: var(--mono); font-size: 11px; }
 
-  /* Scorecard & Log */
-  .checks-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
-    gap: 10px;
-    margin-bottom: 12px;
-  }
-  .check-tile {
-    padding: 9px 11px;
-    border-radius: 8px;
-    border: 1px solid var(--border);
-    background: #0a1019;
-    display: flex;
-    align-items: flex-start;
-    gap: 9px;
-  }
+  .checks-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 10px; margin-bottom: 12px; }
+  .check-tile { padding: 9px 11px; border-radius: 8px; border: 1px solid var(--border); background: #0a1019; display: flex; align-items: flex-start; gap: 9px; }
   .check-tile.ok { border-color: rgba(16, 185, 129, 0.55); background: rgba(16, 185, 129, 0.06); }
   .check-tile.bad { border-color: rgba(244, 63, 94, 0.6); background: rgba(244, 63, 94, 0.07); }
-  .check-icon {
-    width: 18px; height: 18px; border-radius: 50%;
-    display: grid; place-items: center;
-    font-size: 11px; font-weight: 800; flex-shrink: 0;
-    margin-top: 1px;
-    background: var(--panel-2); color: var(--muted);
-  }
+  .check-icon { width: 18px; height: 18px; border-radius: 50%; display: grid; place-items: center; font-size: 11px; font-weight: 800; flex-shrink: 0; margin-top: 1px; background: var(--panel-2); color: var(--muted); }
   .check-tile.ok .check-icon { background: var(--emerald); color: #04150e; }
   .check-tile.bad .check-icon { background: var(--crimson); color: #fff; }
   .check-label { font-size: 12px; font-weight: 600; }
   .check-detail { font-family: var(--mono); font-size: 10.5px; color: var(--muted); margin-top: 2px; word-break: break-all; }
 
-  .log-box {
-    background: #06090e;
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    padding: 8px 10px;
-    font-family: var(--mono);
-    font-size: 11px;
-    color: #93abc7;
-    max-height: 135px;
-    overflow-y: auto;
-  }
+  .log-box { background: #06090e; border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; font-family: var(--mono); font-size: 11px; color: #93abc7; max-height: 135px; overflow-y: auto; }
   .log-line { margin-bottom: 2px; }
   .log-line.error { color: var(--crimson); }
   .log-line.warn { color: var(--amber); }
@@ -505,8 +323,8 @@
   <div class="brand">
     <div class="brand-mark">DR</div>
     <div>
-      <h1>defra-raft // Live Gents Eval Visualizer</h1>
-      <div class="sub">Real 3-Process Multi-Raft + Embedded DefraDB + Gents WASM Pack + Live LLM</div>
+      <h1>defra-raft // Interactive Sandbox &amp; Live Eval</h1>
+      <div class="sub">Real 3-Process Multi-Raft + DefraDB + Gents WASM Pack + Live LLM</div>
     </div>
   </div>
   <div class="controls">
@@ -514,12 +332,22 @@
       <option value="openrouter">openrouter</option>
       <option value="openai">openai</option>
     </select>
-    <input id="modelInput" type="text" value="openai/gpt-4.1-mini" size="22" title="Model ID" />
-    <button id="runBtn" class="run-btn"><span>▶</span> Run Live Eval</button>
+    <input id="modelInput" type="text" value="openai/gpt-4.1-mini" size="21" title="Model ID" />
+    <button id="sandboxBtn" class="btn btn-cyan">⚡ Boot Sandbox</button>
+    <button id="runBtn" class="btn btn-primary">▶ Run Automated Eval</button>
     <span id="ssePill" class="pill"><span class="dot"></span>CONNECTING</span>
     <span id="verdictPill" class="pill">IDLE</span>
   </div>
 </header>
+
+<section class="sandbox-bar" id="sandboxBar">
+  <div>
+    <span class="pill live" style="margin-right:8px"><span class="dot pulse"></span>SANDBOX LIVE</span>
+    Drive from the chat box below OR directly in your terminal:
+    <code class="cli-copy" id="cliSnippet">gents --home /tmp/defra-raft-sandbox/gents-home</code>
+  </div>
+  <button id="stopSandboxBtn" class="btn btn-ghost btn-sm">■ Stop Sandbox</button>
+</section>
 
 <section class="stepper" id="stepper">
   <div class="step" data-step="build"><span class="num">1</span><span>Build CLI &amp; WASM Pack</span></div>
@@ -530,11 +358,15 @@
 </section>
 
 <main>
-  <!-- 1. TOP-LEFT: LIVE 3-NODE MULTI-RAFT TOPOLOGY -->
+  <!-- 1. TOP-LEFT: 3-NODE MULTI-RAFT TOPOLOGY + CHAOS BUTTONS -->
   <section class="card">
     <div class="card-head">
-      <h2>3-Process Multi-Raft Topology &amp; Replication</h2>
-      <span id="clusterSummaryPill" class="pill">group: eval-swarm</span>
+      <h2>3-Process Multi-Raft Topology &amp; Chaos</h2>
+      <div class="card-actions">
+        <button id="killLeaderBtn" class="btn btn-danger btn-sm" disabled>💥 SIGKILL Leader</button>
+        <button id="reviveBtn" class="btn btn-ghost btn-sm" disabled>🔄 Revive Node</button>
+        <span id="clusterSummaryPill" class="pill">group: eval-swarm</span>
+      </div>
     </div>
     <div class="card-body">
       <div class="topo-wrap">
@@ -544,62 +376,62 @@
               <feGaussianBlur stdDeviation="5" result="blur" />
               <feMerge><feMergeNode in="blur" /><feMergeNode in="SourceGraphic" /></feMerge>
             </filter>
-            <filter id="glowCyan" x="-30%" y="-30%" width="160%" height="160%">
-              <feGaussianBlur stdDeviation="4" result="blur" />
-              <feMerge><feMergeNode in="blur" /><feMergeNode in="SourceGraphic" /></feMerge>
-            </filter>
           </defs>
-
-          <!-- Static links between Gents Agent and Cluster + peer mesh -->
           <g id="topoLinks" stroke="#243854" stroke-width="2" fill="none">
             <line id="edge-gents-n0" x1="320" y1="74" x2="320" y2="145" stroke-dasharray="5 5" />
-            <line id="edge-n0-n1" x1="320" y1="175" x2="150" y2="262" />
-            <line id="edge-n0-n2" x1="320" y1="175" x2="490" y2="262" />
-            <line id="edge-n1-n2" x1="150" y1="262" x2="490" y2="262" />
+            <line x1="320" y1="175" x2="150" y2="262" />
+            <line x1="320" y1="175" x2="490" y2="262" />
+            <line x1="150" y1="262" x2="490" y2="262" />
           </g>
-
-          <!-- Animated pulse layer -->
           <g id="pulseLayer"></g>
-
-          <!-- Gents Agent Box at Top -->
           <g id="gentsNode" transform="translate(175, 14)">
             <rect width="290" height="60" rx="10" fill="#121e30" stroke="#38bdf8" stroke-width="1.6" />
             <text x="14" y="24" fill="#38bdf8" font-family="ui-monospace, monospace" font-size="11" font-weight="700">GENTS AGENT + gents/raft (.afb WASM)</text>
-            <text id="gentsNodeSub" x="14" y="44" fill="#9fb6d4" font-family="ui-monospace, monospace" font-size="10.5">Waiting to boot isolated Gents home...</text>
+            <text id="gentsNodeSub" x="14" y="44" fill="#9fb6d4" font-family="ui-monospace, monospace" font-size="10.5">Boot Sandbox or Run Eval to connect...</text>
           </g>
-
-          <!-- 3 Raft OS Process Nodes -->
           <g id="raftNodesLayer"></g>
         </svg>
       </div>
       <div class="topo-legend">
-        <span>Transport: <b>defra-pinc</b> (DID-verified streams)</span>
+        <span>Transport: <b>defra-pinc</b> (DID-verified)</span>
         <span>WAL: <b>RegolithStore x/raft/</b></span>
         <span id="lastPulseText">Last commit: —</span>
       </div>
     </div>
   </section>
 
-  <!-- 2. TOP-RIGHT: GENTS AGENT BRAIN & RAFTCOMMAND STREAM -->
+  <!-- 2. TOP-RIGHT: INTERACTIVE AGENT CHAT & SIGNED RAFTCOMMAND STREAM -->
   <section class="card">
     <div class="card-head">
-      <h2>Gents Agent &amp; Signed RaftCommand Stream</h2>
+      <h2>Drive Gents Agent &amp; Signed RaftCommands</h2>
       <span id="cmdCountPill" class="pill">0 commands</span>
     </div>
     <div class="card-body">
-      <div class="agent-banner" id="agentBanner">
+      <div class="agent-banner">
         <span class="kv-tag">Model: <b id="metaModel">—</b></span>
         <span class="kv-tag">Agent DID: <b id="metaDid">—</b></span>
-        <span class="kv-tag">Pack: <b>gents/defra_raft@0.1.0</b></span>
+        <span class="kv-tag">Group: <b>eval-swarm</b></span>
       </div>
+
+      <form id="chatForm" class="chat-box">
+        <input id="chatInput" type="text" placeholder="Tell the Gents agent what to do on Raft group `eval-swarm`..." disabled />
+        <button id="chatSendBtn" type="submit" class="btn btn-cyan" disabled>Send →</button>
+      </form>
+      <div class="quick-prompts" id="quickPrompts">
+        <button type="button" class="quick-chip" data-prompt="Use the raft tool on group eval-swarm to create KV key `release` with value `v1` using kv cas (expected_version: 0), confirm via command status, and read it back with kv get.">KV CAS release=v1</button>
+        <button type="button" class="quick-chip" data-prompt="Use the raft tool on group eval-swarm to acquire fenced lock `deploy-lock` (omit holder_did so it uses your DID), report its fencing_token, then release it cleanly.">Acquire &amp; Release Lock</button>
+        <button type="button" class="quick-chip" data-prompt="Use the raft tool on group eval-swarm to enqueue task `job-demo-1` into queue `amygdala` with payload `summarize-notes`, claim it, ack it with the returned fencing_token and result `done`, and inspect it.">Amygdala Task Lifecycle</button>
+        <button type="button" class="quick-chip" data-prompt="Run `recovery inspect eval-swarm` using the raft tool and explain whether the checkpoint DAG is linear or forked, naming the exact head_ids and lca_id.">Inspect DAG Lineage</button>
+      </div>
+
       <div class="turns-box" id="turnsBox">
-        <div class="sm-empty">Click "Run Live Eval" to watch the Gents agent drive KV/CAS, Fenced Locks, Amygdala Task Queue, and DAG Fork Inspection live.</div>
+        <div class="sm-empty">Boot Sandbox to drive the Gents agent interactively, or click Run Automated Eval.</div>
       </div>
       <div class="cmd-feed" id="cmdFeed"></div>
     </div>
   </section>
 
-  <!-- 3. MIDDLE-LEFT: COORDINATION STATE MACHINE INSPECTOR -->
+  <!-- 3. MIDDLE-LEFT: LIVE COORDINATION STATE MACHINE -->
   <section class="card">
     <div class="card-head">
       <h2>Live Coordination State Machine (DefraDB Views)</h2>
@@ -613,7 +445,7 @@
         </div>
         <div class="sm-section">
           <h3>Fenced Leases <span id="leaseCount">0</span></h3>
-          <div id="leasePanel"><div class="sm-empty">No active exclusive leases.</div></div>
+          <div id="leasePanel"><div class="sm-empty">0 active exclusive leases.</div></div>
         </div>
         <div class="sm-section full">
           <h3>Amygdala Durable Task Queue <span id="taskCount">0</span></h3>
@@ -627,10 +459,14 @@
   <section class="card">
     <div class="card-head">
       <h2>DefraDB Merkle-DAG Checkpoint Lineage</h2>
-      <span id="dagKindPill" class="pill">EMPTY</span>
+      <div class="card-actions">
+        <button id="checkpointBtn" class="btn btn-ghost btn-sm" disabled>📌 Anchor Checkpoint</button>
+        <button id="forkBtn" class="btn btn-amber btn-sm" disabled>⚠ Inject Dual Fork</button>
+        <span id="dagKindPill" class="pill">EMPTY</span>
+      </div>
     </div>
     <div class="card-body">
-      <svg id="dagSvg" class="dag" viewBox="0 0 600 255"></svg>
+      <svg id="dagSvg" class="dag" viewBox="0 0 600 250"></svg>
       <div class="dag-meta" id="dagMeta">
         <span class="pill">Heads: —</span>
         <span class="pill">LCA: —</span>
@@ -638,10 +474,10 @@
     </div>
   </section>
 
-  <!-- 5. BOTTOM: BEHAVIORAL EVAL SCORECARD & EVENT LOG -->
+  <!-- 5. BOTTOM: SCORECARD & LOG -->
   <section class="card wide">
     <div class="card-head">
-      <h2>Live Eval Behavioral Scorecard &amp; Trace</h2>
+      <h2>Eval Scorecard &amp; Live Event Trace</h2>
       <span id="scorePill" class="pill">0 / 6 checks</span>
     </div>
     <div class="card-body">
@@ -690,16 +526,16 @@ function shortDid(did) {
 }
 
 function esc(str) {
-  return String(str ?? "")
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;");
+  return String(str ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+}
+
+function isSandboxLive() {
+  return state.meta.mode === "sandbox" || state.meta.status === "sandbox";
 }
 
 function renderStepper() {
   document.querySelectorAll("#stepper .step").forEach(el => {
-    const k = el.dataset.step;
-    const st = state.phases[k] || "idle";
+    const st = state.phases[el.dataset.step] || "idle";
     el.classList.remove("running", "done");
     if (st === "running") el.classList.add("running");
     if (st === "done") el.classList.add("done");
@@ -708,30 +544,46 @@ function renderStepper() {
 
 function renderMeta() {
   const m = state.meta;
+  const sandbox = isSandboxLive();
+  const busy = m.status === "running" || m.mode === "eval" || m.mode === "booting";
+
   document.getElementById("metaModel").textContent = m.backend && m.model ? `${m.backend}/${m.model}` : "—";
   document.getElementById("metaDid").textContent = shortDid(m.agent_did);
   document.getElementById("gentsNodeSub").textContent = m.agent_did
     ? `DID ${shortDid(m.agent_did)} • ${m.model || ""}`
-    : "Waiting to boot isolated Gents home...";
+    : "Boot Sandbox or Run Eval to connect...";
+
+  const bar = document.getElementById("sandboxBar");
+  bar.classList.toggle("active", sandbox);
+  if (m.sandbox_home) {
+    document.getElementById("cliSnippet").textContent = `gents --home ${m.sandbox_home}`;
+  }
+
+  document.getElementById("runBtn").disabled = busy;
+  document.getElementById("sandboxBtn").disabled = busy;
+  document.getElementById("chatInput").disabled = !sandbox;
+  document.getElementById("chatSendBtn").disabled = !sandbox;
+  document.getElementById("killLeaderBtn").disabled = !sandbox;
+  document.getElementById("reviveBtn").disabled = !sandbox;
+  document.getElementById("checkpointBtn").disabled = !sandbox;
+  document.getElementById("forkBtn").disabled = !sandbox;
 
   const vp = document.getElementById("verdictPill");
-  const runBtn = document.getElementById("runBtn");
   vp.className = "pill";
-  if (m.status === "running") {
+  if (sandbox) {
+    vp.classList.add("live");
+    vp.innerHTML = `<span class="dot pulse"></span>SANDBOX READY`;
+  } else if (busy) {
     vp.classList.add("running");
-    vp.innerHTML = `<span class="dot pulse"></span>RUNNING`;
-    runBtn.disabled = true;
+    vp.innerHTML = `<span class="dot pulse"></span>${m.mode === "booting" ? "BOOTING" : "RUNNING EVAL"}`;
   } else if (m.verdict === "PASS") {
     vp.classList.add("pass");
     vp.innerHTML = `✓ EVAL PASS (${m.commands_committed ?? 0} cmds)`;
-    runBtn.disabled = false;
   } else if (m.verdict === "FAIL" || m.status === "error") {
     vp.classList.add("fail");
-    vp.textContent = "✗ EVAL FAIL";
-    runBtn.disabled = false;
+    vp.textContent = "✗ FAILED";
   } else {
     vp.textContent = "IDLE";
-    runBtn.disabled = false;
   }
 }
 
@@ -757,16 +609,18 @@ function renderTopology(pulse) {
   for (const n of nodes) {
     const pos = NODE_POS[n.name] || { x: 320, y: 175 };
     const isLeader = n.role === "leader";
-    const stroke = isLeader ? "#10b981" : n.role === "follower" ? "#3b82f6" : "#334155";
-    const fill = isLeader ? "#0b221c" : "#0e1726";
+    const isKilled = n.role === "killed";
+    const stroke = isLeader ? "#10b981" : isKilled ? "#f43f5e" : n.role === "follower" ? "#3b82f6" : "#334155";
+    const fill = isLeader ? "#0b221c" : isKilled ? "#240a12" : "#0e1726";
+    const dash = isKilled ? 'stroke-dasharray="5 4"' : "";
     const filter = isLeader ? 'filter="url(#glowEmerald)"' : "";
-    const roleLabel = isLeader ? "★ LEADER" : (n.role || "idle").toUpperCase();
+    const roleLabel = isLeader ? "★ LEADER" : isKilled ? "✕ KILLED (SIGKILL)" : (n.role || "idle").toUpperCase();
     html += `
       <g transform="translate(${pos.x}, ${pos.y})">
-        <rect class="node-ring" x="-86" y="-34" width="172" height="68" rx="12"
-              fill="${fill}" stroke="${stroke}" stroke-width="${isLeader ? 2.4 : 1.5}" ${filter} />
-        <text x="-74" y="-13" fill="${stroke}" font-family="ui-monospace, monospace" font-size="11" font-weight="700">${esc(n.name.toUpperCase())} • ${esc(roleLabel)}</text>
-        <text x="-74" y="6" fill="#e2ecf8" font-family="ui-monospace, monospace" font-size="11">term=${n.term}  commit=${n.commit_index}  app=${n.applied_index}</text>
+        <rect x="-86" y="-34" width="172" height="68" rx="12"
+              fill="${fill}" stroke="${stroke}" stroke-width="${isLeader ? 2.4 : 1.6}" ${dash} ${filter} />
+        <text x="-74" y="-13" fill="${stroke}" font-family="ui-monospace, monospace" font-size="10.8" font-weight="700">${esc(n.name.toUpperCase())} • ${esc(roleLabel)}</text>
+        <text x="-74" y="6" fill="${isKilled ? "#fda4af" : "#e2ecf8"}" font-family="ui-monospace, monospace" font-size="11">${isKilled ? "process terminated" : `term=${n.term}  commit=${n.commit_index}  app=${n.applied_index}`}</text>
         <text x="-74" y="22" fill="#7e95b3" font-family="ui-monospace, monospace" font-size="9.8">${esc(shortDid(n.did))}</text>
       </g>
     `;
@@ -782,21 +636,20 @@ function renderTopology(pulse) {
   if (pulse && NODE_POS[pulse.from]) {
     document.getElementById("lastPulseText").innerHTML =
       `Last commit: <b>${esc(pulse.op)}</b> (idx=${esc(pulse.index ?? "—")}, leader=${esc(pulse.from)})`;
-    animateReplicationPulse(pulse.from, pulse.op);
+    animateReplicationPulse(pulse.from);
   }
 }
 
-function animateReplicationPulse(leaderName, label) {
+function animateReplicationPulse(leaderName) {
   const layer = document.getElementById("pulseLayer");
   const from = NODE_POS[leaderName];
   if (!from) return;
-
-  // Packet 1: Gents -> Leader
   spawnPacket(layer, 320, 74, from.x, from.y - 34, "#38bdf8", 380);
-  // Packets 2 & 3: Leader -> Followers
   setTimeout(() => {
     for (const [name, pos] of Object.entries(NODE_POS)) {
       if (name === leaderName) continue;
+      const nd = state.nodes.find(x => x.name === name);
+      if (nd && nd.role === "killed") continue;
       spawnPacket(layer, from.x, from.y, pos.x, pos.y, "#10b981", 460);
     }
   }, 220);
@@ -812,10 +665,8 @@ function spawnPacket(layer, x1, y1, x2, y2, color, durationMs) {
   const start = performance.now();
   function step(now) {
     const t = Math.min(1, (now - start) / durationMs);
-    const x = x1 + (x2 - x1) * t;
-    const y = y1 + (y2 - y1) * t;
-    circle.setAttribute("cx", x.toFixed(1));
-    circle.setAttribute("cy", y.toFixed(1));
+    circle.setAttribute("cx", (x1 + (x2 - x1) * t).toFixed(1));
+    circle.setAttribute("cy", (y1 + (y2 - y1) * t).toFixed(1));
     circle.setAttribute("opacity", (1 - t * 0.35).toFixed(2));
     if (t < 1) requestAnimationFrame(step);
     else circle.remove();
@@ -825,9 +676,9 @@ function spawnPacket(layer, x1, y1, x2, y2, color, durationMs) {
 
 function renderTurns() {
   const box = document.getElementById("turnsBox");
-  const keys = Object.keys(state.turns).sort((a, b) => Number(a) - Number(b));
+  const keys = Object.keys(state.turns).sort((a, b) => Number(b) - Number(a));
   if (!keys.length) {
-    box.innerHTML = `<div class="sm-empty">Click "Run Live Eval" to watch the Gents agent drive KV/CAS, Fenced Locks, Amygdala Task Queue, and DAG Fork Inspection live.</div>`;
+    box.innerHTML = `<div class="sm-empty">Boot Sandbox to chat with the live Gents agent (or run gents in your terminal), or click Run Automated Eval.</div>`;
     return;
   }
   box.innerHTML = keys.map(k => {
@@ -835,13 +686,15 @@ function renderTurns() {
     const badge = t.status === "thinking"
       ? `<span class="pill running"><span class="dot pulse"></span>LIVE LLM THINKING</span>`
       : `<span class="pill pass">✓ COMPLETE</span>`;
+    const shortPrompt = (t.prompt || "").length > 130 ? t.prompt.slice(0, 130) + "…" : (t.prompt || "");
     return `
       <div class="turn-card">
         <div class="turn-hdr">
-          <span>Turn ${esc(t.turn)}: ${t.turn === 1 ? "Full Raft Coordination Lifecycle" : "DAG Fork-Lineage & LCA Diagnosis"}</span>
+          <span>Turn #${esc(t.turn)}</span>
           ${badge}
         </div>
-        ${t.reply ? `<div class="turn-reply">${esc(t.reply)}</div>` : `<div class="sm-empty">Agent is invoking gents/raft WASM plugin tools against DefraDB...</div>`}
+        <div class="turn-prompt">&gt; ${esc(shortPrompt)}</div>
+        ${t.reply ? `<div class="turn-reply">${esc(t.reply)}</div>` : `<div class="sm-empty">Agent is calling gents/raft (.afb WASM) tools against DefraDB...</div>`}
       </div>
     `;
   }).join("");
@@ -851,10 +704,6 @@ function renderCommands() {
   const feed = document.getElementById("cmdFeed");
   const items = Array.from(state.commands.values()).reverse();
   document.getElementById("cmdCountPill").textContent = `${items.length} command${items.length === 1 ? "" : "s"}`;
-  if (!items.length) {
-    feed.innerHTML = "";
-    return;
-  }
   feed.innerHTML = items.map(c => {
     const out = c.result?.output || c.result || {};
     const tok = out.fencing_token ? `<span class="token-badge">token #${out.fencing_token}</span>` : "";
@@ -871,8 +720,7 @@ function renderCommands() {
           <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
             <span class="op-badge">${esc(c.op)}</span>
             <span style="color:#9fb6d4">${esc(c.request_id)}</span>
-            ${tok}
-            ${did}
+            ${tok}${did}
           </div>
           <div style="display:flex;gap:6px;align-items:center">${idx}${st}</div>
         </div>
@@ -889,32 +737,19 @@ function renderStateMachine() {
   document.getElementById("leaseCount").textContent = leases.length;
   document.getElementById("taskCount").textContent = tasks.length;
 
-  const kvPanel = document.getElementById("kvPanel");
-  if (!kv.length) {
-    kvPanel.innerHTML = `<div class="sm-empty">No committed KV entries yet.</div>`;
-  } else {
-    kvPanel.innerHTML = `<table class="mini"><thead><tr><th>Key</th><th>Value</th><th>Ver</th></tr></thead><tbody>` +
+  document.getElementById("kvPanel").innerHTML = !kv.length
+    ? `<div class="sm-empty">No committed KV entries yet.</div>`
+    : `<table class="mini"><thead><tr><th>Key</th><th>Value</th><th>Ver</th></tr></thead><tbody>` +
       kv.map(r => `<tr><td><b>${esc(r.key)}</b></td><td style="color:#a7f3d0">${esc(r.value)}</td><td>v${esc(r.version)}</td></tr>`).join("") +
       `</tbody></table>`;
-  }
 
-  const leasePanel = document.getElementById("leasePanel");
-  if (!leases.length) {
-    leasePanel.innerHTML = `<div class="sm-empty">0 active exclusive leases (released / clean).</div>`;
-  } else {
-    leasePanel.innerHTML = leases.map(l => `
-      <div class="task-card">
-        <span><b>${esc(l.name)}</b> → ${esc(shortDid(l.holder_did))}</span>
-        <span class="token-badge">token #${esc(l.fencing_token)}</span>
-      </div>
-    `).join("");
-  }
+  document.getElementById("leasePanel").innerHTML = !leases.length
+    ? `<div class="sm-empty">0 active exclusive leases.</div>`
+    : leases.map(l => `<div class="task-card"><span><b>${esc(l.name)}</b> → ${esc(shortDid(l.holder_did))}</span><span class="token-badge">token #${esc(l.fencing_token)}</span></div>`).join("");
 
-  const taskPanel = document.getElementById("taskPanel");
-  if (!tasks.length) {
-    taskPanel.innerHTML = `<div class="sm-empty">No Amygdala tasks enqueued yet.</div>`;
-  } else {
-    taskPanel.innerHTML = tasks.map(t => `
+  document.getElementById("taskPanel").innerHTML = !tasks.length
+    ? `<div class="sm-empty">No Amygdala tasks enqueued yet.</div>`
+    : tasks.map(t => `
       <div class="task-card">
         <div>
           <b>${esc(t.task_id)}</b>
@@ -929,7 +764,6 @@ function renderStateMachine() {
         </div>
       </div>
     `).join("");
-  }
 }
 
 function renderDag() {
@@ -939,15 +773,9 @@ function renderDag() {
   const { kind, head_ids, lca_id, checkpoints } = state.dag;
 
   pill.className = "pill";
-  if (kind === "linear") {
-    pill.classList.add("pass");
-    pill.textContent = "LINEAR";
-  } else if (kind === "forked") {
-    pill.classList.add("fail");
-    pill.innerHTML = `<span class="dot pulse"></span>FORKED (EXACT LCA DETECTED)`;
-  } else {
-    pill.textContent = "EMPTY";
-  }
+  if (kind === "linear") { pill.classList.add("pass"); pill.textContent = "LINEAR"; }
+  else if (kind === "forked") { pill.classList.add("fail"); pill.innerHTML = `<span class="dot pulse"></span>FORKED (EXACT LCA)`; }
+  else { pill.textContent = "EMPTY"; }
 
   meta.innerHTML = `
     <span class="pill ${kind === "forked" ? "fail" : kind === "linear" ? "pass" : ""}">Heads: ${head_ids.length ? esc(head_ids.join(", ")) : "—"}</span>
@@ -955,21 +783,17 @@ function renderDag() {
   `;
 
   if (!checkpoints.length) {
-    svg.innerHTML = `<text x="300" y="132" text-anchor="middle" fill="#536781" font-family="ui-monospace, monospace" font-size="12">No RaftCheckpoint documents anchored yet...</text>`;
+    svg.innerHTML = `<text x="300" y="128" text-anchor="middle" fill="#536781" font-family="ui-monospace, monospace" font-size="12">No RaftCheckpoint documents anchored yet...</text>`;
     return;
   }
 
-  // Compute DAG depth per checkpoint
   const byId = Object.fromEntries(checkpoints.map(c => [c.checkpoint_id, c]));
   const depthOf = (id, seen = new Set()) => {
     if (seen.has(id)) return 0;
     seen.add(id);
-    const c = byId[id];
-    const p = c?.parent_checkpoint_id;
-    if (!p || !byId[p]) return 0;
-    return 1 + depthOf(p, seen);
+    const p = byId[id]?.parent_checkpoint_id;
+    return (!p || !byId[p]) ? 0 : 1 + depthOf(p, seen);
   };
-
   const cols = new Map();
   for (const c of checkpoints) {
     const d = depthOf(c.checkpoint_id);
@@ -980,9 +804,9 @@ function renderDag() {
   const pos = {};
   for (const [d, list] of cols.entries()) {
     list.sort((a, b) => a.checkpoint_id.localeCompare(b.checkpoint_id));
-    const x = maxDepth === 0 ? 300 : 120 + (d / maxDepth) * 360;
+    const x = maxDepth === 0 ? 300 : 115 + (d / maxDepth) * 370;
     list.forEach((c, idx) => {
-      const y = list.length === 1 ? 128 : 66 + (idx / (list.length - 1)) * 124;
+      const y = list.length === 1 ? 125 : 62 + (idx / (list.length - 1)) * 126;
       pos[c.checkpoint_id] = { x, y };
     });
   }
@@ -998,7 +822,6 @@ function renderDag() {
       edgesHtml += `<path d="M ${a.x + 76} ${a.y} C ${midX} ${a.y}, ${midX} ${b.y}, ${b.x - 76} ${b.y}" stroke="${col}" stroke-width="2.2" fill="none" />`;
     }
   }
-
   let nodesHtml = "";
   for (const c of checkpoints) {
     const p = pos[c.checkpoint_id];
@@ -1012,7 +835,7 @@ function renderDag() {
       <g transform="translate(${p.x}, ${p.y})">
         <rect x="-76" y="-29" width="152" height="58" rx="9" fill="${fill}" stroke="${stroke}" stroke-width="2" />
         <text x="-66" y="-11" fill="${stroke}" font-family="ui-monospace, monospace" font-size="9.8" font-weight="700">${esc(tag)}</text>
-        <text x="-66" y="6" fill="#e2ecf8" font-family="ui-monospace, monospace" font-size="10.8" font-weight="600">${esc(c.checkpoint_id)}</text>
+        <text x="-66" y="6" fill="#e2ecf8" font-family="ui-monospace, monospace" font-size="10.5" font-weight="600">${esc(c.checkpoint_id)}</text>
         <text x="-66" y="21" fill="#8ea6c4" font-family="ui-monospace, monospace" font-size="9.5">term=${c.term} idx=${c.last_index}</text>
       </g>
     `;
@@ -1027,19 +850,10 @@ function renderChecks() {
   const sp = document.getElementById("scorePill");
   sp.className = "pill" + (passed === all.length ? " pass" : "");
   sp.textContent = `${passed} / ${all.length} checks`;
-
   grid.innerHTML = all.map(c => {
     const cls = c.passed === true ? "ok" : c.passed === false ? "bad" : "";
     const icon = c.passed === true ? "✓" : c.passed === false ? "✗" : "·";
-    return `
-      <div class="check-tile ${cls}">
-        <div class="check-icon">${icon}</div>
-        <div>
-          <div class="check-label">${esc(c.label)}</div>
-          <div class="check-detail">${esc(c.detail || "")}</div>
-        </div>
-      </div>
-    `;
+    return `<div class="check-tile ${cls}"><div class="check-icon">${icon}</div><div><div class="check-label">${esc(c.label)}</div><div class="check-detail">${esc(c.detail || "")}</div></div></div>`;
   }).join("");
 }
 
@@ -1053,96 +867,92 @@ function renderLogs() {
 }
 
 function renderAll() {
-  renderStepper();
-  renderMeta();
-  renderTopology();
-  renderTurns();
-  renderCommands();
-  renderStateMachine();
-  renderDag();
-  renderChecks();
-  renderLogs();
+  renderStepper(); renderMeta(); renderTopology(); renderTurns();
+  renderCommands(); renderStateMachine(); renderDag(); renderChecks(); renderLogs();
 }
 
 function handleEvent(ev) {
   const { kind, data, ts } = ev;
-  if (kind === "reset") {
-    state = freshState();
-    renderAll();
-    return;
-  }
-  if (kind === "run_meta") {
-    state.meta = { ...state.meta, ...data };
-    renderMeta();
-  } else if (kind === "phase") {
-    state.phases[data.step] = data.status;
-    renderStepper();
-  } else if (kind === "cluster_status") {
-    state.nodes = data.nodes || [];
-    renderTopology(data.pulse || null);
-  } else if (kind === "raft_command") {
+  if (kind === "reset") { state = freshState(); renderAll(); return; }
+  if (kind === "run_meta") { state.meta = { ...state.meta, ...data }; renderMeta(); }
+  else if (kind === "phase") { state.phases[data.step] = data.status; renderStepper(); }
+  else if (kind === "cluster_status") { state.nodes = data.nodes || []; renderTopology(data.pulse || null); }
+  else if (kind === "raft_command") {
     const prev = state.commands.get(data.request_id) || {};
     state.commands.set(data.request_id, { ...prev, ...data });
     renderCommands();
-  } else if (kind === "state_snapshot") {
-    state.sm = data;
-    renderStateMachine();
-  } else if (kind === "checkpoint_dag") {
-    state.dag = data;
-    renderDag();
-  } else if (kind === "agent_turn") {
-    state.turns[data.turn] = data;
-    renderTurns();
-  } else if (kind === "eval_check") {
-    state.checks[data.key] = data;
-    renderChecks();
-  } else if (kind === "log") {
-    state.logs.push({ ts, level: data.level || "info", msg: data.msg });
-    renderLogs();
   }
+  else if (kind === "state_snapshot") { state.sm = data; renderStateMachine(); }
+  else if (kind === "checkpoint_dag") { state.dag = data; renderDag(); }
+  else if (kind === "agent_turn") { state.turns[data.turn] = data; renderTurns(); }
+  else if (kind === "eval_check") { state.checks[data.key] = data; renderChecks(); }
+  else if (kind === "log") { state.logs.push({ ts, level: data.level || "info", msg: data.msg }); renderLogs(); }
 }
 
-// Connect SSE
+async function postJson(url, body = {}) {
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok && data.error) {
+    state.logs.push({ ts: Date.now() / 1000, level: "error", msg: data.error });
+    renderLogs();
+  }
+  return data;
+}
+
 function connectSSE() {
   const pill = document.getElementById("ssePill");
   const es = new EventSource("/api/events");
-  es.onopen = () => {
-    pill.className = "pill live";
-    pill.innerHTML = `<span class="dot pulse"></span>LIVE SSE`;
-  };
-  es.onmessage = (msg) => {
-    try {
-      handleEvent(JSON.parse(msg.data));
-    } catch (e) {
-      console.error("bad event", e);
-    }
-  };
-  es.onerror = () => {
-    pill.className = "pill warn";
-    pill.textContent = "RECONNECTING";
-  };
+  es.onopen = () => { pill.className = "pill live"; pill.innerHTML = `<span class="dot pulse"></span>LIVE SSE`; };
+  es.onmessage = (msg) => { try { handleEvent(JSON.parse(msg.data)); } catch (_) {} };
+  es.onerror = () => { pill.className = "pill warn"; pill.textContent = "RECONNECTING"; };
 }
 
-// Fetch defaults & wire run button
 async function init() {
   renderAll();
   try {
     const st = await fetch("/api/status").then(r => r.json());
     document.getElementById("backendSelect").value = st.backend || "openrouter";
     document.getElementById("modelInput").value = st.model || "openai/gpt-4.1-mini";
-    if (st.running) document.getElementById("runBtn").disabled = true;
   } catch (_) {}
 
-  document.getElementById("runBtn").addEventListener("click", async () => {
-    const backend = document.getElementById("backendSelect").value;
-    const model = document.getElementById("modelInput").value.trim();
-    document.getElementById("runBtn").disabled = true;
-    await fetch("/api/run", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ backend, model }),
+  document.getElementById("sandboxBtn").addEventListener("click", () => {
+    postJson("/api/sandbox/start", {
+      backend: document.getElementById("backendSelect").value,
+      model: document.getElementById("modelInput").value.trim(),
     });
   });
+  document.getElementById("stopSandboxBtn").addEventListener("click", () => postJson("/api/sandbox/stop"));
+  document.getElementById("runBtn").addEventListener("click", () => {
+    postJson("/api/run", {
+      backend: document.getElementById("backendSelect").value,
+      model: document.getElementById("modelInput").value.trim(),
+    });
+  });
+
+  document.getElementById("chatForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const input = document.getElementById("chatInput");
+    const prompt = input.value.trim();
+    if (!prompt) return;
+    input.value = "";
+    await postJson("/api/sandbox/chat", { prompt });
+  });
+
+  document.querySelectorAll("#quickPrompts .quick-chip").forEach(btn => {
+    btn.addEventListener("click", async () => {
+      if (!isSandboxLive()) return;
+      await postJson("/api/sandbox/chat", { prompt: btn.dataset.prompt });
+    });
+  });
+
+  document.getElementById("killLeaderBtn").addEventListener("click", () => postJson("/api/sandbox/kill-leader"));
+  document.getElementById("reviveBtn").addEventListener("click", () => postJson("/api/sandbox/revive"));
+  document.getElementById("checkpointBtn").addEventListener("click", () => postJson("/api/sandbox/checkpoint"));
+  document.getElementById("forkBtn").addEventListener("click", () => postJson("/api/sandbox/inject-fork"));
 
   connectSSE();
 }

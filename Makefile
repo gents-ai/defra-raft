@@ -25,6 +25,6 @@ eval-gents:
 	python3 scripts/eval/run_gents_live_eval.py
 
 eval-ui:
-	python3 scripts/eval/visualizer.py --port 8787
+	python3 scripts/eval/visualizer.py --port 8787 --sandbox
 
 verify: lean-check-sorry lean-build tla-check test
