@@ -1,5 +1,5 @@
 import Lean
-import DefraRaft.Conformance.Family
+import Proofs.Conformance.Family
 
 /-! Pure deterministic Coordination State Machine applied on Raft commit:
 - Monotonic replicated logical clock (`clockTick`) — immune to clock regression

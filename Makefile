@@ -1,17 +1,31 @@
 .PHONY: lean-build lean-check-sorry lean-regen tla-check test actor-build pack-build maelstrom verify
 
+GENTS_REPO ?= $(CURDIR)/proofs/.lake/packages/proofs
+TLA_CHECK := $(GENTS_REPO)/crates/gents/proofs/tla/scripts/tla_check.py
+GENTS ?= gents
+
 lean-build:
-	cd proofs/lean && lake build
+	cd proofs && lake build contracts
 
 lean-check-sorry:
-	@! rg -n '(^|\s)(sorry|admit|axiom|unsafe)\b' proofs/lean/DefraRaft --glob '*.lean' | grep -v -- '--'
+	@! rg -n '(^|\s)(sorry|admit|axiom|unsafe)\b' proofs/DefraRaft --glob '*.lean' | grep -v -- '--'
 
 lean-regen: lean-build
 	cargo run -p defra-raft-conformance --example regen
 
-tla-check:
-	python3 proofs/tla/scripts/tla_check.py check-headers
-	python3 proofs/tla/scripts/tla_check.py run --all
+tla-check: lean-build
+	python3 "$(TLA_CHECK)" check-headers \
+		--tla-dir proofs/tla \
+		--repo-root . \
+		--library-dir "$(GENTS_REPO)/crates/gents/proofs/tla/generated" \
+		--schema "$(GENTS_REPO)/crates/gents-lean-vocab/families.schema.json" \
+		--schema proofs/families.schema.json \
+		--proofs-dir proofs/DefraRaft \
+		--proofs-dir "$(GENTS_REPO)/crates/gents/proofs/Proofs"
+	python3 "$(TLA_CHECK)" run --all \
+		--tla-dir proofs/tla \
+		--repo-root . \
+		--library-dir "$(GENTS_REPO)/crates/gents/proofs/tla/generated"
 
 actor-build:
 	cargo build --manifest-path crates/raft-actor/Cargo.toml --target wasm32-wasip1 --release
@@ -26,8 +40,6 @@ actor-build:
 test:
 	RUST_MIN_STACK=16777216 cargo test --workspace
 	cargo test --manifest-path crates/raft-actor/Cargo.toml
-
-GENTS ?= gents
 
 pack-build: actor-build
 	mkdir -p dist

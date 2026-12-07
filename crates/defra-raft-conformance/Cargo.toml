@@ -5,6 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+gents-lean-contract = { git = "https://github.com/gents-ai/gents", rev = "676489426d6dcd81d6235c7199eac925025602e1" }
+gents-lean-vocab = { git = "https://github.com/gents-ai/gents", rev = "676489426d6dcd81d6235c7199eac925025602e1" }
 serde.workspace = true
 serde_json.workspace = true
 

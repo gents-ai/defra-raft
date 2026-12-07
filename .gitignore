@@ -1,7 +1,7 @@
 /target/
 **/target/
 /dist/
-/proofs/lean/.lake/
+/proofs/.lake/
 /proofs/tla/states/
 **/*.dot
 **/*.DS_Store

@@ -129,13 +129,13 @@ jobs:
             | sh -s -- -y --default-toolchain none
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
 
-      - name: Build Lean 4 models and run Rust + actor tests
+      - name: Build Lean 4 models and run TLA+, Rust, and actor tests
         run: |
           set -euo pipefail
           make lean-check-sorry
           make lean-build
-          python3 -c "import sys; sys.path.insert(0, 'proofs/tla/scripts'); import tla_check; print(tla_check.ensure_tla2tools())"
-          cargo test --workspace
+          make tla-check
+          RUST_MIN_STACK=16777216 cargo test --workspace
           cargo test --manifest-path crates/raft-actor/Cargo.toml
 
       - name: Build and verify gents/raft .pack

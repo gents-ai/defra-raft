@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 
 use defra_raft_conformance::families;
 use defra_raft_conformance::family::{checked_in_schema_text, live_schema_text};
-use defra_raft_conformance::tla::{checked_in_modules, generated_dir, render_modules, tla_dir};
+use defra_raft_conformance::{load_raw_snapshot_json, tla_dir, tla_generated_dir};
+use gents_lean_vocab::tla::render_modules_from_snapshots;
 use defra_raft_core::{
     append_decision, apply_barrier_arrive, apply_group_tune, apply_kv_cas, apply_lock_acquire,
     apply_lock_release, apply_lock_renew, apply_task_ack, apply_task_claim, apply_task_enqueue,
@@ -51,11 +52,25 @@ fn family_schema_is_current() {
 
 #[test]
 fn generated_tla_modules_are_current() {
-    let snapshot = defra_raft_conformance::lean_contract_snapshot();
-    let live = render_modules(snapshot, &tla_dir()).expect("render TLA modules");
+    let raw = load_raw_snapshot_json().expect("load raw DefraRaft Lean snapshot");
+    let live = render_modules_from_snapshots(&[&raw], &tla_dir()).expect("render TLA modules");
+    let gen_dir = tla_generated_dir();
+    let mut checked_in = BTreeMap::new();
+    if let Ok(entries) = fs::read_dir(&gen_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().is_some_and(|e| e == "tla") {
+                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    checked_in.insert(
+                        name.to_owned(),
+                        fs::read_to_string(&path).expect("read generated TLA module"),
+                    );
+                }
+            }
+        }
+    }
     assert_eq!(
-        live,
-        checked_in_modules(&generated_dir()),
+        live, checked_in,
         "generated TLA+ LeanDecision modules are stale; run `make lean-regen`"
     );
 }
