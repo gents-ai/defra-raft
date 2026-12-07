@@ -35,8 +35,9 @@ pack-build: actor-build
 MAELSTROM ?= $(HOME)/.cache/maelstrom/maelstrom/maelstrom
 
 maelstrom:
-	cargo build --release -p defra-raft-core --example maelstrom_lin_kv
+	cargo build --release -p defra-raft-core --example maelstrom_lin_kv --example maelstrom_txn_rw
 	@"$(MAELSTROM)" test -w lin-kv --bin "$$PWD/target/release/examples/maelstrom_lin_kv" --node-count 3 --concurrency 2n --rate 25 --time-limit 25 --nemesis partition --nemesis-interval 5 --consistency-models linearizable
 	@"$(MAELSTROM)" test -w lin-kv --bin "$$PWD/target/release/examples/maelstrom_lin_kv" --node-count 5 --concurrency 2n --rate 20 --time-limit 25 --latency 50 --latency-dist exponential --nemesis partition --nemesis-interval 3 --consistency-models linearizable
+	@"$(MAELSTROM)" test -w txn-rw-register --bin "$$PWD/target/release/examples/maelstrom_txn_rw" --node-count 5 --concurrency 4n --rate 40 --time-limit 25 --max-txn-length 4 --consistency-models strict-serializable --latency 50 --latency-dist exponential --nemesis partition --nemesis-interval 3
 
 verify: lean-check-sorry lean-build tla-check test actor-build

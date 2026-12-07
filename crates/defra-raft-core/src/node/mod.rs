@@ -336,7 +336,9 @@ impl RaftNode {
     pub fn self_did(&self) -> &str { &self.cfg.self_did }
     pub fn role(&self) -> Role { self.role }
     pub fn current_term(&self) -> u64 { self.hard_state.current_term }
+    pub fn voted_for(&self) -> Option<&str> { self.hard_state.voted_for.as_deref() }
     pub fn leader_did(&self) -> Option<&str> { self.leader_did.as_deref() }
+    pub fn leader_fresh(&self) -> bool { self.leader_fresh }
     pub fn commit_index(&self) -> u64 { self.commit_index }
     pub fn conf(&self) -> &ConfState { &self.conf }
     pub fn snapshot_index(&self) -> u64 { self.snapshot_meta.index }
