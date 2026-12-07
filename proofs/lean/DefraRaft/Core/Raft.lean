@@ -513,4 +513,91 @@ def compareLogFamily : Conformance.Family CompareLogInput LogOrder :=
   , model := fun i => compareLog i.candTerm i.candIndex i.voterTerm i.voterIndex
   }
 
+/-- Leader fast-backup `nextIndex` update on a rejected `AppendEntriesResp` (Ongaro §5.3).
+Searches the leader's in-memory entries (from the tail) for `conflictTerm`; if all entries
+of `conflictTerm` were compacted into the leader's snapshot (`snapshotIndex > 0` and
+`snapshotTerm == conflictTerm`), jumps directly to `snapshotIndex + 1` instead of
+triggering an unnecessary `InstallSnapshot`. Always floors at `prevMatch + 1`. -/
+def computeNextIndexOnConflict
+    (log : LogState)
+    (prevMatch currentNext : Nat)
+    (conflictTerm conflictIndex : Option Nat) : Nat :=
+  let rawNext :=
+    match conflictTerm, conflictIndex with
+    | some ct, some ci =>
+      match log.entries.reverse.find? (fun e => e.term == ct) with
+      | some e => e.index + 1
+      | none =>
+        if log.snapshotIndex > 0 && log.snapshotTerm == ct then
+          log.snapshotIndex + 1
+        else
+          max ci 1
+    | _, some ci => max ci 1
+    | _, none => max (currentNext - 1) 1
+  max rawNext (prevMatch + 1)
+
+/-- **Conflict Backup Floor Theorem (zero `sorry`)**:
+Fast-backup `nextIndex` never regresses to or below `prevMatch` (and is strictly positive). -/
+theorem computeNextIndexOnConflict_ge_prevMatch_succ
+    (log : LogState) (prevMatch currentNext : Nat)
+    (conflictTerm conflictIndex : Option Nat) :
+    computeNextIndexOnConflict log prevMatch currentNext conflictTerm conflictIndex ≥ prevMatch + 1 := by
+  unfold computeNextIndexOnConflict
+  exact Nat.le_max_right _ _
+
+/-- **Compacted Snapshot Fast-Backup Theorem (zero `sorry`)**:
+When `conflictTerm` matches the leader's compacted snapshot term (and is absent from the
+in-memory suffix) with `prevMatch ≤ snapshotIndex`, the leader jumps directly to
+`snapshotIndex + 1`, avoiding an unnecessary `InstallSnapshot`. -/
+theorem computeNextIndexOnConflict_snapshot_term_hit
+    (log : LogState) (prevMatch currentNext ct ci : Nat)
+    (hnone : log.entries.reverse.find? (fun e => e.term == ct) = none)
+    (hpos : log.snapshotIndex > 0)
+    (hterm : log.snapshotTerm = ct)
+    (hmatch : prevMatch ≤ log.snapshotIndex) :
+    computeNextIndexOnConflict log prevMatch currentNext (some ct) (some ci) = log.snapshotIndex + 1 := by
+  unfold computeNextIndexOnConflict
+  simp only [hnone, hterm, beq_self_eq_true, Bool.and_true, decide_eq_true hpos, ↓reduceIte]
+  omega
+
+structure NextIndexConflictInput where
+  log : LogState
+  prevMatch : Nat
+  currentNext : Nat
+  conflictTerm : Option Nat
+  conflictIndex : Option Nat
+  deriving Repr, ToJson
+
+@[conformance_family]
+def nextIndexConflictFamily : Conformance.Family NextIndexConflictInput Nat :=
+  let e (i t : Nat) : LogEntry := { index := i, term := t, command := "op" }
+  { inputs :=
+      [ -- Leader finds conflictTerm in its in-memory suffix -> last matching index + 1
+        { log := { snapshotIndex := 0, snapshotTerm := 0, entries := [e 1 1, e 2 1, e 3 2] }
+        , prevMatch := 0, currentNext := 4, conflictTerm := some 1, conflictIndex := some 1 }
+      , -- Leader does not have conflictTerm -> jumps to conflictIndex
+        { log := { snapshotIndex := 0, snapshotTerm := 0, entries := [e 1 1, e 2 3] }
+        , prevMatch := 0, currentNext := 3, conflictTerm := some 2, conflictIndex := some 2 }
+      , -- Leader compacted conflictTerm into snapshot -> jumps straight to snapshotIndex + 1
+        { log := { snapshotIndex := 10, snapshotTerm := 2, entries := [e 11 3, e 12 3] }
+        , prevMatch := 0, currentNext := 12, conflictTerm := some 2, conflictIndex := some 1 }
+      , -- Leader snapshot term differs from conflictTerm -> falls back to conflictIndex
+        { log := { snapshotIndex := 10, snapshotTerm := 3, entries := [e 11 4] }
+        , prevMatch := 0, currentNext := 12, conflictTerm := some 2, conflictIndex := some 5 }
+      , -- Stale conflict never moves nextIndex at or below prevMatch
+        { log := { snapshotIndex := 0, snapshotTerm := 0, entries := [e 1 1, e 2 2, e 3 2] }
+        , prevMatch := 3, currentNext := 4, conflictTerm := some 1, conflictIndex := some 1 }
+      , -- Missing conflictTerm uses conflictIndex directly
+        { log := { snapshotIndex := 0, snapshotTerm := 0, entries := [e 1 1, e 2 1] }
+        , prevMatch := 0, currentNext := 5, conflictTerm := none, conflictIndex := some 3 }
+      , -- Neither conflictTerm nor conflictIndex decrements currentNext floored at 1
+        { log := { snapshotIndex := 0, snapshotTerm := 0, entries := [] }
+        , prevMatch := 0, currentNext := 1, conflictTerm := none, conflictIndex := none }
+      , { log := { snapshotIndex := 0, snapshotTerm := 0, entries := [] }
+        , prevMatch := 0, currentNext := 5, conflictTerm := none, conflictIndex := none }
+      ]
+  , model := fun i =>
+      computeNextIndexOnConflict i.log i.prevMatch i.currentNext i.conflictTerm i.conflictIndex
+  }
+
 end RaftCore

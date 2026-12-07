@@ -31,6 +31,7 @@ impl RaftNode {
             self.votes_granted.insert(self.cfg.self_did.clone());
         }
         actions.push(RaftAction::RedrawElectionTimeout);
+        self.leader_fresh = false;
         self.set_leader(None, actions);
 
         let tally = if pre_vote { self.pre_votes_granted.len() } else { self.votes_granted.len() };

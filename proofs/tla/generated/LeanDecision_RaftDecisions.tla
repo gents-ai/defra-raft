@@ -340,6 +340,28 @@ mayProposeConfChange_table ==
 mayProposeConfChange(role, committed_in_current_term, has_pending_conf, action, target_kind, is_sole_voter) ==
   mayProposeConfChange_table[<<role, committed_in_current_term, has_pending_conf, action, target_kind, is_sole_voter>>]
 
+\* Lean `RaftDecisions.mayServeReadIndex`.
+mayServeReadIndex_table ==
+  ((((<<"follower", FALSE, FALSE>> :> FALSE
+      @@ <<"follower", FALSE, TRUE>> :> FALSE)
+     @@ (<<"follower", TRUE, FALSE>> :> FALSE
+         @@ <<"follower", TRUE, TRUE>> :> FALSE))
+    @@ ((<<"pre_candidate", FALSE, FALSE>> :> FALSE
+         @@ <<"pre_candidate", FALSE, TRUE>> :> FALSE)
+        @@ (<<"pre_candidate", TRUE, FALSE>> :> FALSE
+            @@ <<"pre_candidate", TRUE, TRUE>> :> FALSE)))
+   @@ (((<<"candidate", FALSE, FALSE>> :> FALSE
+         @@ <<"candidate", FALSE, TRUE>> :> FALSE)
+        @@ (<<"candidate", TRUE, FALSE>> :> FALSE
+            @@ <<"candidate", TRUE, TRUE>> :> FALSE))
+       @@ ((<<"leader", FALSE, FALSE>> :> FALSE
+            @@ <<"leader", FALSE, TRUE>> :> FALSE)
+           @@ (<<"leader", TRUE, FALSE>> :> FALSE
+               @@ <<"leader", TRUE, TRUE>> :> TRUE))))
+
+mayServeReadIndex(role, committed_in_current_term, heartbeat_quorum_confirmed) ==
+  mayServeReadIndex_table[<<role, committed_in_current_term, heartbeat_quorum_confirmed>>]
+
 \* Lean `RaftDecisions.termAction`.
 termAction_table ==
   ((((<<"lt", "follower">> :> "reject_stale"

@@ -7,7 +7,9 @@ use crate::decisions::{
     append_decision, may_serve_read_index, term_action, AppendVerdict, MemberKind, Role,
     TermAction,
 };
-use crate::log::{cmp_nat, compute_commit_index, is_quorum};
+use crate::log::{
+    cmp_nat, compute_commit_index, compute_next_index_on_conflict, is_quorum,
+};
 
 use super::{
     sha256_hex, AppendReq, AppendResp, EntryPayload, IncomingSnapshot, InstallSnapReq,
@@ -329,18 +331,14 @@ impl RaftNode {
         } else {
             let prev_match = self.match_index.get(&resp.from_did).copied().unwrap_or(0);
             let current_next = self.next_index.get(&resp.from_did).copied().unwrap_or(1);
-            let raw_next = match (resp.conflict_term, resp.conflict_index) {
-                (Some(ct), Some(ci)) => self
-                    .entries
-                    .iter()
-                    .rev()
-                    .find(|e| e.term == ct)
-                    .map_or_else(|| ci.max(1), |e| e.index.saturating_add(1)),
-                (_, Some(ci)) => ci.max(1),
-                _ => current_next.saturating_sub(1).max(1),
-            };
-            self.next_index
-                .insert(resp.from_did.clone(), raw_next.max(prev_match.saturating_add(1)));
+            let next_idx = compute_next_index_on_conflict(
+                &self.log_state_view(),
+                prev_match,
+                current_next,
+                resp.conflict_term,
+                resp.conflict_index,
+            );
+            self.next_index.insert(resp.from_did.clone(), next_idx);
             self.send_append_or_snapshot(&resp.from_did, self.max_read_ctx(), actions);
         }
 

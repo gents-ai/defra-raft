@@ -1,8 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use defra_raft_core::{
-    AppendReq, ConfChangeAction, ConfState, EntryPayload, HardState, ProposeError, RaftAction,
-    RaftConfig, RaftEntry, RaftMessage, RaftNode, Role, SnapshotData, SnapshotMeta, VoteReq,
+    AppendReq, AppendResp, ConfChangeAction, ConfState, EntryPayload, HardState, ProposeError,
+    RaftAction, RaftConfig, RaftEntry, RaftMessage, RaftNode, Role, SnapshotData, SnapshotMeta,
+    VoteReq,
 };
 
 struct EdgeCluster {
@@ -401,5 +402,464 @@ fn out_of_order_old_append_entries_never_truncates_matching_suffix() {
             to_did,
             msg: RaftMessage::AppendEntriesResp(r)
         } if to_did == "n1" && r.success && r.match_index == 2
+    )));
+}
+
+/// Regression for Bug #1 (modeled in `MCRaftSafety_Red_StaleLeaderFresh`):
+/// when `TimeoutNow` forces a healthy follower (`leader_fresh = true`) to start a campaign,
+/// `start_campaign` MUST clear `leader_fresh = false` so the new `Candidate` does not wrongly
+/// reject a valid higher-term unforced `RequestVoteReq` if the transfer races or splits.
+#[test]
+fn forced_transfer_clears_leader_fresh_so_concurrent_higher_term_vote_succeeds() {
+    let mut c = EdgeCluster::new(&["n1", "n2", "n3"], true);
+    let leader = c.elect_healthy_leader();
+    let healthy_term = c.nodes[&leader].current_term();
+    let target = ["n1", "n2", "n3"]
+        .into_iter()
+        .find(|d| *d != leader)
+        .unwrap()
+        .to_owned();
+    let other = ["n1", "n2", "n3"]
+        .into_iter()
+        .find(|d| *d != leader && *d != target)
+        .unwrap()
+        .to_owned();
+
+    // Deliver TimeoutNow directly to `target` while `target` has `leader_fresh = true`.
+    let _ = c.nodes.get_mut(&target).unwrap().step_message(RaftMessage::TimeoutNow {
+        term: healthy_term,
+        from_did: leader.clone(),
+    });
+    assert_eq!(c.nodes[&target].role(), Role::Candidate);
+    assert_eq!(c.nodes[&target].current_term(), healthy_term + 1);
+
+    // Now `other` sends a valid higher-term unforced RequestVoteReq(term = healthy_term + 2).
+    // `target` MUST step down and grant the vote (proving `leader_fresh` was cleared!).
+    let last_idx = c.nodes[&target].last_index();
+    let last_term = c.nodes[&target].last_term();
+    let actions = c
+        .nodes
+        .get_mut(&target)
+        .unwrap()
+        .step_message(RaftMessage::RequestVoteReq(VoteReq {
+            term: healthy_term + 2,
+            candidate_did: other.clone(),
+            last_log_index: last_idx,
+            last_log_term: last_term,
+            force: false,
+        }));
+    assert_eq!(c.nodes[&target].role(), Role::Follower);
+    assert_eq!(c.nodes[&target].current_term(), healthy_term + 2);
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        RaftAction::Send {
+            to_did,
+            msg: RaftMessage::RequestVoteResp(r)
+        } if to_did == &other && r.granted && r.term == healthy_term + 2
+    )));
+}
+
+/// Regression for Bug #2 (modeled in Lean `RaftCore.computeNextIndexOnConflict`):
+/// when a leader compacted `conflict_term` into its snapshot (`snapshot_index = 10, snapshot_term = 2`)
+/// and receives a conflict reply `(conflict_term = 2, conflict_index = 1)`, it MUST jump directly
+/// to `next_index = 11` and replicate via `AppendEntriesReq` instead of shipping `InstallSnapshotReq`.
+#[test]
+fn compacted_snapshot_conflict_term_jumps_past_snapshot_without_install_snapshot() {
+    let conf = ConfState::with_voters(vec!["n1".into(), "n2".into(), "n3".into()]);
+    let snap = SnapshotData {
+        meta: SnapshotMeta { index: 10, term: 2, conf: conf.clone() },
+        bytes: b"{}".to_vec(),
+    };
+    let mut leader = RaftNode::new(
+        RaftConfig::new("n1"),
+        HardState { current_term: 2, voted_for: Some("n1".into()) },
+        Some(snap),
+        vec![RaftEntry { index: 11, term: 3, payload: EntryPayload::Command { data: b"k11".to_vec() } }],
+        conf,
+    );
+    // Elect `n1` as leader in term 3 via single-step vote quorum.
+    let _ = leader.step_message(RaftMessage::TimeoutNow {
+        term: 2,
+        from_did: "n2".into(),
+    });
+    // Force campaign directly using tick (pre_vote=true -> let's use pre_vote=false node below).
+    let mut cfg = RaftConfig::new("n1");
+    cfg.pre_vote = false;
+    cfg.election_timeout_ticks = 2;
+    let conf = ConfState::with_voters(vec!["n1".into(), "n2".into(), "n3".into()]);
+    let snap = SnapshotData {
+        meta: SnapshotMeta { index: 10, term: 2, conf: conf.clone() },
+        bytes: b"{}".to_vec(),
+    };
+    leader = RaftNode::new(
+        cfg,
+        HardState { current_term: 2, voted_for: None },
+        Some(snap),
+        vec![RaftEntry { index: 11, term: 3, payload: EntryPayload::Command { data: b"k11".to_vec() } }],
+        conf,
+    );
+    leader.tick();
+    leader.tick();
+    assert_eq!(leader.role(), Role::Candidate);
+    let _ = leader.step_message(RaftMessage::RequestVoteResp(defra_raft_core::VoteResp {
+        term: 3,
+        from_did: "n2".into(),
+        granted: true,
+    }));
+    assert_eq!(leader.role(), Role::Leader);
+
+    // Follower `n3` had [1..10(t=2), 11(t=2)] and rejects AppendEntries with conflict_term=2, conflict_index=1.
+    let actions = leader.step_message(RaftMessage::AppendEntriesResp(AppendResp {
+        term: 3,
+        from_did: "n3".into(),
+        success: false,
+        match_index: 0,
+        conflict_index: Some(1),
+        conflict_term: Some(2),
+        read_ctx: None,
+    }));
+
+    assert!(
+        !actions.iter().any(|a| matches!(a, RaftAction::Send { msg: RaftMessage::InstallSnapshotReq(_), .. })),
+        "must NOT ship InstallSnapshot when conflict_term matches leader snapshot_term"
+    );
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        RaftAction::Send {
+            to_did,
+            msg: RaftMessage::AppendEntriesReq(req)
+        } if to_did == "n3" && req.prev_log_index == 10 && req.prev_log_term == 2
+    )));
+}
+
+/// etcd-io/raft `TestPreVote` with asymmetric bridge partition (`n1 <-> n2 <-> n3`, `n1 <-/-> n3`):
+/// while `n1` leads via `{n1, n2}`, `n3` repeatedly times out and sends `PreVoteReq` to `n2`.
+/// `n2` rejects `n3` because `leader_fresh = true`, so `n1`'s term is NEVER disrupted; once `n1`
+/// is isolated, `{n2, n3}` cleanly elect a new leader and commit writes.
+#[test]
+fn asymmetric_partition_prevote_never_disrupts_leader_and_recovers_on_failover() {
+    let mut c = EdgeCluster::new(&["n1", "n2", "n3"], true);
+    let leader = c.elect_healthy_leader();
+    let initial_term = c.nodes[&leader].current_term();
+    let bridge = ["n1", "n2", "n3"]
+        .into_iter()
+        .find(|d| *d != leader)
+        .unwrap()
+        .to_owned();
+    let isolated_from_leader = ["n1", "n2", "n3"]
+        .into_iter()
+        .find(|d| *d != leader && *d != bridge)
+        .unwrap()
+        .to_owned();
+
+    // Custom delivery loop dropping ONLY direct links between `leader` and `isolated_from_leader`.
+    for _ in 0..40 {
+        for did in ["n1", "n2", "n3"] {
+            let actions = c.nodes.get_mut(did).unwrap().tick();
+            for action in actions {
+                if let RaftAction::Send { to_did, msg } = action {
+                    let blocked = (did == leader && to_did == isolated_from_leader)
+                        || (did == isolated_from_leader && to_did == leader);
+                    if !blocked {
+                        c.queue.push_back((to_did, msg));
+                    }
+                }
+            }
+        }
+        while let Some((to_did, msg)) = c.queue.pop_front() {
+            let actions = c.nodes.get_mut(&to_did).unwrap().step_message(msg);
+            for action in actions {
+                if let RaftAction::Send { to_did: dst, msg: m } = action {
+                    let blocked = (to_did == leader && dst == isolated_from_leader)
+                        || (to_did == isolated_from_leader && dst == leader);
+                    if !blocked {
+                        c.queue.push_back((dst, m));
+                    }
+                }
+            }
+        }
+    }
+
+    assert_eq!(c.nodes[&leader].role(), Role::Leader);
+    assert_eq!(
+        c.nodes[&leader].current_term(),
+        initial_term,
+        "asymmetric peer PreVotes must never disrupt healthy leader term"
+    );
+
+    // Now isolate the old leader completely; `{bridge, isolated_from_leader}` must elect a leader.
+    c.partitioned.insert(leader.clone());
+    let new_leader = c.elect_healthy_leader();
+    assert_ne!(new_leader, leader);
+    let (idx, actions) = c
+        .nodes
+        .get_mut(&new_leader)
+        .unwrap()
+        .propose_command(b"after-asym-failover".to_vec())
+        .unwrap();
+    c.process_actions(&new_leader, actions);
+    c.deliver_all();
+    assert!(c.nodes[&new_leader].commit_index() >= idx);
+}
+
+/// Ongaro §5.2 / etcd-io/raft `TestCandidateFallback`:
+/// a `Candidate` receiving an `AppendEntriesReq` for its OWN current term MUST immediately
+/// step down to `Follower`, recognize the sender as leader, and accept the append.
+#[test]
+fn candidate_steps_down_to_follower_on_same_term_append_entries() {
+    let mut cfg = RaftConfig::new("n2");
+    cfg.pre_vote = false;
+    cfg.election_timeout_ticks = 2;
+    let conf = ConfState::with_voters(vec!["n1".into(), "n2".into(), "n3".into()]);
+    let mut cand = RaftNode::new(cfg, HardState::default(), None, vec![], conf);
+    cand.tick();
+    cand.tick();
+    assert_eq!(cand.role(), Role::Candidate);
+    assert_eq!(cand.current_term(), 1);
+
+    let actions = cand.step_message(RaftMessage::AppendEntriesReq(AppendReq {
+        term: 1,
+        leader_did: "n1".into(),
+        prev_log_index: 0,
+        prev_log_term: 0,
+        entries: vec![RaftEntry { index: 1, term: 1, payload: EntryPayload::Noop }],
+        leader_commit: 0,
+        read_ctx: None,
+    }));
+
+    assert_eq!(cand.role(), Role::Follower);
+    assert_eq!(cand.current_term(), 1);
+    assert_eq!(cand.leader_did(), Some("n1"));
+    assert_eq!(cand.last_index(), 1);
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        RaftAction::Send {
+            to_did,
+            msg: RaftMessage::AppendEntriesResp(r)
+        } if to_did == "n1" && r.success && r.match_index == 1
+    )));
+}
+
+/// Ongaro §4.1 / etcd-io/raft uncommitted ConfChange truncation rollback:
+/// if a leader appends a `ConfChange` (`AddLearner("n4")`) that is never committed and a higher-term
+/// leader later overwrites that entry, the node MUST roll back `conf()` and `has_pending_conf()`.
+#[test]
+fn uncommitted_conf_change_rolls_back_on_truncation_by_new_leader() {
+    let mut c = EdgeCluster::new(&["n1", "n2", "n3"], true);
+    let old_leader = c.elect_healthy_leader();
+    let old_term = c.nodes[&old_leader].current_term();
+    let commit_before = c.nodes[&old_leader].commit_index();
+
+    // Partition old_leader so its ConfChange stays uncommitted.
+    c.partitioned.insert(old_leader.clone());
+    let (conf_idx, _) = c
+        .nodes
+        .get_mut(&old_leader)
+        .unwrap()
+        .propose_conf_change(ConfChangeAction::AddLearner, "n4".to_owned())
+        .unwrap();
+    assert!(c.nodes[&old_leader].conf().learners.contains(&"n4".to_owned()));
+    assert!(c.nodes[&old_leader].has_pending_conf());
+
+    // Remaining quorum elects a new leader and commits a different command at `conf_idx`.
+    let new_leader = c.elect_healthy_leader();
+    assert!(c.nodes[&new_leader].current_term() > old_term);
+    let (cmd_idx, actions) = c
+        .nodes
+        .get_mut(&new_leader)
+        .unwrap()
+        .propose_command(b"overwrite-conf".to_vec())
+        .unwrap();
+    c.process_actions(&new_leader, actions);
+    c.deliver_all();
+    assert!(cmd_idx >= conf_idx);
+
+    // Heal partition: old_leader truncates its uncommitted ConfChange and restores original conf.
+    c.partitioned.remove(&old_leader);
+    c.tick_all(12);
+
+    assert_eq!(c.nodes[&old_leader].role(), Role::Follower);
+    assert!(
+        !c.nodes[&old_leader].conf().learners.contains(&"n4".to_owned()),
+        "truncated uncommitted AddLearner must roll back conf()"
+    );
+    assert!(!c.nodes[&old_leader].has_pending_conf());
+    assert!(c.nodes[&old_leader].commit_index() > commit_before);
+}
+
+/// Ongaro §6.4 (`ReadIndexSafety.tla`):
+/// a newly elected leader MUST reject `request_read_index` with `LeaderNotReady` until its
+/// current-term Noop barrier commits; once committed, `ReadIndex` succeeds after quorum heartbeat ack.
+#[test]
+fn read_index_fails_across_leader_change_and_waits_for_new_term_noop_barrier() {
+    let mut cfg = RaftConfig::new("n1");
+    cfg.pre_vote = false;
+    cfg.election_timeout_ticks = 2;
+    let conf = ConfState::with_voters(vec!["n1".into(), "n2".into(), "n3".into()]);
+    let mut n1 = RaftNode::new(cfg, HardState::default(), None, vec![], conf);
+    n1.tick();
+    n1.tick();
+    let _ = n1.step_message(RaftMessage::RequestVoteResp(defra_raft_core::VoteResp {
+        term: 1,
+        from_did: "n2".into(),
+        granted: true,
+    }));
+    assert_eq!(n1.role(), Role::Leader);
+    assert_eq!(n1.commit_index(), 0, "Noop not yet committed");
+
+    // Before current-term Noop commits -> MUST reject with LeaderNotReady!
+    assert_eq!(n1.request_read_index(1).unwrap_err(), ProposeError::LeaderNotReady);
+
+    // Follower `n2` acks the Noop at index 1 -> commits Noop.
+    let _ = n1.step_message(RaftMessage::AppendEntriesResp(AppendResp {
+        term: 1,
+        from_did: "n2".into(),
+        success: true,
+        match_index: 1,
+        conflict_index: None,
+        conflict_term: None,
+        read_ctx: None,
+    }));
+    assert_eq!(n1.commit_index(), 1);
+
+    // Now ReadIndex is accepted and waits for a heartbeat quorum ack carrying read_ctx.
+    let read_actions = n1.request_read_index(2).unwrap();
+    let ctx = read_actions
+        .iter()
+        .find_map(|a| match a {
+            RaftAction::Send { msg: RaftMessage::AppendEntriesReq(r), .. } => r.read_ctx,
+            _ => None,
+        })
+        .expect("ReadIndex must broadcast read_ctx");
+
+    let ready_actions = n1.step_message(RaftMessage::AppendEntriesResp(AppendResp {
+        term: 1,
+        from_did: "n2".into(),
+        success: true,
+        match_index: 1,
+        conflict_index: None,
+        conflict_term: None,
+        read_ctx: Some(ctx),
+    }));
+    assert!(ready_actions.iter().any(|a| matches!(
+        a,
+        RaftAction::ReadIndexReady { request_id: 2, read_index: 1 }
+    )));
+}
+
+/// Split-vote convergence (4-node cluster with identical initial timeouts):
+/// simultaneous campaigns split votes, redraw timeouts, and converge to a single leader.
+#[test]
+fn split_vote_converges_cleanly_without_livelock() {
+    let dids = ["n1", "n2", "n3", "n4"];
+    let voters: Vec<String> = dids.iter().map(|s| (*s).to_owned()).collect();
+    let conf = ConfState::with_voters(voters);
+    let mut nodes: BTreeMap<String, RaftNode> = BTreeMap::new();
+    for did in dids {
+        let mut cfg = RaftConfig::new(did);
+        cfg.election_timeout_ticks = 4; // Force simultaneous initial split vote!
+        cfg.heartbeat_interval_ticks = 2;
+        cfg.pre_vote = false;
+        nodes.insert(did.to_owned(), RaftNode::new(cfg, HardState::default(), None, vec![], conf.clone()));
+    }
+
+    let mut queue: VecDeque<(String, RaftMessage)> = VecDeque::new();
+    let mut redraw_seed: u64 = 1;
+    let mut elected = None;
+    for _ in 0..80 {
+        for did in dids {
+            let actions = nodes.get_mut(did).unwrap().tick();
+            for action in actions {
+                match action {
+                    RaftAction::Send { to_did, msg } => queue.push_back((to_did, msg)),
+                    RaftAction::RedrawElectionTimeout => {
+                        redraw_seed = redraw_seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                        let next_t = 4 + ((redraw_seed >> 33) % 7);
+                        nodes.get_mut(did).unwrap().set_election_timeout_ticks(next_t);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        while let Some((to_did, msg)) = queue.pop_front() {
+            let actions = nodes.get_mut(&to_did).unwrap().step_message(msg);
+            for action in actions {
+                match action {
+                    RaftAction::Send { to_did: dst, msg: m } => queue.push_back((dst, m)),
+                    RaftAction::RedrawElectionTimeout => {
+                        redraw_seed = redraw_seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                        let next_t = 4 + ((redraw_seed >> 33) % 7);
+                        nodes.get_mut(&to_did).unwrap().set_election_timeout_ticks(next_t);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(l) = dids.iter().find(|d| nodes[**d].role() == Role::Leader) {
+            elected = Some((*l).to_owned());
+            break;
+        }
+    }
+    assert!(elected.is_some(), "4-node split vote must converge to a single leader");
+}
+
+/// Ongaro Fig. 2 crash durability (`MCRaftSafety_Red_LoseVoteOnCrash`):
+/// after granting a vote in term T, persisting HardState, and rebooting from disk, the node
+/// MUST grant idempotently to the SAME candidate and reject a DIFFERENT candidate in term T.
+#[test]
+fn crash_restart_preserves_voted_for_term_and_rejects_second_vote_in_same_term() {
+    let conf = ConfState::with_voters(vec!["n1".into(), "n2".into(), "n3".into()]);
+    let mut node = RaftNode::new(RaftConfig::new("n2"), HardState::default(), None, vec![], conf.clone());
+
+    let actions = node.step_message(RaftMessage::RequestVoteReq(VoteReq {
+        term: 5,
+        candidate_did: "n1".into(),
+        last_log_index: 0,
+        last_log_term: 0,
+        force: false,
+    }));
+    let persisted_hs = actions
+        .iter()
+        .find_map(|a| match a {
+            RaftAction::PersistHardState(hs) => Some(hs.clone()),
+            _ => None,
+        })
+        .expect("granting vote must emit PersistHardState");
+    assert_eq!(persisted_hs.current_term, 5);
+    assert_eq!(persisted_hs.voted_for.as_deref(), Some("n1"));
+
+    // Simulate crash & reboot from persisted HardState.
+    let mut rebooted = RaftNode::new(RaftConfig::new("n2"), persisted_hs, None, vec![], conf);
+
+    // Different candidate `n3` in same term 5 MUST be rejected.
+    let reject_actions = rebooted.step_message(RaftMessage::RequestVoteReq(VoteReq {
+        term: 5,
+        candidate_did: "n3".into(),
+        last_log_index: 10,
+        last_log_term: 5,
+        force: false,
+    }));
+    assert!(reject_actions.iter().any(|a| matches!(
+        a,
+        RaftAction::Send {
+            to_did,
+            msg: RaftMessage::RequestVoteResp(r)
+        } if to_did == "n3" && !r.granted && r.term == 5
+    )));
+
+    // Same candidate `n1` retrying in term 5 MUST still be granted idempotently.
+    let idempotent_actions = rebooted.step_message(RaftMessage::RequestVoteReq(VoteReq {
+        term: 5,
+        candidate_did: "n1".into(),
+        last_log_index: 0,
+        last_log_term: 0,
+        force: false,
+    }));
+    assert!(idempotent_actions.iter().any(|a| matches!(
+        a,
+        RaftAction::Send {
+            to_did,
+            msg: RaftMessage::RequestVoteResp(r)
+        } if to_did == "n1" && r.granted && r.term == 5
     )));
 }

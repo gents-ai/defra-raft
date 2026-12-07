@@ -495,4 +495,74 @@ mod tests {
         );
         assert_eq!(c.leader("sec"), Some(leader));
     }
+
+    #[test]
+    fn actor_survives_packet_loss_crash_restarts_and_snapshot_install_with_identical_state() {
+        let mut c = SimCluster::new(3);
+        c.create_group("chaos");
+        let first_leader = c.wait_leader("chaos");
+
+        // Lower snapshot_threshold_entries to 6 via replicated GroupTune so compaction + InstallSnapshot fire!
+        let tune_id = c.submit_cmd(
+            first_leader,
+            "chaos",
+            "tune-snap",
+            "did:key:op",
+            json!({
+                "op": "group_tune",
+                "snapshot_threshold_entries": 6,
+                "snapshot_chunk_bytes": 256
+            }),
+        );
+        c.drive(20);
+        assert_eq!(c.cmd_row(first_leader, &tune_id)["status"], "committed");
+
+        // Isolate follower 2 while writing 25 KV entries so the leader compacts past its log.
+        let lagging = (0..3).find(|&i| i != first_leader).unwrap();
+        c.isolated.insert(lagging);
+        for k in 0..25u64 {
+            let leader = c.wait_leader("chaos");
+            let id = c.submit_cmd(
+                leader,
+                "chaos",
+                &format!("put-{k}"),
+                "did:key:op",
+                json!({ "op": "kv_put", "key": format!("k{k}"), "value": format!("v{k}") }),
+            );
+            c.drive(12);
+            assert_eq!(c.cmd_row(leader, &id)["status"], "committed");
+        }
+
+        // Crash and reboot the leader from its Regolith KV WAL (`kv_batch` persisted state)!
+        let pre_crash_leader = c.wait_leader("chaos");
+        c.hosts[pre_crash_leader].docs.clear();
+        c.actors[pre_crash_leader] =
+            MultiRaftActor::boot(&mut c.hosts[pre_crash_leader]).expect("reboot leader from WAL");
+
+        // Reconnect lagging follower (must catch up via chunked SHA-256 InstallSnapshot + tail)!
+        c.isolated.remove(&lagging);
+        c.drive(80);
+
+        // Crash and reboot the newly caught-up follower from its snapshot + WAL too!
+        c.hosts[lagging].docs.clear();
+        c.actors[lagging] =
+            MultiRaftActor::boot(&mut c.hosts[lagging]).expect("reboot lagging follower from WAL");
+        c.drive(40);
+
+        // Every node MUST project the exact same 25 KV entries into RaftKvView!
+        for i in 0..3 {
+            let rows = c.hosts[i].docs.get("RaftKvView").expect("RaftKvView");
+            for k in 0..25u64 {
+                let key = format!("k{k}");
+                let val = format!("v{k}");
+                assert!(
+                    rows.iter().any(|r| {
+                        r.get("key").and_then(Value::as_str) == Some(key.as_str())
+                            && r.get("value").and_then(Value::as_str) == Some(val.as_str())
+                    }),
+                    "node {i} missing {key}={val} after compaction, InstallSnapshot, and WAL reboots"
+                );
+            }
+        }
+    }
 }

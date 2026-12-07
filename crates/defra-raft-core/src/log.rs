@@ -124,6 +124,34 @@ pub fn compute_commit_index(
     best
 }
 
+/// Lean owner: `RaftCore.computeNextIndexOnConflict`.
+pub fn compute_next_index_on_conflict(
+    log: &LogState,
+    prev_match: u64,
+    current_next: u64,
+    conflict_term: Option<u64>,
+    conflict_index: Option<u64>,
+) -> u64 {
+    let raw_next = match (conflict_term, conflict_index) {
+        (Some(ct), Some(ci)) => log
+            .entries
+            .iter()
+            .rev()
+            .find(|e| e.term == ct)
+            .map(|e| e.index.saturating_add(1))
+            .unwrap_or_else(|| {
+                if log.snapshot_index > 0 && log.snapshot_term == ct {
+                    log.snapshot_index.saturating_add(1)
+                } else {
+                    ci.max(1)
+                }
+            }),
+        (_, Some(ci)) => ci.max(1),
+        (_, None) => current_next.saturating_sub(1).max(1),
+    };
+    raw_next.max(prev_match.saturating_add(1))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ConfState {
     pub voters: Vec<String>,

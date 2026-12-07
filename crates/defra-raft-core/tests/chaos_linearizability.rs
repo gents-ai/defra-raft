@@ -884,3 +884,63 @@ fn live_membership_rotation_under_chaos_preserves_linearizability() {
     assert_eq!(actual_voters, final_voters);
     check_linearizable(&cluster.history).expect("membership rotation history must be linearizable");
 }
+
+#[test]
+fn asymmetric_partition_bridge_chaos_is_linearizable() {
+    // Non-transitive bridge & one-way link partitions (e.g. n0 <-> n1 <-> n2 with n0 <-/-> n2,
+    // rotating which link is broken or one-way blackholed) verified by exact WGL linearizability!
+    for seed in 1u64..=20 {
+        let n = if seed % 2 == 0 { 5 } else { 3 };
+        let mut cluster = ChaosCluster::new(n, 70_000 + seed);
+        for t in 0..260u64 {
+            if t % 4 == 0 {
+                cluster.submit_random_op();
+            }
+            if t % 20 == 0 {
+                for row in &mut cluster.blocked {
+                    row.fill(false);
+                }
+                // Create non-transitive / asymmetric link failures (not simple symmetric cuts!).
+                let a = (cluster.rng.next_u64() as usize) % n;
+                let b = (a + 1 + ((cluster.rng.next_u64() as usize) % (n - 1))) % n;
+                if seed % 3 == 0 {
+                    // One-way blackhole: a -> b dropped while b -> a still arrives!
+                    cluster.blocked[a][b] = true;
+                } else {
+                    // Non-transitive bridge cut: a <-/-> b while both still talk to remaining peers!
+                    cluster.blocked[a][b] = true;
+                    cluster.blocked[b][a] = true;
+                }
+            }
+            if t % 55 == 0 {
+                for row in &mut cluster.blocked {
+                    row.fill(false);
+                }
+            }
+            cluster.step_tick();
+        }
+        for row in &mut cluster.blocked {
+            row.fill(false);
+        }
+        for _ in 0..45 {
+            cluster.step_tick();
+        }
+        for h in &mut cluster.history {
+            if h.complete == u64::MAX {
+                h.res = RegRes::Indeterminate;
+                h.complete = cluster.time;
+            }
+        }
+        let definite = cluster
+            .history
+            .iter()
+            .filter(|h| h.res != RegRes::Indeterminate)
+            .count();
+        assert!(
+            definite >= 8,
+            "asymmetric seed {seed} (n={n}) made too little progress ({definite})"
+        );
+        check_linearizable(&cluster.history)
+            .unwrap_or_else(|err| panic!("asymmetric seed {seed} (n={n}) failed:\n{err}"));
+    }
+}

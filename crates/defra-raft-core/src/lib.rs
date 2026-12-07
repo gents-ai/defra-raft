@@ -13,7 +13,10 @@ pub use decisions::{
     term_action, vote_decision, AppendVerdict, ConfChangeAction, LogOrder, MemberKind, Ord, Role,
     TermAction, VoteGrant, VoteState,
 };
-pub use log::{cmp_nat, compare_log, compute_commit_index, is_quorum, ConfState, LogEntry, LogState};
+pub use log::{
+    cmp_nat, compare_log, compute_commit_index, compute_next_index_on_conflict, is_quorum,
+    ConfState, LogEntry, LogState,
+};
 pub use node::{
     sha256_hex, AppendReq, AppendResp, EntryPayload, HardState, InstallSnapReq, InstallSnapResp,
     ProposeError, RaftAction, RaftConfig, RaftEntry, RaftMessage, RaftNode, SnapshotData,

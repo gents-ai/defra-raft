@@ -9,7 +9,8 @@ use defra_raft_core::{
     append_decision, apply_barrier_arrive, apply_group_tune, apply_kv_cas, apply_lock_acquire,
     apply_lock_release, apply_lock_renew, apply_task_ack, apply_task_claim, apply_task_enqueue,
     apply_task_fail, apply_task_heartbeat, apply_task_nack, compare_log, compute_commit_index,
-    inspect_checkpoints, may_advance_commit, may_propose_conf_change, may_serve_read_index,
+    compute_next_index_on_conflict, inspect_checkpoints, may_advance_commit,
+    may_propose_conf_change, may_serve_read_index,
     reconcile_forked_state, term_action, vote_decision, AppendVerdict, CheckpointNode,
     ConfChangeAction, ConfState, CoordState, GroupTuneOutcome, GroupTuning, KvCasOutcome,
     LeaseOutcome, LineageKind, LogEntry, LogOrder, LogState, MemberKind, Ord, Role, TaskOutcome,
@@ -320,6 +321,19 @@ fn raft_core_install_snapshot_conforms_to_lean() {
 fn raft_core_compare_log_conforms_to_lean() {
     families::raft_core_compare_log_family::replay::<LogOrder>(|i| {
         compare_log(i.cand_term, i.cand_index, i.voter_term, i.voter_index)
+    });
+}
+
+#[test]
+fn raft_core_next_index_conflict_conforms_to_lean() {
+    families::raft_core_next_index_conflict_family::replay(|i| {
+        compute_next_index_on_conflict(
+            &recode(&i.log),
+            i.prev_match,
+            i.current_next,
+            i.conflict_term,
+            i.conflict_index,
+        )
     });
 }
 

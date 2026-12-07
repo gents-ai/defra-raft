@@ -14,7 +14,8 @@ CONSTANTS
   BugVoteTwice,
   BugSkipLogCheck,
   BugLoseVoteOnCrash,
-  BugIgnoreLeaderFresh
+  BugIgnoreLeaderFresh,
+  BugKeepLeaderFreshOnTimeoutNow
 
 VARIABLES
   \* Durable state (persisted to Regolith WAL before replying)
@@ -148,6 +149,28 @@ StartElectionDirect(n) ==
         : dst \in Nodes \ {n}}
   /\ UNCHANGED <<log, commitIndex, matchIndex, leadersInTerm, committedHistory>>
 
+\* Forced TimeoutNow campaign (Ongaro §3.10):
+\* A healthy follower with `leaderFresh[n] = TRUE` receives TimeoutNow and starts a forced
+\* RequestVote campaign (`force |-> TRUE`). Must clear `leaderFresh` so the new Candidate
+\* does not reject valid future higher-term elections if this transfer races or splits.
+StartForcedTransfer(n) ==
+  /\ role[n] = "follower"
+  /\ currentTerm[n] < MaxTerm
+  /\ currentTerm' = [currentTerm EXCEPT ![n] = currentTerm[n] + 1]
+  /\ votedFor' = [votedFor EXCEPT ![n] = n]
+  /\ role' = [role EXCEPT ![n] = "candidate"]
+  /\ votesGranted' = [votesGranted EXCEPT ![n] = {n}]
+  /\ preVotesGranted' = [preVotesGranted EXCEPT ![n] = {}]
+  /\ leaderFresh' = IF BugKeepLeaderFreshOnTimeoutNow
+                    THEN leaderFresh
+                    ELSE [leaderFresh EXCEPT ![n] = FALSE]
+  /\ messages' = messages \cup
+       {[type |-> "RequestVoteReq", term |-> currentTerm[n] + 1,
+         from |-> n, to |-> dst, force |-> TRUE,
+         lastTerm |-> LastTerm(log[n]), lastIndex |-> LastIndex(log[n])]
+        : dst \in Nodes \ {n}}
+  /\ UNCHANGED <<log, commitIndex, matchIndex, leadersInTerm, committedHistory>>
+
 HandleRequestVoteReq(m) ==
   /\ m.type = "RequestVoteReq"
   /\ LET n == m.to
@@ -156,7 +179,8 @@ HandleRequestVoteReq(m) ==
          lCmp == IF BugSkipLogCheck THEN "equal"
                  ELSE CompareLog(m.lastTerm, m.lastIndex, LastTerm(log[n]), LastIndex(log[n]))
          effFresh == IF BugIgnoreLeaderFresh THEN FALSE ELSE leaderFresh[n]
-         verdict == voteDecision(tCmp, vState, lCmp, FALSE, effFresh, FALSE)
+         isForced == ("force" \in DOMAIN m) /\ m.force
+         verdict == voteDecision(tCmp, vState, lCmp, FALSE, effFresh, isForced)
      IN
      /\ CASE verdict = "grant_and_step_down" ->
              /\ currentTerm' = [currentTerm EXCEPT ![n] = m.term]
@@ -423,6 +447,19 @@ SpecDisruptive == InitDisruptive /\ [][NextDisruptive]_vars
 
 HealthyLeaderNotDisrupted ==
   role["n1"] = "leader" /\ currentTerm["n1"] = 1
+
+NextTransfer ==
+  \/ StartForcedTransfer("n2")
+  \/ StartElectionDirect("n3")
+  \/ \E m \in messages :
+       \/ HandleRequestVoteReq(m)
+       \/ HandleRequestVoteResp(m)
+
+SpecTransfer == InitDisruptive /\ [][NextTransfer]_vars
+
+\* A PreCandidate or Candidate has no known leader and MUST NEVER keep leaderFresh = TRUE.
+LeaderFreshImpliesKnownLeader ==
+  \A n \in Nodes : leaderFresh[n] => role[n] \in {"follower", "leader"}
 
 Symmetry == Permutations(Nodes)
 StateConstraint == Cardinality(messages) <= MaxMsgs
