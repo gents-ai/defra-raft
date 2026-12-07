@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use defra_raft_core::{ConfState, HardState, RaftEntry, SnapshotData};
+use defra_raft_core::{ConfState, HardState, RaftEntry, SnapshotData, SnapshotMeta};
 use serde::{Deserialize, Serialize};
 use storage::corekv::{IterOptions, Reader, Store, Writer};
 use storage::RegolithStore;
@@ -74,6 +74,16 @@ impl RegolithRaftStore {
     fn snapshot_key(group_id: &str) -> Vec<u8> {
         let enc = Self::encoded_group(group_id);
         [RAFT_PREFIX, enc.as_bytes(), b"/snap"].concat()
+    }
+
+    fn snapshot_meta_key(group_id: &str) -> Vec<u8> {
+        let enc = Self::encoded_group(group_id);
+        [RAFT_PREFIX, enc.as_bytes(), b"/snap_meta"].concat()
+    }
+
+    fn snapshot_bytes_key(group_id: &str) -> Vec<u8> {
+        let enc = Self::encoded_group(group_id);
+        [RAFT_PREFIX, enc.as_bytes(), b"/snap_bytes"].concat()
     }
 
     fn log_prefix(group_id: &str) -> Vec<u8> {
@@ -192,7 +202,8 @@ impl RegolithRaftStore {
         .await
     }
 
-    /// Atomically persist snapshot and compact obsolete log entries.
+    /// Atomically persist snapshot (metadata JSON + raw binary bytes, avoiding ~3.7x JSON byte-array
+    /// bloat) and compact obsolete log entries.
     /// When `clear_all_entries` is true (divergent suffix on snapshot install), deletes
     /// EVERY log entry for this group so restart can never resurrect discarded entries.
     pub async fn save_snapshot_and_compact(
@@ -202,12 +213,17 @@ impl RegolithRaftStore {
         clear_all_entries: bool,
     ) -> Result<(), StorageError> {
         let group_id = group_id.to_owned();
-        let snap_key = Self::snapshot_key(&group_id);
-        let snap_val = serde_json::to_vec(&snapshot)?;
+        let meta_key = Self::snapshot_meta_key(&group_id);
+        let bytes_key = Self::snapshot_bytes_key(&group_id);
+        let legacy_key = Self::snapshot_key(&group_id);
+        let meta_val = serde_json::to_vec(&snapshot.meta)?;
+        let raw_bytes = snapshot.bytes;
         let compact_end = Self::log_key(&group_id, snapshot.meta.index.saturating_add(1));
         self.run_on_pool(move |store| async move {
             let mut txn = store.new_txn(false).await?;
-            txn.set(&snap_key, &snap_val).await?;
+            txn.set(&meta_key, &meta_val).await?;
+            txn.set(&bytes_key, &raw_bytes).await?;
+            let _ = txn.delete(&legacy_key).await;
             let prefix = Self::log_prefix(&group_id);
             let opts = if clear_all_entries {
                 IterOptions::new().with_prefix(prefix)
@@ -244,9 +260,21 @@ impl RegolithRaftStore {
                 Some(bytes) => serde_json::from_slice(&bytes)?,
                 None => HardState::default(),
             };
-            let snapshot = match txn.get(&Self::snapshot_key(&group_id)).await? {
-                Some(bytes) => Some(serde_json::from_slice(&bytes)?),
-                None => None,
+            let snapshot = match (
+                txn.get(&Self::snapshot_meta_key(&group_id)).await?,
+                txn.get(&Self::snapshot_bytes_key(&group_id)).await?,
+            ) {
+                (Some(meta_bytes), Some(raw_bytes)) => {
+                    let meta: SnapshotMeta = serde_json::from_slice(&meta_bytes)?;
+                    Some(SnapshotData {
+                        meta,
+                        bytes: raw_bytes.to_vec(),
+                    })
+                }
+                _ => match txn.get(&Self::snapshot_key(&group_id)).await? {
+                    Some(bytes) => Some(serde_json::from_slice(&bytes)?),
+                    None => None,
+                },
             };
             let mut entries = Vec::new();
             {

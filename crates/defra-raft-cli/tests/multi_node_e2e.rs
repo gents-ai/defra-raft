@@ -621,13 +621,14 @@ async fn real_three_process_durable_task_queue_idempotency_and_chunked_snapshot(
                 "worker_did": "did:key:worker-a",
                 "principal_did": "did:key:worker-a",
                 "fencing_token": tok1,
+                "now_tick": 1250,
                 "result": "stale-overwrite",
             },
         }))
         .await;
     assert_eq!(stale_ack["output"]["outcome"], "stale_token");
 
-    // 6. Worker B acks with tok2 -> completed, and RaftTaskView is projected in DefraDB!
+    // 6. Worker B acks with tok2 (while lease is still valid at tick 1250 < 1300) -> completed!
     let good_ack = nodes[new_leader]
         .call_ok(json!({
             "argv": ["queue", "ack", group_id, "job-001"],
@@ -636,6 +637,7 @@ async fn real_three_process_durable_task_queue_idempotency_and_chunked_snapshot(
                 "worker_did": "did:key:worker-b",
                 "principal_did": "did:key:worker-b",
                 "fencing_token": tok2,
+                "now_tick": 1250,
                 "result": "{\"summary\":\"all_clear\"}",
             },
         }))
@@ -711,5 +713,293 @@ async fn real_three_process_durable_task_queue_idempotency_and_chunked_snapshot(
     d.shutdown().await;
     for n in &mut nodes {
         n.shutdown().await;
+    }
+}
+
+async fn wait_for_leader_subset(
+    nodes: &mut [NodeProc],
+    subset: &[usize],
+    group_id: &str,
+    timeout: Duration,
+) -> usize {
+    let deadline = Instant::now() + timeout;
+    loop {
+        for &i in subset {
+            let st = nodes[i].status(group_id).await;
+            if st["role"] == "leader" && st["committed_in_current_term"] == true {
+                return i;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for leader in group {group_id} among {subset:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+}
+
+#[tokio::test]
+async fn real_seven_process_multiraft_four_of_seven_and_overlapping_live_migration() {
+    let tmp = TempDir::new().expect("tempdir");
+
+    // Boot 7 real OS processes sharing one physical fleet with 256B snapshot chunks.
+    let mut nodes = Vec::with_capacity(7);
+    for i in 0..7 {
+        nodes.push(
+            NodeProc::spawn_with_chunk_bytes(&format!("N{i}"), dir(tmp.path(), &format!("n{i}")), Some(256))
+                .await,
+        );
+    }
+
+    let all_peers: Vec<Value> = nodes.iter().map(|n| json!([n.did, n.p2p_addr])).collect();
+    let alpha_init: Vec<Value> = [0, 1, 2]
+        .iter()
+        .map(|&i| json!([nodes[i].did, nodes[i].p2p_addr]))
+        .collect();
+    let beta_init: Vec<Value> = [2, 3, 4]
+        .iter()
+        .map(|&i| json!([nodes[i].did, nodes[i].p2p_addr]))
+        .collect();
+
+    // 1. Mount THREE independent Raft groups concurrently on the SAME 7 defra-node processes:
+    //    - fleet-7: 7-node group across N0..N6 (4/7 quorum)
+    //    - alpha-3: 3-node group across {N0, N1, N2}
+    //    - beta-3:  3-node group across {N2, N3, N4} (overlaps N2 with alpha-3, and all with fleet-7)
+    for n in &mut nodes {
+        n.call_ok(json!({
+            "op": "cluster_init",
+            "group_id": "fleet-7",
+            "voters": all_peers,
+        }))
+        .await;
+    }
+    for &i in &[0usize, 1, 2] {
+        nodes[i]
+            .call_ok(json!({
+                "op": "cluster_init",
+                "group_id": "alpha-3",
+                "voters": alpha_init,
+            }))
+            .await;
+    }
+    for &i in &[2usize, 3, 4] {
+        nodes[i]
+            .call_ok(json!({
+                "op": "cluster_init",
+                "group_id": "beta-3",
+                "voters": beta_init,
+            }))
+            .await;
+    }
+
+    let fleet_l = wait_for_leader_subset(&mut nodes, &[0, 1, 2, 3, 4, 5, 6], "fleet-7", Duration::from_secs(20)).await;
+    let alpha_l = wait_for_leader_subset(&mut nodes, &[0, 1, 2], "alpha-3", Duration::from_secs(15)).await;
+    let beta_l = wait_for_leader_subset(&mut nodes, &[2, 3, 4], "beta-3", Duration::from_secs(15)).await;
+
+    // 2. Commit isolated state into all 3 concurrent groups and verify zero cross-group bleed.
+    let f_cas = nodes[fleet_l]
+        .call_ok(json!({
+            "argv": ["kv", "cas", "fleet-7", "fleet/epoch", "e1"],
+            "options": { "expected_version": 0 },
+        }))
+        .await;
+    assert_eq!(f_cas["output"]["outcome"], "applied");
+    let fleet_v1 = f_cas["output"]["version"].as_u64().unwrap();
+
+    nodes[alpha_l]
+        .call_ok(json!({
+            "argv": ["kv", "put", "alpha-3", "service/owner", "amygdala-alpha"],
+            "options": { "request_id": "alpha-init-kv" },
+        }))
+        .await;
+    let a_lock = nodes[alpha_l]
+        .call_ok(json!({
+            "argv": ["lock", "acquire", "alpha-3", "alpha-guard"],
+            "options": { "holder_did": "did:key:old", "ttl_ticks": 20, "now_tick": 10 },
+        }))
+        .await;
+    let alpha_tok1 = a_lock["output"]["fencing_token"].as_u64().unwrap();
+    // Compact alpha-3 so migrating onto {N4, N5, N6} MUST stream multi-chunk SHA-256 snapshots!
+    nodes[alpha_l]
+        .call_ok(json!({ "op": "compact", "group_id": "alpha-3" }))
+        .await;
+
+    let b_cas0 = nodes[beta_l]
+        .call_ok(json!({
+            "argv": ["kv", "cas", "beta-3", "beta/counter", "0"],
+            "options": { "expected_version": 0 },
+        }))
+        .await;
+    let mut beta_ver = b_cas0["output"]["version"].as_u64().unwrap();
+
+    // Cross-group isolation check: beta-3 must NOT see alpha-3's key.
+    let leak_check = nodes[beta_l]
+        .call_ok(json!({
+            "argv": ["kv", "get", "beta-3", "service/owner"],
+            "options": { "linearizable": true },
+        }))
+        .await;
+    assert!(leak_check["entry"].is_null(), "groups must be strictly isolated");
+
+    // 3. Live-migrate `alpha-3` across the 7-node fleet: {N0, N1, N2} -> {N4, N5, N6}
+    //    while interleaving active CAS writes on overlapping `beta-3` ({N2, N3, N4})!
+    let mut alpha_members: Vec<usize> = vec![0, 1, 2];
+    for (step, &(new_idx, old_idx)) in [(4usize, 0usize), (5, 1), (6, 2)].iter().enumerate() {
+        let known: Vec<Value> = alpha_members
+            .iter()
+            .map(|&i| json!([nodes[i].did, nodes[i].p2p_addr]))
+            .collect();
+        nodes[new_idx]
+            .call_ok(json!({
+                "op": "cluster_join",
+                "group_id": "alpha-3",
+                "peers": known,
+            }))
+            .await;
+
+        let new_did = nodes[new_idx].did.clone();
+        let new_addr = nodes[new_idx].p2p_addr.clone();
+        for &m in &alpha_members {
+            nodes[m]
+                .call_ok(json!({
+                    "op": "update_peer_addr",
+                    "group_id": "alpha-3",
+                    "did": new_did,
+                    "addr": new_addr,
+                }))
+                .await;
+        }
+
+        let al = wait_for_leader_subset(&mut nodes, &alpha_members, "alpha-3", Duration::from_secs(15)).await;
+        nodes[al]
+            .call_ok(json!({
+                "op": "member_add_learner",
+                "group_id": "alpha-3",
+                "target_did": new_did,
+                "target_addr": new_addr,
+            }))
+            .await;
+
+        wait_until!(
+            Duration::from_secs(15),
+            format!("alpha-3 learner N{new_idx} catches up via chunked InstallSnapshot"),
+            async {
+                let r = nodes[new_idx]
+                    .call_ok(json!({
+                        "op": "kv_get",
+                        "group_id": "alpha-3",
+                        "key": "service/owner",
+                        "linearizable": false,
+                    }))
+                    .await;
+                r["entry"]["value"] == "amygdala-alpha"
+            }
+        );
+
+        let al = wait_for_leader_subset(&mut nodes, &alpha_members, "alpha-3", Duration::from_secs(15)).await;
+        nodes[al]
+            .call_ok(json!({
+                "op": "member_promote",
+                "group_id": "alpha-3",
+                "target_did": new_did,
+            }))
+            .await;
+
+        alpha_members.push(new_idx);
+        let old_did = nodes[old_idx].did.clone();
+        let al = wait_for_leader_subset(&mut nodes, &alpha_members, "alpha-3", Duration::from_secs(15)).await;
+        nodes[al]
+            .call_ok(json!({
+                "op": "member_remove",
+                "group_id": "alpha-3",
+                "target_did": old_did,
+            }))
+            .await;
+        alpha_members.retain(|&x| x != old_idx);
+
+        // Interleaved concurrent write on overlapping `beta-3` must stay healthy!
+        let bl = wait_for_leader_subset(&mut nodes, &[2, 3, 4], "beta-3", Duration::from_secs(15)).await;
+        let b_next = nodes[bl]
+            .call_ok(json!({
+                "argv": ["kv", "cas", "beta-3", "beta/counter", (step + 1).to_string()],
+                "options": { "expected_version": beta_ver },
+            }))
+            .await;
+        assert_eq!(b_next["output"]["outcome"], "applied");
+        beta_ver = b_next["output"]["version"].as_u64().unwrap();
+    }
+
+    assert_eq!(alpha_members, vec![4, 5, 6]);
+    let alpha_final_l = wait_for_leader_subset(&mut nodes, &[4, 5, 6], "alpha-3", Duration::from_secs(15)).await;
+    let a_lock2 = nodes[alpha_final_l]
+        .call_ok(json!({
+            "argv": ["lock", "acquire", "alpha-3", "alpha-guard"],
+            "options": { "holder_did": "did:key:new", "ttl_ticks": 50, "now_tick": 100 },
+        }))
+        .await;
+    assert_eq!(a_lock2["output"]["outcome"], "acquired");
+    assert!(a_lock2["output"]["fencing_token"].as_u64().unwrap() > alpha_tok1);
+
+    // 4. Transfer `fleet-7` leader onto N0 (if not already in {N0,N1,N2}) so our simultaneous
+    //    3-node SIGKILL wipeout ({N0, N1, N2}) is GUARANTEED to kill the active 7-node leader
+    //    plus 2 voters, testing genuine 4/7 quorum survival on {N3, N4, N5, N6}!
+    let fl = wait_for_leader_subset(&mut nodes, &[0, 1, 2, 3, 4, 5, 6], "fleet-7", Duration::from_secs(15)).await;
+    if ![0, 1, 2].contains(&fl) {
+        let target_did = nodes[0].did.clone();
+        let _ = nodes[fl]
+            .call_ok(json!({
+                "op": "transfer_leader",
+                "group_id": "fleet-7",
+                "target_did": target_did,
+            }))
+            .await;
+        wait_until!(
+            Duration::from_secs(10),
+            "fleet-7 leadership transferred to N0 before 3-node SIGKILL",
+            async {
+                let st = nodes[0].status("fleet-7").await;
+                st["role"] == "leader" && st["committed_in_current_term"] == true
+            }
+        );
+    }
+
+    // Simultaneously SIGKILL 3 of 7 OS processes (N0, N1, N2)!
+    for idx in 0..3 {
+        nodes[idx].kill_hard().await;
+    }
+
+    // Surviving 4 processes {N3, N4, N5, N6} MUST maintain 4/7 quorum, elect a new fleet-7 leader,
+    // commit linearizable CAS + kv del, AND keep migrated alpha-3 ({N4, N5, N6}) 100% live!
+    let fl_after = wait_for_leader_subset(&mut nodes, &[3, 4, 5, 6], "fleet-7", Duration::from_secs(20)).await;
+    let f_cas2 = nodes[fl_after]
+        .call_ok(json!({
+            "argv": ["kv", "cas", "fleet-7", "fleet/epoch", "e2-4of7"],
+            "options": { "expected_version": fleet_v1 },
+        }))
+        .await;
+    assert_eq!(f_cas2["output"]["outcome"], "applied");
+    let fleet_v2 = f_cas2["output"]["version"].as_u64().unwrap();
+
+    // Exercise CLI `kv del` with exact expected_version on surviving 4/7 cluster!
+    let f_del = nodes[fl_after]
+        .call_ok(json!({
+            "argv": ["kv", "del", "fleet-7", "fleet/epoch"],
+            "options": { "expected_version": fleet_v2 },
+        }))
+        .await;
+    assert_eq!(f_del["output"]["deleted"], true);
+
+    // Migrated alpha-3 on {N4, N5, N6} is completely unaffected by killing {N0, N1, N2}!
+    let al_after = wait_for_leader_subset(&mut nodes, &[4, 5, 6], "alpha-3", Duration::from_secs(15)).await;
+    let a_check = nodes[al_after]
+        .call_ok(json!({
+            "argv": ["kv", "get", "alpha-3", "service/owner"],
+            "options": { "linearizable": true },
+        }))
+        .await;
+    assert_eq!(a_check["entry"]["value"], "amygdala-alpha");
+
+    for idx in 3..7 {
+        nodes[idx].shutdown().await;
     }
 }

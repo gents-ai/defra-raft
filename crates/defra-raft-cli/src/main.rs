@@ -176,7 +176,8 @@ async fn run_node(
         };
         write_json(&mut stdout, resp).await?;
     }
-
+    host.shutdown().await;
+    let _ = node.shutdown().await;
     Ok(())
 }
 
@@ -319,6 +320,11 @@ fn normalize_argv_request(req: &Value) -> Result<Value> {
             set_pos(0, "group_id");
             set_pos(1, "key");
             "kv_get"
+        }
+        ("kv", "del") | ("kv", "delete") | ("delete", "kv") | ("del", "kv") => {
+            set_pos(0, "group_id");
+            set_pos(1, "key");
+            "kv_delete"
         }
         ("lock", "acquire") | ("acquire", "lock") => {
             set_pos(0, "group_id");
@@ -510,6 +516,29 @@ async fn dispatch(host: &Arc<MultiRaftHost>, req: &Value) -> Result<Value> {
             let entry = host.kv_get(group_id, key, linearizable).await?;
             Ok(json!({ "entry": entry }))
         }
+        "kv_delete" => {
+            let group_id = req_str(req, "group_id")?;
+            let key = req_str(req, "key")?.to_owned();
+            let expected_version = match req.get("expected_version") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(
+                    v.as_u64()
+                        .context("`expected_version` must be a non-negative integer")?,
+                ),
+            };
+            let (idx, out) = host
+                .propose_idempotent(
+                    group_id,
+                    req_id,
+                    principal,
+                    CoordCommand::KvDelete {
+                        key,
+                        expected_version,
+                    },
+                )
+                .await?;
+            Ok(json!({ "index": idx, "output": out }))
+        }
         "lock_acquire" => {
             let group_id = req_str(req, "group_id")?;
             let name = req_str(req, "name")?.to_owned();
@@ -654,6 +683,7 @@ async fn dispatch(host: &Arc<MultiRaftHost>, req: &Value) -> Result<Value> {
             let task_id = req_str(req, "task_id")?.to_owned();
             let worker_did = opt_str(req, "worker_did").unwrap_or_else(|| host.self_did().to_owned());
             let fencing_token = req_u64(req, "fencing_token")?;
+            let now_tick = opt_u64(req, "now_tick", 0);
             let result = req
                 .get("result")
                 .map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_owned))
@@ -667,6 +697,7 @@ async fn dispatch(host: &Arc<MultiRaftHost>, req: &Value) -> Result<Value> {
                         task_id,
                         worker_did,
                         fencing_token,
+                        now_tick,
                         result,
                     },
                 )
@@ -678,6 +709,7 @@ async fn dispatch(host: &Arc<MultiRaftHost>, req: &Value) -> Result<Value> {
             let task_id = req_str(req, "task_id")?.to_owned();
             let worker_did = opt_str(req, "worker_did").unwrap_or_else(|| host.self_did().to_owned());
             let fencing_token = req_u64(req, "fencing_token")?;
+            let now_tick = opt_u64(req, "now_tick", 0);
             let (idx, out) = host
                 .propose_idempotent(
                     group_id,
@@ -687,6 +719,7 @@ async fn dispatch(host: &Arc<MultiRaftHost>, req: &Value) -> Result<Value> {
                         task_id,
                         worker_did,
                         fencing_token,
+                        now_tick,
                     },
                 )
                 .await?;
@@ -697,6 +730,7 @@ async fn dispatch(host: &Arc<MultiRaftHost>, req: &Value) -> Result<Value> {
             let task_id = req_str(req, "task_id")?.to_owned();
             let worker_did = opt_str(req, "worker_did").unwrap_or_else(|| host.self_did().to_owned());
             let fencing_token = req_u64(req, "fencing_token")?;
+            let now_tick = opt_u64(req, "now_tick", 0);
             let error = req
                 .get("error")
                 .map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_owned))
@@ -710,6 +744,7 @@ async fn dispatch(host: &Arc<MultiRaftHost>, req: &Value) -> Result<Value> {
                         task_id,
                         worker_did,
                         fencing_token,
+                        now_tick,
                         error,
                     },
                 )

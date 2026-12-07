@@ -250,7 +250,7 @@ def run_one(cfg: Path, java: str, jar: Path) -> tuple[str, bool, str, float]:
             str(jar),
             "tlc2.TLC",
             "-workers",
-            "1",
+            "4",
             "-fp",
             "0",
             "-metadir",
@@ -263,8 +263,9 @@ def run_one(cfg: Path, java: str, jar: Path) -> tuple[str, bool, str, float]:
         out = proc.stdout + "\n" + proc.stderr
     verdict, states = parse_tlc_output(out)
     elapsed = time.monotonic() - t0
-    ok = verdict == exp.verdict and states >= exp.floor
-    detail = f"got={verdict} expected={exp.verdict} states={states} (floor={exp.floor})"
+    rc_ok = (proc.returncode == 0) if exp.verdict == "holds" else (proc.returncode in (0, 12))
+    ok = rc_ok and verdict == exp.verdict and states >= exp.floor
+    detail = f"got={verdict} expected={exp.verdict} states={states} (floor={exp.floor}) rc={proc.returncode}"
     if not ok:
         tail = "\n".join(out.splitlines()[-35:])
         detail = f"{detail}\n--- TLC tail ---\n{tail}"

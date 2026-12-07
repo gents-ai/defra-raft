@@ -4,7 +4,7 @@ Formally verified, stack-native **Multi-Raft consensus engine and coordination k
 
 - **Zero sidecars, zero extra ports, zero `defradb.rs` patches**: rides DefraDB's own `defra-pinc` stream protocols (`/gents/raft-rpc/1`, `/gents/raft-snap/1`) with cryptographic `STREAM_IDENTITY` `PeerId <-> DID` verification on every inbound stream.
 - **Zero `@branchable` collections**: Raft owns replication, chunked SHA-256 `InstallSnapshot`, and WAL compaction under private `RegolithStore` prefix `x/raft/`. Local non-`@branchable` DefraDB views (`RaftGroupStatus`, `RaftKvView`, `RaftLeaseView`, `RaftTaskView`, `RaftCommand`) expose live cluster state natively to agents, GraphQL clients, and Gents packs.
-- **Formal-model-first**: every consensus decision, reconfiguration rule, and coordination invariant is proved in **Lean 4** (`v4.18.0`, zero Mathlib, zero `sorry`), checked under concurrent interleavings in **TLA+** (16 Green/Red TLC configs), and replayed 1:1 against Rust via generated conformance families.
+- **Formal-model-first**: core Raft decision/log/reconfiguration/coordination transitions are proved in **Lean 4** (`v4.18.0`, zero Mathlib, zero `sorry`), checked under concurrent interleavings in **TLA+** (16 non-vacuous Green/Red TLC configs), and replayed 1:1 against Rust via 25 Lean conformance tests.
 
 ## Formal Proof Architecture & External Premises
 
@@ -12,9 +12,9 @@ Formally verified, stack-native **Multi-Raft consensus engine and coordination k
 
 | Layer | Verified Here (Lean 4 + TLA+ + 1:1 Rust Conformance) | External Premise Owned By |
 | --- | --- | --- |
-| **Consensus & Elections** | `Decisions.lean`, `Raft.lean`, `RaftSafety.tla` (incl. Ongaro Fig. 8 + PreVote + Crash-Safe HardState, 7 Green/Red configs) | `defradb.rs` / `RegolithStore` atomic durable KV/WAL writes & fsync under `x/raft/` |
-| **Single-Server DID Reconfig** | `mayProposeConfChange` (`committedInCurrentTerm`, one pending conf, non-empty voters), `RaftReconfig.tla` (5 Green/Red configs incl. genuine 4-node Ongaro 2015 split-brain check) | `defra-pinc` `STREAM_IDENTITY` cryptographic `PeerId <-> DID` verification on every inbound stream |
-| **Coordination & Task Queue** | `Coordination.lean` (`advanceClock`, `nextToken`, KV CAS, fenced leases, durable task queue claim/reclaim/ack/nack, expired-lease rejection), `CoordinationSafety.tla` (4 Green/Red configs incl. regressed leader clocks & zombie workers) | `gents` pack host `data.stamped: { principal_did: caller_did }` cryptographic caller stamping + ACP access policy over local DefraDB collections |
+| **Consensus & Elections** | `Decisions.lean`, `Raft.lean` (`computeCommitIndex_safety`, `quorum_intersection`), `RaftSafety.tla` (incl. non-vacuous Ongaro Fig. 8 + PreVote + Crash-Safe HardState, 7 Green/Red configs) | `defradb.rs` / `RegolithStore` atomic durable KV/WAL writes & `Immediate` fsync under `x/raft/` |
+| **Single-Server DID Reconfig** | `mayProposeConfChange` (`committedInCurrentTerm`, one pending conf, non-empty voters, `conf_change_voter_delta_le_one`), `RaftReconfig.tla` (5 Green/Red configs incl. 4-node Ongaro 2015 split-brain check up to 2 sequential reconfigs) | `defra-pinc` `STREAM_IDENTITY` cryptographic `PeerId <-> DID` verification on every inbound stream |
+| **Coordination & Task Queue** | `Coordination.lean` (`advanceClock`, `nextToken`, KV CAS, fenced leases, durable task queue enqueue/claim/heartbeat/ack/nack/fail, expired-lease & stale-token rejection), `CoordinationSafety.tla` (4 Green/Red configs incl. `TaskLeaseMutualExclusion`, `TaskSingleWinner`, regressed leader clocks & zombie workers) | `gents` pack host `data.stamped: { principal_did: caller_did }` cryptographic caller stamping + ACP access policy over local DefraDB collections |
 
 ## Workspace Layout
 
@@ -70,6 +70,6 @@ Other primitives on the same API: `cluster status`, `kv get|put|cas|del`, `lock 
 ## Verification
 
 ```bash
-make verify      # Lean zero-sorry + lake build + 16 TLA+ Green/Red TLC configs + 16 Lean conformance tests + unit/sim tests + 3 real multi-process OS e2e tests
-make pack-build  # Compiles pack/plugins/raft/source/main.rs -> pack/plugins/raft.afb (wasm32-wasip1) and packs gents.defra_raft-0.1.0.pack
+make verify      # Lean zero-sorry + lake build + 16 non-vacuous TLA+ Green/Red TLC configs + 25 Lean conformance tests + unit/sim tests + 4 real multi-process OS e2e tests (incl. 7-process Multi-Raft 4/7 + live overlapping migration)
+make pack-build  # Compiles pack/plugins/raft/source/main.rs -> pack/plugins/raft.afb (wasm32-wasip1), packs gents.defra_raft-0.1.0.pack, and validates via `gents config pack check`
 ```

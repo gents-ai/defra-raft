@@ -4,7 +4,7 @@ lean-build:
 	cd proofs/lean && lake build
 
 lean-check-sorry:
-	@! rg -n '^\s*sorry\b|(\bby\b|:=)\s*sorry\b' proofs/lean/DefraRaft
+	@! rg -n '(^|\s)(sorry|admit|axiom|unsafe)\b' proofs/lean/DefraRaft --glob '*.lean' | grep -v -- '--'
 
 lean-regen: lean-build
 	cargo run -p defra-raft-conformance --example regen
@@ -18,5 +18,6 @@ test:
 
 pack-build:
 	gents config pack build pack --out /tmp/gents.defra_raft-0.1.0.pack
+	gents config pack check pack
 
 verify: lean-check-sorry lean-build tla-check test

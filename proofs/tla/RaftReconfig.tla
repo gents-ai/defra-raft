@@ -160,7 +160,7 @@ ElectLeader(c, t, Q) ==
 AppendNoop(l) ==
   /\ l \in AllDids
   /\ nodeRole[l] = "leader"
-  /\ Len(nodeLog[l]) < 3
+  /\ Len(nodeLog[l]) < 4
   /\ LastTerm(nodeLog[l]) < nodeTerm[l]
   /\ nodeLog' = [nodeLog EXCEPT ![l] = Append(@, [term |-> nodeTerm[l], kind |-> "noop", voters |-> LatestVotersOf(@)])]
   /\ UNCHANGED <<committedVoters, committedLearners, pendingCount, latestVoters,
@@ -170,7 +170,7 @@ AppendNoop(l) ==
 ProposeRemove(l, target) ==
   /\ l \in AllDids
   /\ nodeRole[l] = "leader"
-  /\ Len(nodeLog[l]) < 3
+  /\ Len(nodeLog[l]) < 4
   /\ LET voters == LatestVotersOf(nodeLog[l])
          hasPending == LastConfIndexOf(nodeLog[l]) > nodeCommit[l]
          committedInTerm == IF BugSkipCurrentTermGuard THEN TRUE
@@ -183,23 +183,29 @@ ProposeRemove(l, target) ==
      /\ UNCHANGED <<committedVoters, committedLearners, pendingCount, latestVoters,
                     latestLearners, nodeTerm, nodeRole, nodeVotedFor, nodeCommit, leadersInTerm>>
 
-\* Leader replicates its log to follower `f` (AppendEntries overwrite + commit advance).
+\* Leader replicates its log to follower `f` (never truncating a longer matching suffix).
 Replicate(l, f) ==
   /\ l \in AllDids
   /\ f \in AllDids \ {l}
   /\ nodeRole[l] = "leader"
   /\ nodeTerm[f] <= nodeTerm[l]
-  /\ (nodeLog[f] # nodeLog[l] \/ nodeTerm[f] < nodeTerm[l] \/ nodeCommit[f] < Min(nodeCommit[l], Len(nodeLog[l])))
-  /\ nodeLog' = [nodeLog EXCEPT ![f] = nodeLog[l]]
-  /\ nodeTerm' = [nodeTerm EXCEPT ![f] = nodeTerm[l]]
-  /\ nodeRole' = [nodeRole EXCEPT ![f] = "follower"]
-  /\ nodeVotedFor' = [nodeVotedFor EXCEPT ![f] = IF nodeTerm[f] < nodeTerm[l] THEN "none" ELSE @]
-  /\ nodeCommit' = [nodeCommit EXCEPT ![f] = IF Min(nodeCommit[l], Len(nodeLog[l])) > @
-                                             THEN Min(nodeCommit[l], Len(nodeLog[l])) ELSE @]
-  /\ UNCHANGED <<committedVoters, committedLearners, pendingCount, latestVoters,
-                 latestLearners, leadersInTerm>>
+  /\ LET minLen == Min(Len(nodeLog[l]), Len(nodeLog[f]))
+         hasConflict == \E k \in 1..minLen : nodeLog[f][k].term # nodeLog[l][k].term
+         newLog == IF hasConflict \/ Len(nodeLog[l]) > Len(nodeLog[f]) THEN nodeLog[l] ELSE nodeLog[f]
+         newCommit == IF Min(nodeCommit[l], Len(nodeLog[l])) > nodeCommit[f]
+                      THEN Min(nodeCommit[l], Len(nodeLog[l])) ELSE nodeCommit[f]
+     IN
+     /\ (newLog # nodeLog[f] \/ nodeTerm[f] < nodeTerm[l] \/ newCommit # nodeCommit[f])
+     /\ nodeLog' = [nodeLog EXCEPT ![f] = newLog]
+     /\ nodeTerm' = [nodeTerm EXCEPT ![f] = nodeTerm[l]]
+     /\ nodeRole' = [nodeRole EXCEPT ![f] = "follower"]
+     /\ nodeVotedFor' = [nodeVotedFor EXCEPT ![f] = IF nodeTerm[f] < nodeTerm[l] THEN "none" ELSE @]
+     /\ nodeCommit' = [nodeCommit EXCEPT ![f] = newCommit]
+     /\ UNCHANGED <<committedVoters, committedLearners, pendingCount, latestVoters,
+                    latestLearners, leadersInTerm>>
 
-\* Leader advances commitIndex on a current-term entry replicated to a majority of its latest voters.
+\* Leader advances commitIndex on a current-term entry replicated to a majority of its latest voters,
+\* stepping down once its own removal commits (matching Rust `node.rs`).
 LeaderAdvanceCommit(l, idx) ==
   /\ l \in AllDids
   /\ nodeRole[l] = "leader"
@@ -207,18 +213,20 @@ LeaderAdvanceCommit(l, idx) ==
   /\ nodeLog[l][idx].term = nodeTerm[l]
   /\ LET voters == LatestVotersOf(nodeLog[l])
          acked == {d \in voters : Len(nodeLog[d]) >= idx /\ nodeLog[d][idx] = nodeLog[l][idx]}
+         stepDown == (idx >= LastConfIndexOf(nodeLog[l])) /\ (l \notin voters)
      IN
      /\ IsQuorumOf(acked, voters)
      /\ nodeCommit' = [nodeCommit EXCEPT ![l] = idx]
+     /\ nodeRole' = IF stepDown THEN [nodeRole EXCEPT ![l] = "follower"] ELSE nodeRole
      /\ UNCHANGED <<committedVoters, committedLearners, pendingCount, latestVoters,
-                    latestLearners, nodeTerm, nodeRole, nodeVotedFor, nodeLog, leadersInTerm>>
+                    latestLearners, nodeTerm, nodeVotedFor, nodeLog, leadersInTerm>>
 
 NextOngaro2015 ==
   \/ \E c \in AllDids, t \in 1..3, Q \in SUBSET AllDids : ElectLeader(c, t, Q)
   \/ \E l \in AllDids : AppendNoop(l)
   \/ \E l \in AllDids, target \in AllDids : ProposeRemove(l, target)
   \/ \E l \in AllDids, f \in AllDids : Replicate(l, f)
-  \/ \E l \in AllDids, idx \in 1..3 : LeaderAdvanceCommit(l, idx)
+  \/ \E l \in AllDids, idx \in 1..4 : LeaderAdvanceCommit(l, idx)
 
 SpecOngaro2015 == InitOngaro2015 /\ [][NextOngaro2015]_vars
 
@@ -228,6 +236,9 @@ SpecOngaro2015 == InitOngaro2015 /\ [][NextOngaro2015]_vars
 
 NonEmptyVoters ==
   Cardinality(committedVoters) > 0 /\ Cardinality(latestVoters) > 0
+
+NodeVotersNonEmpty ==
+  \A d \in AllDids : Cardinality(LatestVotersOf(nodeLog[d])) > 0
 
 DisjointRoles ==
   committedVoters \cap committedLearners = {} /\ latestVoters \cap latestLearners = {}

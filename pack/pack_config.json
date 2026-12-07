@@ -6,7 +6,7 @@
       "display_name": "Multi-Raft coordination",
       "integrations": {
         "plugins": [
-          { "plugin": "gents/defra_raft:raft" }
+          { "plugin": "gents/raft" }
         ]
       }
     }

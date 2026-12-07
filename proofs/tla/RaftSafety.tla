@@ -77,7 +77,7 @@ Init ==
 
 StartPreVote(n) ==
   /\ EnablePreVote
-  /\ role[n] = "follower"
+  /\ role[n] \in {"follower", "pre_candidate"}
   /\ currentTerm[n] < MaxTerm
   /\ role' = [role EXCEPT ![n] = "pre_candidate"]
   /\ preVotesGranted' = [preVotesGranted EXCEPT ![n] = {n}]
@@ -98,9 +98,11 @@ HandlePreVoteReq(m) ==
                  ELSE CompareLog(m.lastTerm, m.lastIndex, LastTerm(log[n]), LastIndex(log[n]))
          verdict == voteDecision(tCmp, VoteStateOf(votedFor[n], m.from), lCmp, TRUE, leaderFresh[n])
          granted == (verdict = "grant_pre_vote")
+         respTerm == IF granted THEN m.term
+                     ELSE IF currentTerm[n] > m.term THEN currentTerm[n] ELSE m.term
      IN
      /\ messages' = messages \cup
-          {[type |-> "PreVoteResp", term |-> m.term, from |-> n, to |-> m.from, granted |-> granted]}
+          {[type |-> "PreVoteResp", term |-> respTerm, from |-> n, to |-> m.from, granted |-> granted]}
      /\ UNCHANGED <<currentTerm, votedFor, log, role, commitIndex, votesGranted,
                     preVotesGranted, matchIndex, leaderFresh, leadersInTerm, committedHistory>>
 
@@ -270,9 +272,9 @@ HandleAppendEntriesReq(m) ==
                  newVote == IF m.term > currentTerm[n] THEN Nil ELSE votedFor[n]
                  newMatch == m.prevIndex + Len(m.entries)
                  \* Ongaro Fig. 2 rule 5: cap follower commit at min(leaderCommit, index of last NEW entry)
-                 newCommit == IF m.leaderCommit > commitIndex[n]
-                              THEN IF m.leaderCommit < newMatch THEN m.leaderCommit ELSE newMatch
-                              ELSE commitIndex[n]
+                 \* and never decrease existing commitIndex.
+                 cappedCommit == IF m.leaderCommit < newMatch THEN m.leaderCommit ELSE newMatch
+                 newCommit == IF cappedCommit > commitIndex[n] THEN cappedCommit ELSE commitIndex[n]
              IN
              /\ currentTerm' = [currentTerm EXCEPT ![n] = newTerm]
              /\ votedFor' = [votedFor EXCEPT ![n] = newVote]
@@ -280,7 +282,7 @@ HandleAppendEntriesReq(m) ==
              /\ log' = [log EXCEPT ![n] = newLog]
              /\ commitIndex' = [commitIndex EXCEPT ![n] = newCommit]
              /\ committedHistory' = committedHistory \cup
-                  {<<i, newLog[i].term, newLog[i].val>> : i \in (commitIndex[n] + 1)..newCommit}
+                  {<<i, newLog[i].term, newLog[i].val, m.term>> : i \in (commitIndex[n] + 1)..newCommit}
              /\ leaderFresh' = [leaderFresh EXCEPT ![n] = TRUE]
              /\ votesGranted' = IF verdict = "accept_and_step_down" THEN [votesGranted EXCEPT ![n] = {}] ELSE votesGranted
              /\ preVotesGranted' = IF verdict = "accept_and_step_down" THEN [preVotesGranted EXCEPT ![n] = {}] ELSE preVotesGranted
@@ -333,7 +335,7 @@ AdvanceCommitIndex(n, idx) ==
      /\ mayAdvanceCommit(termOk, IsQuorum(agree), idx > commitIndex[n])
      /\ commitIndex' = [commitIndex EXCEPT ![n] = idx]
      /\ committedHistory' = committedHistory \cup
-          {<<i, log[n][i].term, log[n][i].val>> : i \in (commitIndex[n] + 1)..idx}
+          {<<i, log[n][i].term, log[n][i].val, currentTerm[n]>> : i \in (commitIndex[n] + 1)..idx}
      /\ UNCHANGED <<currentTerm, votedFor, log, role, votesGranted,
                     preVotesGranted, matchIndex, leaderFresh, messages, leadersInTerm>>
 
@@ -410,17 +412,22 @@ LogMatching ==
 
 \* Checks both live commit prefixes AND immutable committedHistory across CrashRestart.
 StateMachineSafety ==
-  /\ \A a, b \in committedHistory : (a[1] = b[1]) => (a = b)
+  /\ \A a, b \in committedHistory : (a[1] = b[1]) => (a[2] = b[2] /\ a[3] = b[3])
   /\ \A a, b \in Nodes :
        \A i \in 1..MaxLogLen :
          (i <= commitIndex[a] /\ i <= commitIndex[b]) =>
            (i <= Len(log[a]) /\ i <= Len(log[b]) /\ log[a][i] = log[b][i])
 
+\* Checks durable committedHistory (surviving CrashRestart!) against every leader in
+\* terms >= the term in which the entry was committed (Ongaro §5.4.2).
 LeaderCompleteness ==
-  \A a, l \in Nodes :
-    (role[l] = "leader") =>
-      \A i \in 1..commitIndex[a] :
-        (i <= Len(log[a]) /\ currentTerm[l] >= log[a][i].term) =>
-          (i <= Len(log[l]) /\ log[l][i] = log[a][i])
+  /\ \A c \in committedHistory, l \in Nodes :
+       (role[l] = "leader" /\ currentTerm[l] >= c[4]) =>
+         (c[1] <= Len(log[l]) /\ log[l][c[1]].term = c[2] /\ log[l][c[1]].val = c[3])
+  /\ \A a, l \in Nodes :
+       (role[l] = "leader") =>
+         \A i \in 1..commitIndex[a] :
+           (i <= Len(log[a]) /\ currentTerm[l] >= currentTerm[a]) =>
+             (i <= Len(log[l]) /\ log[l][i] = log[a][i])
 
 ====

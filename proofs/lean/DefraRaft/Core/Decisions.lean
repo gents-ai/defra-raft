@@ -204,12 +204,31 @@ theorem no_double_vote_same_term
     voteDecision .eq .otherCandidate logCmp false leaderFresh = .reject := by
   cases logCmp <;> rfl
 
-/-- `PreVote` never mutates term or steps down the receiver. -/
+/-- `PreVote` never mutates term, never steps down the receiver, and never grants a real vote. -/
 theorem prevote_never_steps_down
     (msgTermCmp : Ord) (voteState : VoteState) (logCmp : LogOrder) (leaderFresh : Bool) :
     voteDecision msgTermCmp voteState logCmp true leaderFresh ≠ .grantAndStepDown ∧
-    voteDecision msgTermCmp voteState logCmp true leaderFresh ≠ .stepDownReject := by
+    voteDecision msgTermCmp voteState logCmp true leaderFresh ≠ .stepDownReject ∧
+    voteDecision msgTermCmp voteState logCmp true leaderFresh ≠ .grant := by
   cases leaderFresh <;> cases msgTermCmp <;> cases voteState <;> cases logCmp <;> decide
+
+/-- Stale-term `AppendEntries` is always rejected. -/
+theorem append_stale_term_always_rejects (role : Role) (prevLogMatches : Bool) :
+    appendDecision .lt role prevLogMatches = .rejectStale := by
+  cases role <;> cases prevLogMatches <;> rfl
+
+/-- `AppendEntries` with a mismatched `prevLog` is never accepted. -/
+theorem append_mismatch_never_accepts (msgTermCmp : Ord) (role : Role) :
+    appendDecision msgTermCmp role false ≠ .accept ∧
+    appendDecision msgTermCmp role false ≠ .acceptAndStepDown := by
+  cases msgTermCmp <;> cases role <;> decide
+
+/-- Linearizable `ReadIndex` requires leader role, current-term commit, and heartbeat quorum. -/
+theorem read_index_requires_leader_term_quorum
+    (role : Role) (committedInCurrentTerm heartbeatQuorumConfirmed : Bool)
+    (h : mayServeReadIndex role committedInCurrentTerm heartbeatQuorumConfirmed = true) :
+    role = .leader ∧ committedInCurrentTerm = true ∧ heartbeatQuorumConfirmed = true := by
+  cases role <;> cases committedInCurrentTerm <;> cases heartbeatQuorumConfirmed <;> simp_all [mayServeReadIndex]
 
 /-- A fresh leader blocks disruptive `PreVote` requests from partitioned nodes. -/
 theorem leader_fresh_blocks_prevote

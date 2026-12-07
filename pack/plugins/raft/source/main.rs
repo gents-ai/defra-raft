@@ -66,7 +66,8 @@ fn canonical_action(argv: &[String]) -> (&'static str, &[String]) {
     }
 }
 
-fn data_query(collection: &str, filter: Value, limit: u64, fields: &[&str]) -> Value {
+fn data_query(collection: &str, filter: Value, limit: u32, fields: &[&str]) -> Value {
+    let clamped = limit.clamp(1, 256);
     json!({
         "data_calls": {
             "requests": [{
@@ -74,7 +75,7 @@ fn data_query(collection: &str, filter: Value, limit: u64, fields: &[&str]) -> V
                 "query": {
                     "collection": collection,
                     "filter": filter,
-                    "limit": limit,
+                    "limit": clamped,
                     "fields": fields
                 }
             }]
@@ -82,12 +83,38 @@ fn data_query(collection: &str, filter: Value, limit: u64, fields: &[&str]) -> V
     })
 }
 
-fn query_result(input: &Value) -> Option<Value> {
-    input
+/// Extract the host's `data_results["q1"]` response, surfacing query errors cleanly
+/// instead of burying `{"error": ...}` inside a normal result field.
+fn query_result(input: &Value, field: &str, single: bool) -> Option<Value> {
+    let raw = input
         .get("data_results")
         .and_then(Value::as_object)
-        .and_then(|map| map.get("q1"))
-        .cloned()
+        .and_then(|map| map.get("q1"))?;
+    if let Some(err) = raw.get("error") {
+        return Some(json!({ "error": err }));
+    }
+    let rows = raw.get("rows").unwrap_or(raw);
+    if single {
+        let item = rows
+            .as_array()
+            .and_then(|arr| arr.first())
+            .cloned()
+            .unwrap_or_else(|| if rows.is_array() { Value::Null } else { rows.clone() });
+        Some(json!({ field: item }))
+    } else {
+        Some(json!({ field: rows }))
+    }
+}
+
+fn require_nonempty(val: &str, field: &str) -> Result<(), Value> {
+    if val.trim().is_empty() {
+        Err(json!({
+            "error": format!("missing required non-empty `{field}`"),
+            "next_call": { "argv": ["help"] }
+        }))
+    } else {
+        Ok(())
+    }
 }
 
 fn handle(input: &Value) -> Value {
@@ -114,8 +141,11 @@ fn handle(input: &Value) -> Value {
         }),
         "cluster_status" => {
             let group_id = pos_or_opt(args, 0, &opts, "group_id");
-            if let Some(res) = query_result(input) {
-                return json!({ "status": res });
+            if let Err(err) = require_nonempty(&group_id, "group_id") {
+                return err;
+            }
+            if let Some(res) = query_result(input, "status", true) {
+                return res;
             }
             data_query(
                 "RaftGroupStatus",
@@ -136,12 +166,21 @@ fn handle(input: &Value) -> Value {
         }
         "command_status" => {
             let request_id = pos_or_opt(args, 0, &opts, "request_id");
-            if let Some(res) = query_result(input) {
-                return json!({ "command": res });
+            if let Err(err) = require_nonempty(&request_id, "request_id") {
+                return err;
             }
+            let group_id = pos_or_opt(args, 1, &opts, "group_id");
+            if let Some(res) = query_result(input, "command", true) {
+                return res;
+            }
+            let filter = if group_id.is_empty() {
+                json!({ "request_id": { "_eq": request_id } })
+            } else {
+                json!({ "request_id": { "_eq": request_id }, "group_id": { "_eq": group_id } })
+            };
             data_query(
                 "RaftCommand",
-                json!({ "request_id": { "_eq": request_id } }),
+                filter,
                 1,
                 &[
                     "group_id",
@@ -155,8 +194,11 @@ fn handle(input: &Value) -> Value {
         "kv_get" => {
             let group_id = pos_or_opt(args, 0, &opts, "group_id");
             let key = pos_or_opt(args, 1, &opts, "key");
-            if let Some(res) = query_result(input) {
-                return json!({ "entry": res });
+            if let Err(err) = require_nonempty(&group_id, "group_id").and_then(|()| require_nonempty(&key, "key")) {
+                return err;
+            }
+            if let Some(res) = query_result(input, "entry", true) {
+                return res;
             }
             data_query(
                 "RaftKvView",
@@ -168,8 +210,11 @@ fn handle(input: &Value) -> Value {
         "lock_status" => {
             let group_id = pos_or_opt(args, 0, &opts, "group_id");
             let name = pos_or_opt(args, 1, &opts, "name");
-            if let Some(res) = query_result(input) {
-                return json!({ "lease": res });
+            if let Err(err) = require_nonempty(&group_id, "group_id").and_then(|()| require_nonempty(&name, "name")) {
+                return err;
+            }
+            if let Some(res) = query_result(input, "lease", true) {
+                return res;
             }
             data_query(
                 "RaftLeaseView",
@@ -187,8 +232,11 @@ fn handle(input: &Value) -> Value {
         "queue_inspect" => {
             let group_id = pos_or_opt(args, 0, &opts, "group_id");
             let task_id = pos_or_opt(args, 1, &opts, "task_id");
-            if let Some(res) = query_result(input) {
-                return json!({ "task": res });
+            if let Err(err) = require_nonempty(&group_id, "group_id").and_then(|()| require_nonempty(&task_id, "task_id")) {
+                return err;
+            }
+            if let Some(res) = query_result(input, "task", true) {
+                return res;
             }
             data_query(
                 "RaftTaskView",
@@ -210,11 +258,17 @@ fn handle(input: &Value) -> Value {
         }
         "queue_list" => {
             let group_id = pos_or_opt(args, 0, &opts, "group_id");
-            let queue = pos_or_opt(args, 1, &opts, "queue");
-            if let Some(res) = query_result(input) {
-                return json!({ "tasks": res });
+            if let Err(err) = require_nonempty(&group_id, "group_id") {
+                return err;
             }
-            let limit = opts.get("limit").and_then(Value::as_u64).unwrap_or(100);
+            let queue = pos_or_opt(args, 1, &opts, "queue");
+            if let Some(res) = query_result(input, "tasks", false) {
+                return res;
+            }
+            let limit = opts
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map_or(100u32, |v| v.clamp(1, 256) as u32);
             let filter = if queue.is_empty() {
                 json!({ "group_id": { "_eq": group_id } })
             } else {
@@ -242,6 +296,9 @@ fn handle(input: &Value) -> Value {
             let group_id = pos_or_opt(args, 0, &opts, "group_id");
             let key = pos_or_opt(args, 1, &opts, "key");
             let value = pos_or_opt(args, 2, &opts, "value");
+            if let Err(err) = require_nonempty(&group_id, "group_id").and_then(|()| require_nonempty(&key, "key")) {
+                return err;
+            }
             submit_command(
                 &group_id,
                 &opts,
@@ -252,6 +309,9 @@ fn handle(input: &Value) -> Value {
             let group_id = pos_or_opt(args, 0, &opts, "group_id");
             let key = pos_or_opt(args, 1, &opts, "key");
             let value = pos_or_opt(args, 2, &opts, "value");
+            if let Err(err) = require_nonempty(&group_id, "group_id").and_then(|()| require_nonempty(&key, "key")) {
+                return err;
+            }
             let expected_version = opts
                 .get("expected_version")
                 .and_then(Value::as_u64)
@@ -265,7 +325,20 @@ fn handle(input: &Value) -> Value {
         "kv_delete" => {
             let group_id = pos_or_opt(args, 0, &opts, "group_id");
             let key = pos_or_opt(args, 1, &opts, "key");
-            let expected_version = opts.get("expected_version").and_then(Value::as_u64);
+            if let Err(err) = require_nonempty(&group_id, "group_id").and_then(|()| require_nonempty(&key, "key")) {
+                return err;
+            }
+            let expected_version = match opts.get("expected_version") {
+                None | Some(Value::Null) => None,
+                Some(v) => match v.as_u64() {
+                    Some(n) => Some(n),
+                    None => {
+                        return json!({
+                            "error": "`options.expected_version` must be a non-negative integer"
+                        });
+                    }
+                },
+            };
             submit_command(
                 &group_id,
                 &opts,
@@ -471,6 +544,9 @@ fn handle(input: &Value) -> Value {
 }
 
 fn submit_command(group_id: &str, opts: &Map<String, Value>, cmd: Value) -> Value {
+    if let Err(err) = require_nonempty(group_id, "group_id") {
+        return err;
+    }
     let Some(request_id) = opts
         .get("request_id")
         .and_then(Value::as_str)
@@ -485,7 +561,7 @@ fn submit_command(group_id: &str, opts: &Map<String, Value>, cmd: Value) -> Valu
     let op = cmd.get("op").and_then(Value::as_str).unwrap_or("command");
     json!({
         "answer": format!("Submitted `{op}` (`{request_id}`) to Raft group `{group_id}`."),
-        "next_call": { "argv": ["command", "status", request_id] },
+        "next_call": { "argv": ["command", "status", request_id, group_id] },
         "writes": [{
             "op": "insert",
             "collection": "RaftCommand",

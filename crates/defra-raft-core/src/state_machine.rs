@@ -8,6 +8,10 @@ use crate::node::sha256_hex;
 /// Maximum deduplication receipts retained in `CoordState` (snapshotted across failover).
 pub const MAX_DEDUP_ENTRIES: usize = 16_384;
 
+/// Maximum lease/task TTL (10 years in milliseconds), ensuring `now_tick + ttl_ticks`
+/// stays well below `i64::MAX` (GraphQL `Int` range) and never saturates `u64::MAX`.
+pub const MAX_TTL_TICKS: u64 = 10 * 365 * 24 * 3600 * 1000;
+
 /// Pluggable deterministic state machine driven by Raft commits.
 pub trait StateMachine: Send + Sync {
     type Command: Serialize + DeserializeOwned + Clone + Send + Sync + Debug;
@@ -236,17 +240,23 @@ pub enum CoordCommand {
         worker_did: String,
         fencing_token: u64,
         #[serde(default)]
+        now_tick: u64,
+        #[serde(default)]
         result: String,
     },
     TaskNack {
         task_id: String,
         worker_did: String,
         fencing_token: u64,
+        #[serde(default)]
+        now_tick: u64,
     },
     TaskFail {
         task_id: String,
         worker_did: String,
         fencing_token: u64,
+        #[serde(default)]
+        now_tick: u64,
         #[serde(default)]
         error: String,
     },
@@ -541,10 +551,13 @@ pub fn apply_task_ack(
     task_id: &str,
     worker_did: &str,
     fencing_token: u64,
+    stamped_tick: u64,
     result: &str,
 ) -> (CoordState, TaskOutcome) {
+    let now_tick = advance_clock(state.clock_tick, stamped_tick);
     let mut next = state.clone();
     next.last_applied_index = commit_index;
+    next.clock_tick = now_tick;
     let Some(pos) = next.tasks.iter().position(|t| t.task_id == task_id) else {
         return (next, TaskOutcome::NotFound);
     };
@@ -553,7 +566,7 @@ pub fn apply_task_ack(
         TaskStatus::Completed | TaskStatus::Failed => (next, TaskOutcome::AlreadyTerminal),
         TaskStatus::Pending => (next, TaskOutcome::StaleToken),
         TaskStatus::Claimed => {
-            if t.lease_expires_at_tick <= state.clock_tick
+            if t.lease_expires_at_tick <= now_tick
                 || t.holder_did.as_deref() != Some(worker_did)
                 || t.fencing_token != fencing_token
             {
@@ -574,9 +587,12 @@ pub fn apply_task_nack(
     task_id: &str,
     worker_did: &str,
     fencing_token: u64,
+    stamped_tick: u64,
 ) -> (CoordState, TaskOutcome) {
+    let now_tick = advance_clock(state.clock_tick, stamped_tick);
     let mut next = state.clone();
     next.last_applied_index = commit_index;
+    next.clock_tick = now_tick;
     let Some(pos) = next.tasks.iter().position(|t| t.task_id == task_id) else {
         return (next, TaskOutcome::NotFound);
     };
@@ -585,7 +601,7 @@ pub fn apply_task_nack(
         TaskStatus::Completed | TaskStatus::Failed => (next, TaskOutcome::AlreadyTerminal),
         TaskStatus::Pending => (next, TaskOutcome::StaleToken),
         TaskStatus::Claimed => {
-            if t.lease_expires_at_tick <= state.clock_tick
+            if t.lease_expires_at_tick <= now_tick
                 || t.holder_did.as_deref() != Some(worker_did)
                 || t.fencing_token != fencing_token
             {
@@ -595,6 +611,77 @@ pub fn apply_task_nack(
             t.holder_did = None;
             t.lease_expires_at_tick = 0;
             (next, TaskOutcome::Nacked)
+        }
+    }
+}
+
+/// Lean owner: `CoordinationSM.applyTaskHeartbeat`.
+pub fn apply_task_heartbeat(
+    state: &CoordState,
+    commit_index: u64,
+    task_id: &str,
+    worker_did: &str,
+    fencing_token: u64,
+    ttl_ticks: u64,
+    stamped_tick: u64,
+) -> (CoordState, TaskOutcome, u64) {
+    let now_tick = advance_clock(state.clock_tick, stamped_tick);
+    let mut next = state.clone();
+    next.last_applied_index = commit_index;
+    next.clock_tick = now_tick;
+    let Some(pos) = next.tasks.iter().position(|t| t.task_id == task_id) else {
+        return (next, TaskOutcome::NotFound, 0);
+    };
+    let t = &mut next.tasks[pos];
+    match t.status {
+        TaskStatus::Completed | TaskStatus::Failed => (next, TaskOutcome::AlreadyTerminal, 0),
+        TaskStatus::Pending => (next, TaskOutcome::StaleToken, 0),
+        TaskStatus::Claimed => {
+            if t.lease_expires_at_tick <= now_tick
+                || t.holder_did.as_deref() != Some(worker_did)
+                || t.fencing_token != fencing_token
+            {
+                return (next, TaskOutcome::StaleToken, 0);
+            }
+            let exp = now_tick.saturating_add(ttl_ticks);
+            t.lease_expires_at_tick = exp;
+            (next, TaskOutcome::Claimed, exp)
+        }
+    }
+}
+
+/// Lean owner: `CoordinationSM.applyTaskFail`.
+pub fn apply_task_fail(
+    state: &CoordState,
+    commit_index: u64,
+    task_id: &str,
+    worker_did: &str,
+    fencing_token: u64,
+    stamped_tick: u64,
+    error: &str,
+) -> (CoordState, TaskOutcome) {
+    let now_tick = advance_clock(state.clock_tick, stamped_tick);
+    let mut next = state.clone();
+    next.last_applied_index = commit_index;
+    next.clock_tick = now_tick;
+    let Some(pos) = next.tasks.iter().position(|t| t.task_id == task_id) else {
+        return (next, TaskOutcome::NotFound);
+    };
+    let t = &mut next.tasks[pos];
+    match t.status {
+        TaskStatus::Completed | TaskStatus::Failed => (next, TaskOutcome::AlreadyTerminal),
+        TaskStatus::Pending => (next, TaskOutcome::StaleToken),
+        TaskStatus::Claimed => {
+            if t.lease_expires_at_tick <= now_tick
+                || t.holder_did.as_deref() != Some(worker_did)
+                || t.fencing_token != fencing_token
+            {
+                return (next, TaskOutcome::StaleToken);
+            }
+            t.status = TaskStatus::Failed;
+            t.lease_expires_at_tick = 0;
+            t.result = error.to_owned();
+            (next, TaskOutcome::Acked)
         }
     }
 }
@@ -714,7 +801,20 @@ impl CoordinationStateMachine {
         term: u64,
         envelope: ReplicatedCommand,
     ) -> (u64, CoordOutput) {
-        let cmd_sha256 = sha256_hex(&serde_json::to_vec(&envelope.cmd).unwrap_or_default());
+        // Normalize volatile `now_tick` before hashing so retries with fresh local clocks
+        // still match their original idempotency receipt.
+        let mut normalized = envelope.cmd.clone();
+        match &mut normalized {
+            CoordCommand::LockAcquire { now_tick, .. }
+            | CoordCommand::LockRenew { now_tick, .. }
+            | CoordCommand::TaskClaim { now_tick, .. }
+            | CoordCommand::TaskHeartbeat { now_tick, .. }
+            | CoordCommand::TaskAck { now_tick, .. }
+            | CoordCommand::TaskNack { now_tick, .. }
+            | CoordCommand::TaskFail { now_tick, .. } => *now_tick = 0,
+            _ => {}
+        }
+        let cmd_sha256 = sha256_hex(&serde_json::to_vec(&normalized).unwrap_or_default());
         if let Some(ref rid) = envelope.request_id {
             if let Some(existing) = self
                 .state
@@ -744,6 +844,7 @@ impl CoordinationStateMachine {
         }
 
         // Enforce authenticated principal binding if present on the envelope.
+        // Reject empty principals on actor-bound commands so unstamped writes can never spoof `""`.
         if let Some(ref principal) = envelope.principal_did {
             let claimed = match &envelope.cmd {
                 CoordCommand::LockAcquire { holder_did, .. }
@@ -762,7 +863,7 @@ impl CoordinationStateMachine {
                 _ => None,
             };
             if let Some(c) = claimed {
-                if c != principal {
+                if principal.is_empty() || c != principal {
                     self.advance_applied(index);
                     let out = CoordOutput::UnauthorizedPrincipal {
                         expected: principal.clone(),
@@ -787,7 +888,10 @@ impl CoordinationStateMachine {
                 CoordCommand::LockAcquire { now_tick, .. }
                 | CoordCommand::LockRenew { now_tick, .. }
                 | CoordCommand::TaskClaim { now_tick, .. }
-                | CoordCommand::TaskHeartbeat { now_tick, .. } => {
+                | CoordCommand::TaskHeartbeat { now_tick, .. }
+                | CoordCommand::TaskAck { now_tick, .. }
+                | CoordCommand::TaskNack { now_tick, .. }
+                | CoordCommand::TaskFail { now_tick, .. } => {
                     *now_tick = tick;
                 }
                 _ => {}
@@ -952,10 +1056,11 @@ impl StateMachine for CoordinationStateMachine {
                 ttl_ticks,
                 now_tick,
             } => {
+                let ttl = ttl_ticks.min(MAX_TTL_TICKS);
                 let (next, outcome, fencing_token) =
-                    apply_lock_acquire(&self.state, index, &name, &holder_did, ttl_ticks, now_tick);
+                    apply_lock_acquire(&self.state, index, &name, &holder_did, ttl, now_tick);
                 let expires_at_tick = if outcome == LeaseOutcome::Acquired {
-                    next.clock_tick.saturating_add(ttl_ticks)
+                    next.clock_tick.saturating_add(ttl)
                 } else {
                     0
                 };
@@ -973,17 +1078,18 @@ impl StateMachine for CoordinationStateMachine {
                 ttl_ticks,
                 now_tick,
             } => {
+                let ttl = ttl_ticks.min(MAX_TTL_TICKS);
                 let (next, outcome) = apply_lock_renew(
                     &self.state,
                     index,
                     &name,
                     &holder_did,
                     fencing_token,
-                    ttl_ticks,
+                    ttl,
                     now_tick,
                 );
                 let expires_at_tick = if outcome == LeaseOutcome::Renewed {
-                    next.clock_tick.saturating_add(ttl_ticks)
+                    next.clock_tick.saturating_add(ttl)
                 } else {
                     0
                 };
@@ -1019,8 +1125,9 @@ impl StateMachine for CoordinationStateMachine {
                 ttl_ticks,
                 now_tick,
             } => {
+                let ttl = ttl_ticks.min(MAX_TTL_TICKS);
                 let (next, outcome, task_id, fencing_token) =
-                    apply_task_claim(&self.state, index, &queue, &worker_did, ttl_ticks, now_tick);
+                    apply_task_claim(&self.state, index, &queue, &worker_did, ttl, now_tick);
                 let (payload, expires_at_tick, attempts) = match &task_id {
                     Some(tid) => next
                         .tasks
@@ -1048,35 +1155,27 @@ impl StateMachine for CoordinationStateMachine {
                 ttl_ticks,
                 now_tick,
             } => {
-                let now = advance_clock(self.state.clock_tick, now_tick);
-                self.state.last_applied_index = index;
-                self.state.clock_tick = now;
-                let Some(t) = self.state.tasks.iter_mut().find(|t| t.task_id == task_id) else {
-                    return CoordOutput::TaskHeartbeat {
-                        outcome: TaskOutcome::NotFound,
-                        expires_at_tick: 0,
-                    };
-                };
-                if t.status != TaskStatus::Claimed
-                    || t.lease_expires_at_tick <= now
-                    || t.holder_did.as_deref() != Some(worker_did.as_str())
-                    || t.fencing_token != fencing_token
-                {
-                    return CoordOutput::TaskHeartbeat {
-                        outcome: TaskOutcome::StaleToken,
-                        expires_at_tick: 0,
-                    };
-                }
-                t.lease_expires_at_tick = now.saturating_add(ttl_ticks);
+                let ttl = ttl_ticks.min(MAX_TTL_TICKS);
+                let (next, outcome, expires_at_tick) = apply_task_heartbeat(
+                    &self.state,
+                    index,
+                    &task_id,
+                    &worker_did,
+                    fencing_token,
+                    ttl,
+                    now_tick,
+                );
+                self.state = next;
                 CoordOutput::TaskHeartbeat {
-                    outcome: TaskOutcome::Claimed,
-                    expires_at_tick: t.lease_expires_at_tick,
+                    outcome,
+                    expires_at_tick,
                 }
             }
             CoordCommand::TaskAck {
                 task_id,
                 worker_did,
                 fencing_token,
+                now_tick,
                 result,
             } => {
                 let (next, outcome) = apply_task_ack(
@@ -1085,6 +1184,7 @@ impl StateMachine for CoordinationStateMachine {
                     &task_id,
                     &worker_did,
                     fencing_token,
+                    now_tick,
                     &result,
                 );
                 self.state = next;
@@ -1094,9 +1194,16 @@ impl StateMachine for CoordinationStateMachine {
                 task_id,
                 worker_did,
                 fencing_token,
+                now_tick,
             } => {
-                let (next, outcome) =
-                    apply_task_nack(&self.state, index, &task_id, &worker_did, fencing_token);
+                let (next, outcome) = apply_task_nack(
+                    &self.state,
+                    index,
+                    &task_id,
+                    &worker_did,
+                    fencing_token,
+                    now_tick,
+                );
                 self.state = next;
                 CoordOutput::TaskNack { outcome }
             }
@@ -1104,38 +1211,20 @@ impl StateMachine for CoordinationStateMachine {
                 task_id,
                 worker_did,
                 fencing_token,
+                now_tick,
                 error,
             } => {
-                self.state.last_applied_index = index;
-                let Some(t) = self.state.tasks.iter_mut().find(|t| t.task_id == task_id) else {
-                    return CoordOutput::TaskFail {
-                        outcome: TaskOutcome::NotFound,
-                    };
-                };
-                match t.status {
-                    TaskStatus::Completed | TaskStatus::Failed => CoordOutput::TaskFail {
-                        outcome: TaskOutcome::AlreadyTerminal,
-                    },
-                    TaskStatus::Pending => CoordOutput::TaskFail {
-                        outcome: TaskOutcome::StaleToken,
-                    },
-                    TaskStatus::Claimed => {
-                        if t.lease_expires_at_tick <= self.state.clock_tick
-                            || t.holder_did.as_deref() != Some(worker_did.as_str())
-                            || t.fencing_token != fencing_token
-                        {
-                            return CoordOutput::TaskFail {
-                                outcome: TaskOutcome::StaleToken,
-                            };
-                        }
-                        t.status = TaskStatus::Failed;
-                        t.lease_expires_at_tick = 0;
-                        t.result = error;
-                        CoordOutput::TaskFail {
-                            outcome: TaskOutcome::Acked,
-                        }
-                    }
-                }
+                let (next, outcome) = apply_task_fail(
+                    &self.state,
+                    index,
+                    &task_id,
+                    &worker_did,
+                    fencing_token,
+                    now_tick,
+                    &error,
+                );
+                self.state = next;
+                CoordOutput::TaskFail { outcome }
             }
             CoordCommand::BarrierArrive {
                 name,
@@ -1463,6 +1552,7 @@ mod tests {
                     task_id: "task-1".into(),
                     worker_did: "did:key:w1".into(),
                     fencing_token: tok1,
+                    now_tick: 0,
                     result: "stale".into(),
                 },
             },
@@ -1486,6 +1576,7 @@ mod tests {
                     task_id: "task-1".into(),
                     worker_did: "did:key:w2".into(),
                     fencing_token: tok2,
+                    now_tick: 0,
                 },
             },
         );
@@ -1559,6 +1650,7 @@ mod tests {
                     task_id: "task-1".into(),
                     worker_did: "did:key:w2".into(),
                     fencing_token: tok3,
+                    now_tick: 0,
                     result: "done-ok".into(),
                 },
             },
@@ -1675,34 +1767,51 @@ mod tests {
             }
         );
 
-        // Once cluster clock advances past t-a's lease expiry (150), Worker A CANNOT ack or fail
-        // even before another worker reclaims!
-        let tok_a = sm.task_get("t-a").unwrap().fencing_token;
-        let (_, expired_hb) = sm.apply_replicated(
+        // Empty principal_did MUST be rejected on actor-bound commands even if actor is also "".
+        let (_, empty_p) = sm.apply_replicated(
             6,
             1,
             ReplicatedCommand {
                 request_id: None,
-                leader_tick: Some(150),
-                principal_did: Some("did:key:wA".into()),
-                cmd: CoordCommand::TaskHeartbeat {
-                    task_id: "t-a".into(),
-                    worker_did: "did:key:wA".into(),
-                    fencing_token: tok_a,
+                leader_tick: Some(100),
+                principal_did: Some("".into()),
+                cmd: CoordCommand::LockAcquire {
+                    name: "l".into(),
+                    holder_did: "".into(),
                     ttl_ticks: 50,
                     now_tick: 0,
                 },
             },
         );
+        assert!(matches!(empty_p, CoordOutput::UnauthorizedPrincipal { .. }));
+
+        // Even WITHOUT a prior TaskHeartbeat advancing clock_tick (state.clock_tick is still 100!),
+        // a late TaskAck or TaskFail with leader_tick >= 150 advances clock_tick and rejects!
+        let tok_a = sm.task_get("t-a").unwrap().fencing_token;
+        let (_, late_ack) = sm.apply_replicated(
+            7,
+            1,
+            ReplicatedCommand {
+                request_id: None,
+                leader_tick: Some(150),
+                principal_did: Some("did:key:wA".into()),
+                cmd: CoordCommand::TaskAck {
+                    task_id: "t-a".into(),
+                    worker_did: "did:key:wA".into(),
+                    fencing_token: tok_a,
+                    now_tick: 0,
+                    result: "late".into(),
+                },
+            },
+        );
         assert_eq!(
-            expired_hb,
-            CoordOutput::TaskHeartbeat {
+            late_ack,
+            CoordOutput::TaskAck {
                 outcome: TaskOutcome::StaleToken,
-                expires_at_tick: 0,
             }
         );
         let (_, late_fail) = sm.apply_replicated(
-            7,
+            8,
             1,
             ReplicatedCommand {
                 request_id: None,
@@ -1712,6 +1821,7 @@ mod tests {
                     task_id: "t-a".into(),
                     worker_did: "did:key:wA".into(),
                     fencing_token: tok_a,
+                    now_tick: 0,
                     error: "boom".into(),
                 },
             },

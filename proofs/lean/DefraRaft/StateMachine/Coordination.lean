@@ -262,53 +262,106 @@ def applyTaskClaim
          maxFencingToken := token
          tasks := updatedTasks }, .claimed, some t.taskId, token)
 
-/-- Durable Task Queue: acknowledge completion (requires exact `workerDid` and `fencingToken`). -/
+/-- Durable Task Queue: acknowledge completion (requires exact `workerDid`,
+    unexpired lease at monotonic `advanceClock state.clockTick stampedTick`, and `fencingToken`). -/
 def applyTaskAck
     (state : CoordState)
     (commitIndex : Nat)
     (taskId workerDid : String)
-    (fencingToken : Nat)
+    (fencingToken stampedTick : Nat)
     (result : String) : CoordState × TaskOutcome :=
+  let nowTick := advanceClock state.clockTick stampedTick
   match state.tasks.find? (fun t => t.taskId == taskId) with
-  | none => ({ state with lastAppliedIndex := commitIndex }, .notFound)
+  | none => ({ state with lastAppliedIndex := commitIndex, clockTick := nowTick }, .notFound)
   | some t =>
     match t.status with
     | .completed | .failed =>
-      ({ state with lastAppliedIndex := commitIndex }, .alreadyTerminal)
+      ({ state with lastAppliedIndex := commitIndex, clockTick := nowTick }, .alreadyTerminal)
     | .pending =>
-      ({ state with lastAppliedIndex := commitIndex }, .staleToken)
+      ({ state with lastAppliedIndex := commitIndex, clockTick := nowTick }, .staleToken)
     | .claimed =>
-      if t.leaseExpiresAtTick <= state.clockTick || t.holderDid != some workerDid || t.fencingToken != fencingToken then
-        ({ state with lastAppliedIndex := commitIndex }, .staleToken)
+      if t.leaseExpiresAtTick <= nowTick || t.holderDid != some workerDid || t.fencingToken != fencingToken then
+        ({ state with lastAppliedIndex := commitIndex, clockTick := nowTick }, .staleToken)
       else
         let doneTask : TaskEntry :=
           { t with status := .completed, leaseExpiresAtTick := 0, result }
         let updatedTasks := state.tasks.map (fun x => if x.taskId == taskId then doneTask else x)
-        ({ state with lastAppliedIndex := commitIndex, tasks := updatedTasks }, .acked)
+        ({ state with lastAppliedIndex := commitIndex, clockTick := nowTick, tasks := updatedTasks }, .acked)
 
 /-- Durable Task Queue: release/requeue a claimed task (requires exact `workerDid`,
-    unexpired lease, and `fencingToken`). -/
+    unexpired lease at monotonic `advanceClock state.clockTick stampedTick`, and `fencingToken`). -/
 def applyTaskNack
     (state : CoordState)
     (commitIndex : Nat)
     (taskId workerDid : String)
-    (fencingToken : Nat) : CoordState × TaskOutcome :=
+    (fencingToken stampedTick : Nat) : CoordState × TaskOutcome :=
+  let nowTick := advanceClock state.clockTick stampedTick
   match state.tasks.find? (fun t => t.taskId == taskId) with
-  | none => ({ state with lastAppliedIndex := commitIndex }, .notFound)
+  | none => ({ state with lastAppliedIndex := commitIndex, clockTick := nowTick }, .notFound)
   | some t =>
     match t.status with
     | .completed | .failed =>
-      ({ state with lastAppliedIndex := commitIndex }, .alreadyTerminal)
+      ({ state with lastAppliedIndex := commitIndex, clockTick := nowTick }, .alreadyTerminal)
     | .pending =>
-      ({ state with lastAppliedIndex := commitIndex }, .staleToken)
+      ({ state with lastAppliedIndex := commitIndex, clockTick := nowTick }, .staleToken)
     | .claimed =>
-      if t.leaseExpiresAtTick <= state.clockTick || t.holderDid != some workerDid || t.fencingToken != fencingToken then
-        ({ state with lastAppliedIndex := commitIndex }, .staleToken)
+      if t.leaseExpiresAtTick <= nowTick || t.holderDid != some workerDid || t.fencingToken != fencingToken then
+        ({ state with lastAppliedIndex := commitIndex, clockTick := nowTick }, .staleToken)
       else
         let requeued : TaskEntry :=
           { t with status := .pending, holderDid := none, leaseExpiresAtTick := 0 }
         let updatedTasks := state.tasks.map (fun x => if x.taskId == taskId then requeued else x)
-        ({ state with lastAppliedIndex := commitIndex, tasks := updatedTasks }, .nacked)
+        ({ state with lastAppliedIndex := commitIndex, clockTick := nowTick, tasks := updatedTasks }, .nacked)
+
+/-- Durable Task Queue: extend an active task lease using monotonic `clockTick`. -/
+def applyTaskHeartbeat
+    (state : CoordState)
+    (commitIndex : Nat)
+    (taskId workerDid : String)
+    (fencingToken ttlTicks stampedTick : Nat) : CoordState × TaskOutcome × Nat :=
+  let nowTick := advanceClock state.clockTick stampedTick
+  match state.tasks.find? (fun t => t.taskId == taskId) with
+  | none => ({ state with lastAppliedIndex := commitIndex, clockTick := nowTick }, .notFound, 0)
+  | some t =>
+    match t.status with
+    | .completed | .failed =>
+      ({ state with lastAppliedIndex := commitIndex, clockTick := nowTick }, .alreadyTerminal, 0)
+    | .pending =>
+      ({ state with lastAppliedIndex := commitIndex, clockTick := nowTick }, .staleToken, 0)
+    | .claimed =>
+      if t.leaseExpiresAtTick <= nowTick || t.holderDid != some workerDid || t.fencingToken != fencingToken then
+        ({ state with lastAppliedIndex := commitIndex, clockTick := nowTick }, .staleToken, 0)
+      else
+        let exp := nowTick + ttlTicks
+        let extended : TaskEntry := { t with leaseExpiresAtTick := exp }
+        let updatedTasks := state.tasks.map (fun x => if x.taskId == taskId then extended else x)
+        ({ state with lastAppliedIndex := commitIndex, clockTick := nowTick, tasks := updatedTasks }, .claimed, exp)
+
+/-- Durable Task Queue: mark a claimed task terminally failed (requires exact `workerDid`,
+    unexpired lease at monotonic `advanceClock state.clockTick stampedTick`, and `fencingToken`). -/
+def applyTaskFail
+    (state : CoordState)
+    (commitIndex : Nat)
+    (taskId workerDid : String)
+    (fencingToken stampedTick : Nat)
+    (error : String) : CoordState × TaskOutcome :=
+  let nowTick := advanceClock state.clockTick stampedTick
+  match state.tasks.find? (fun t => t.taskId == taskId) with
+  | none => ({ state with lastAppliedIndex := commitIndex, clockTick := nowTick }, .notFound)
+  | some t =>
+    match t.status with
+    | .completed | .failed =>
+      ({ state with lastAppliedIndex := commitIndex, clockTick := nowTick }, .alreadyTerminal)
+    | .pending =>
+      ({ state with lastAppliedIndex := commitIndex, clockTick := nowTick }, .staleToken)
+    | .claimed =>
+      if t.leaseExpiresAtTick <= nowTick || t.holderDid != some workerDid || t.fencingToken != fencingToken then
+        ({ state with lastAppliedIndex := commitIndex, clockTick := nowTick }, .staleToken)
+      else
+        let failedTask : TaskEntry :=
+          { t with status := .failed, leaseExpiresAtTick := 0, result := error }
+        let updatedTasks := state.tasks.map (fun x => if x.taskId == taskId then failedTask else x)
+        ({ state with lastAppliedIndex := commitIndex, clockTick := nowTick, tasks := updatedTasks }, .acked)
 
 /-- Pure Swarm `k`-of-`n` Barrier arrival. -/
 def applyBarrierArrive
@@ -393,11 +446,12 @@ theorem task_claim_fencing_token_strictly_increases
 
 theorem task_ack_rejects_stale_token
     (state : CoordState) (commitIndex : Nat) (taskId workerDid result : String)
-    (presentedToken : Nat) (t : TaskEntry)
+    (presentedToken stampedTick : Nat) (t : TaskEntry)
     (hfind : state.tasks.find? (fun x => x.taskId == taskId) = some t)
     (hclaimed : t.status = .claimed)
     (hneq : t.fencingToken ≠ presentedToken) :
-    (applyTaskAck state commitIndex taskId workerDid presentedToken result).2 = .staleToken := by
+    let res := applyTaskAck state commitIndex taskId workerDid presentedToken stampedTick result
+    res.2 = .staleToken ∧ res.1.tasks = state.tasks := by
   unfold applyTaskAck
   have hbne : (t.fencingToken != presentedToken) = true := by
     simp [bne_iff_ne, hneq]
@@ -405,15 +459,41 @@ theorem task_ack_rejects_stale_token
 
 theorem task_ack_rejects_expired_lease
     (state : CoordState) (commitIndex : Nat) (taskId workerDid result : String)
-    (presentedToken : Nat) (t : TaskEntry)
+    (presentedToken stampedTick : Nat) (t : TaskEntry)
     (hfind : state.tasks.find? (fun x => x.taskId == taskId) = some t)
     (hclaimed : t.status = .claimed)
-    (hexp : t.leaseExpiresAtTick ≤ state.clockTick) :
-    (applyTaskAck state commitIndex taskId workerDid presentedToken result).2 = .staleToken := by
+    (hexp : t.leaseExpiresAtTick ≤ advanceClock state.clockTick stampedTick) :
+    let res := applyTaskAck state commitIndex taskId workerDid presentedToken stampedTick result
+    res.2 = .staleToken ∧ res.1.tasks = state.tasks := by
   unfold applyTaskAck
-  have hle : (t.leaseExpiresAtTick <= state.clockTick) = true := by
+  have hle : (t.leaseExpiresAtTick <= advanceClock state.clockTick stampedTick) = true := by
     simp [hexp]
   simp [hfind, hclaimed, hle]
+
+theorem task_fail_rejects_expired_lease
+    (state : CoordState) (commitIndex : Nat) (taskId workerDid err : String)
+    (presentedToken stampedTick : Nat) (t : TaskEntry)
+    (hfind : state.tasks.find? (fun x => x.taskId == taskId) = some t)
+    (hclaimed : t.status = .claimed)
+    (hexp : t.leaseExpiresAtTick ≤ advanceClock state.clockTick stampedTick) :
+    let res := applyTaskFail state commitIndex taskId workerDid presentedToken stampedTick err
+    res.2 = .staleToken ∧ res.1.tasks = state.tasks := by
+  unfold applyTaskFail
+  have hle : (t.leaseExpiresAtTick <= advanceClock state.clockTick stampedTick) = true := by
+    simp [hexp]
+  simp [hfind, hclaimed, hle]
+
+theorem lock_renew_rejects_stale_token
+    (state : CoordState) (commitIndex : Nat) (name holderDid : String)
+    (presentedToken ttlTicks stampedTick : Nat) (l : LeaseEntry)
+    (hfind : state.leases.find? (fun x => x.name == name) = some l)
+    (hneq : l.fencingToken ≠ presentedToken) :
+    let res := applyLockRenew state commitIndex name holderDid presentedToken ttlTicks stampedTick
+    res.2 = .notHolderOrStaleToken ∧ res.1.leases = state.leases := by
+  unfold applyLockRenew
+  have hbne : (l.fencingToken != presentedToken) = true := by
+    simp [bne_iff_ne, hneq]
+  simp [hfind, hbne]
 
 -- ============================================================================
 -- Conformance Families (replayed 1:1 against `defra-raft-core`)
@@ -464,17 +544,98 @@ structure LockAcquireResult where
 @[conformance_family]
 def lockAcquireFamily : Conformance.Family LockAcquireInput LockAcquireResult :=
   let (s1, _, _) := applyLockAcquire CoordState.empty 5 "deploy" "did:key:A" 10 100
+  let sHighTok := { s1 with maxFencingToken := 100 }
   { inputs :=
       [ { state := CoordState.empty, commitIndex := 5, name := "deploy", holderDid := "did:key:A", ttlTicks := 10, nowTick := 100 }
       , { state := s1, commitIndex := 6, name := "deploy", holderDid := "did:key:B", ttlTicks := 10, nowTick := 105 }
-      , -- Regressed stampedTick (50 < clockTick 100) clamps to 100 and stays blocked!
+      , -- Regressed stampedTick (50 < clockTick 100) clamps to 100 and stays blocked
         { state := s1, commitIndex := 6, name := "deploy", holderDid := "did:key:B", ttlTicks := 10, nowTick := 50 }
       , { state := s1, commitIndex := 7, name := "deploy", holderDid := "did:key:B", ttlTicks := 10, nowTick := 110 }
+      , -- Exercises `nextToken` `maxToken + 1` branch when commitIndex <= maxFencingToken
+        { state := sHighTok, commitIndex := 8, name := "deploy", holderDid := "did:key:C", ttlTicks := 10, nowTick := 120 }
       ]
   , model := fun i =>
       let (newState, outcome, fencingToken) :=
         applyLockAcquire i.state i.commitIndex i.name i.holderDid i.ttlTicks i.nowTick
       { outcome, fencingToken, newState }
+  }
+
+structure LockRenewInput where
+  state : CoordState
+  commitIndex : Nat
+  name : String
+  holderDid : String
+  fencingToken : Nat
+  ttlTicks : Nat
+  stampedTick : Nat
+  deriving Repr, ToJson
+
+structure LockSimpleResult where
+  outcome : LeaseOutcome
+  newState : CoordState
+  deriving Repr, ToJson
+
+@[conformance_family]
+def lockRenewFamily : Conformance.Family LockRenewInput LockSimpleResult :=
+  let (s1, _, tok1) := applyLockAcquire CoordState.empty 5 "deploy" "did:key:A" 10 100
+  { inputs :=
+      [ { state := CoordState.empty, commitIndex := 6, name := "deploy", holderDid := "did:key:A", fencingToken := 1, ttlTicks := 10, stampedTick := 105 }
+      , { state := s1, commitIndex := 6, name := "deploy", holderDid := "did:key:A", fencingToken := tok1, ttlTicks := 20, stampedTick := 105 }
+      , { state := s1, commitIndex := 6, name := "deploy", holderDid := "did:key:B", fencingToken := tok1, ttlTicks := 20, stampedTick := 105 }
+      , { state := s1, commitIndex := 6, name := "deploy", holderDid := "did:key:A", fencingToken := tok1, ttlTicks := 20, stampedTick := 110 }
+      ]
+  , model := fun i =>
+      let (newState, outcome) :=
+        applyLockRenew i.state i.commitIndex i.name i.holderDid i.fencingToken i.ttlTicks i.stampedTick
+      { outcome, newState }
+  }
+
+structure LockReleaseInput where
+  state : CoordState
+  commitIndex : Nat
+  name : String
+  holderDid : String
+  fencingToken : Nat
+  deriving Repr, ToJson
+
+@[conformance_family]
+def lockReleaseFamily : Conformance.Family LockReleaseInput LockSimpleResult :=
+  let (s1, _, tok1) := applyLockAcquire CoordState.empty 5 "deploy" "did:key:A" 10 100
+  { inputs :=
+      [ { state := CoordState.empty, commitIndex := 6, name := "deploy", holderDid := "did:key:A", fencingToken := 1 }
+      , { state := s1, commitIndex := 6, name := "deploy", holderDid := "did:key:A", fencingToken := tok1 }
+      , { state := s1, commitIndex := 6, name := "deploy", holderDid := "did:key:A", fencingToken := tok1 + 1 }
+      ]
+  , model := fun i =>
+      let (newState, outcome) :=
+        applyLockRelease i.state i.commitIndex i.name i.holderDid i.fencingToken
+      { outcome, newState }
+  }
+
+structure TaskEnqueueInput where
+  state : CoordState
+  commitIndex : Nat
+  taskId : String
+  queue : String
+  payload : String
+  deriving Repr, ToJson
+
+structure TaskSimpleResult where
+  outcome : TaskOutcome
+  newState : CoordState
+  deriving Repr, ToJson
+
+@[conformance_family]
+def taskEnqueueFamily : Conformance.Family TaskEnqueueInput TaskSimpleResult :=
+  let (s1, _) := applyTaskEnqueue CoordState.empty 1 "job-1" "amygdala" "{}"
+  { inputs :=
+      [ { state := CoordState.empty, commitIndex := 1, taskId := "job-1", queue := "amygdala", payload := "{}" }
+      , { state := s1, commitIndex := 2, taskId := "job-1", queue := "amygdala", payload := "{}" }
+      , { state := s1, commitIndex := 2, taskId := "job-2", queue := "amygdala", payload := "{\"n\":2}" }
+      ]
+  , model := fun i =>
+      let (newState, outcome) := applyTaskEnqueue i.state i.commitIndex i.taskId i.queue i.payload
+      { outcome, newState }
   }
 
 structure TaskClaimInput where
@@ -496,7 +657,9 @@ structure TaskClaimResult where
 @[conformance_family]
 def taskClaimFamily : Conformance.Family TaskClaimInput TaskClaimResult :=
   let (s1, _) := applyTaskEnqueue CoordState.empty 1 "amygdala-1" "jobs" "summarize"
+  let (s1b, _) := applyTaskEnqueue s1 2 "amygdala-2" "jobs" "index"
   let (s2, _, _, _) := applyTaskClaim s1 2 "jobs" "did:key:worker1" 10 100
+  let (s2b, _, _, _) := applyTaskClaim s1b 3 "jobs" "did:key:worker1" 10 100
   { inputs :=
       [ -- Empty queue returns empty
         { state := CoordState.empty, commitIndex := 1, queue := "jobs", workerDid := "did:key:w1", ttlTicks := 10, stampedTick := 100 }
@@ -504,13 +667,157 @@ def taskClaimFamily : Conformance.Family TaskClaimInput TaskClaimResult :=
         { state := s1, commitIndex := 2, queue := "jobs", workerDid := "did:key:worker1", ttlTicks := 10, stampedTick := 100 }
       , -- Active claimed task cannot be double-claimed before expiry (105 < 110)
         { state := s2, commitIndex := 3, queue := "jobs", workerDid := "did:key:worker2", ttlTicks := 10, stampedTick := 105 }
-      , -- Expired claimed task (110 >= 110) is reclaimed by worker2 with strictly higher token (4) and attempts = 2
+      , -- Regressed stampedTick (50 < 100) clamps to 100 and stays blocked
+        { state := s2, commitIndex := 3, queue := "jobs", workerDid := "did:key:worker2", ttlTicks := 10, stampedTick := 50 }
+      , -- Expired claimed task (110 >= 110) is reclaimed by worker2 with strictly higher token
         { state := s2, commitIndex := 4, queue := "jobs", workerDid := "did:key:worker2", ttlTicks := 10, stampedTick := 110 }
+      , -- Skips active claimed task-1 to claim pending task-2 in FIFO order (plus maxToken + 1 branch!)
+        { state := { s2b with maxFencingToken := 99 }, commitIndex := 5, queue := "jobs", workerDid := "did:key:worker2", ttlTicks := 10, stampedTick := 105 }
       ]
   , model := fun i =>
       let (newState, outcome, taskId, fencingToken) :=
         applyTaskClaim i.state i.commitIndex i.queue i.workerDid i.ttlTicks i.stampedTick
       { outcome, taskId, fencingToken, newState }
+  }
+
+structure TaskAckInput where
+  state : CoordState
+  commitIndex : Nat
+  taskId : String
+  workerDid : String
+  fencingToken : Nat
+  stampedTick : Nat
+  result : String
+  deriving Repr, ToJson
+
+@[conformance_family]
+def taskAckFamily : Conformance.Family TaskAckInput TaskSimpleResult :=
+  let (s1, _) := applyTaskEnqueue CoordState.empty 1 "job-1" "jobs" "p"
+  let (s2, _, _, tok1) := applyTaskClaim s1 2 "jobs" "did:key:w1" 10 100
+  let (sDone, _) := applyTaskAck s2 3 "job-1" "did:key:w1" tok1 105 "ok"
+  { inputs :=
+      [ { state := CoordState.empty, commitIndex := 3, taskId := "job-1", workerDid := "did:key:w1", fencingToken := 1, stampedTick := 105, result := "ok" }
+      , -- Valid ack before expiry
+        { state := s2, commitIndex := 3, taskId := "job-1", workerDid := "did:key:w1", fencingToken := tok1, stampedTick := 105, result := "ok" }
+      , -- Stale token rejected
+        { state := s2, commitIndex := 3, taskId := "job-1", workerDid := "did:key:w1", fencingToken := tok1 + 1, stampedTick := 105, result := "bad" }
+      , -- Expired lease at stampedTick = 110 rejected even when state.clockTick was still 100!
+        { state := s2, commitIndex := 3, taskId := "job-1", workerDid := "did:key:w1", fencingToken := tok1, stampedTick := 110, result := "late" }
+      , -- Already terminal rejected
+        { state := sDone, commitIndex := 4, taskId := "job-1", workerDid := "did:key:w1", fencingToken := tok1, stampedTick := 106, result := "dup" }
+      ]
+  , model := fun i =>
+      let (newState, outcome) :=
+        applyTaskAck i.state i.commitIndex i.taskId i.workerDid i.fencingToken i.stampedTick i.result
+      { outcome, newState }
+  }
+
+structure TaskNackInput where
+  state : CoordState
+  commitIndex : Nat
+  taskId : String
+  workerDid : String
+  fencingToken : Nat
+  stampedTick : Nat
+  deriving Repr, ToJson
+
+@[conformance_family]
+def taskNackFamily : Conformance.Family TaskNackInput TaskSimpleResult :=
+  let (s1, _) := applyTaskEnqueue CoordState.empty 1 "job-1" "jobs" "p"
+  let (s2, _, _, tok1) := applyTaskClaim s1 2 "jobs" "did:key:w1" 10 100
+  { inputs :=
+      [ { state := s2, commitIndex := 3, taskId := "job-1", workerDid := "did:key:w1", fencingToken := tok1, stampedTick := 105 }
+      , { state := s2, commitIndex := 3, taskId := "job-1", workerDid := "did:key:w1", fencingToken := tok1, stampedTick := 110 }
+      , { state := s1, commitIndex := 3, taskId := "job-1", workerDid := "did:key:w1", fencingToken := 1, stampedTick := 105 }
+      ]
+  , model := fun i =>
+      let (newState, outcome) :=
+        applyTaskNack i.state i.commitIndex i.taskId i.workerDid i.fencingToken i.stampedTick
+      { outcome, newState }
+  }
+
+structure TaskHeartbeatInput where
+  state : CoordState
+  commitIndex : Nat
+  taskId : String
+  workerDid : String
+  fencingToken : Nat
+  ttlTicks : Nat
+  stampedTick : Nat
+  deriving Repr, ToJson
+
+structure TaskHeartbeatResult where
+  outcome : TaskOutcome
+  expiresAtTick : Nat
+  newState : CoordState
+  deriving Repr, ToJson
+
+@[conformance_family]
+def taskHeartbeatFamily : Conformance.Family TaskHeartbeatInput TaskHeartbeatResult :=
+  let (s1, _) := applyTaskEnqueue CoordState.empty 1 "job-1" "jobs" "p"
+  let (s2, _, _, tok1) := applyTaskClaim s1 2 "jobs" "did:key:w1" 10 100
+  let (sDone, _) := applyTaskAck s2 3 "job-1" "did:key:w1" tok1 105 "ok"
+  { inputs :=
+      [ { state := s2, commitIndex := 3, taskId := "job-1", workerDid := "did:key:w1", fencingToken := tok1, ttlTicks := 20, stampedTick := 105 }
+      , { state := s2, commitIndex := 3, taskId := "job-1", workerDid := "did:key:w1", fencingToken := tok1, ttlTicks := 20, stampedTick := 110 }
+      , { state := sDone, commitIndex := 4, taskId := "job-1", workerDid := "did:key:w1", fencingToken := tok1, ttlTicks := 20, stampedTick := 106 }
+      ]
+  , model := fun i =>
+      let (newState, outcome, expiresAtTick) :=
+        applyTaskHeartbeat i.state i.commitIndex i.taskId i.workerDid i.fencingToken i.ttlTicks i.stampedTick
+      { outcome, expiresAtTick, newState }
+  }
+
+structure TaskFailInput where
+  state : CoordState
+  commitIndex : Nat
+  taskId : String
+  workerDid : String
+  fencingToken : Nat
+  stampedTick : Nat
+  error : String
+  deriving Repr, ToJson
+
+@[conformance_family]
+def taskFailFamily : Conformance.Family TaskFailInput TaskSimpleResult :=
+  let (s1, _) := applyTaskEnqueue CoordState.empty 1 "job-1" "jobs" "p"
+  let (s2, _, _, tok1) := applyTaskClaim s1 2 "jobs" "did:key:w1" 10 100
+  { inputs :=
+      [ { state := s2, commitIndex := 3, taskId := "job-1", workerDid := "did:key:w1", fencingToken := tok1, stampedTick := 105, error := "err" }
+      , { state := s2, commitIndex := 3, taskId := "job-1", workerDid := "did:key:w1", fencingToken := tok1, stampedTick := 110, error := "late" }
+      ]
+  , model := fun i =>
+      let (newState, outcome) :=
+        applyTaskFail i.state i.commitIndex i.taskId i.workerDid i.fencingToken i.stampedTick i.error
+      { outcome, newState }
+  }
+
+structure BarrierArriveInput where
+  state : CoordState
+  commitIndex : Nat
+  name : String
+  participantDid : String
+  payload : String
+  requiredCount : Nat
+  deriving Repr, ToJson
+
+structure BarrierArriveResult where
+  released : Bool
+  newState : CoordState
+  deriving Repr, ToJson
+
+@[conformance_family]
+def barrierArriveFamily : Conformance.Family BarrierArriveInput BarrierArriveResult :=
+  let (s1, _) := applyBarrierArrive CoordState.empty 1 "sync" "did:key:A" "ok" 2
+  { inputs :=
+      [ { state := CoordState.empty, commitIndex := 1, name := "sync", participantDid := "did:key:A", payload := "ok", requiredCount := 2 }
+      , { state := s1, commitIndex := 2, name := "sync", participantDid := "did:key:A", payload := "dup", requiredCount := 2 }
+      , { state := s1, commitIndex := 2, name := "sync", participantDid := "did:key:B", payload := "go", requiredCount := 2 }
+      ]
+  , model := fun i =>
+      let (newState, released) :=
+        applyBarrierArrive i.state i.commitIndex i.name i.participantDid i.payload i.requiredCount
+      { released, newState }
   }
 
 end CoordinationSM

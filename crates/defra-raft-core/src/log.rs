@@ -13,7 +13,7 @@ pub fn cmp_nat(a: u64, b: u64) -> Ord {
 }
 
 pub fn is_quorum(votes: usize, total: usize) -> bool {
-    total > 0 && votes.saturating_mul(2) > total
+    total > 0 && votes > total / 2
 }
 
 pub fn compare_log(cand_term: u64, cand_idx: u64, voter_term: u64, voter_idx: u64) -> LogOrder {

@@ -33,6 +33,17 @@ pub const RAFT_SNAP_PROTOCOL: StreamProtocol = StreamProtocol {
 /// arbitrarily many chunks with SHA-256 verification.
 const MAX_SNAP_BYTES: usize = 2 * 1024 * 1024;
 const PEER_DID_CACHE_TTL: Duration = Duration::from_secs(300);
+const PEER_DID_CACHE_MAX_ENTRIES: usize = 1024;
+
+/// Bind the node's own DID onto `P2POperations` so `resolve_peer_identity` and
+/// `listen_addresses` succeed on NAC-enabled Gents nodes as well as standalone nodes.
+pub(crate) fn p2p_ops_as_node(
+    node: &defra_node::Node,
+) -> Option<Arc<dyn defra_p2p_adapter::P2POperations>> {
+    let ctx = defra_core::RequestContext::default()
+        .with_identity(node.node_identity_did().map(ToOwned::to_owned));
+    node.p2p_arc().and_then(|p2p| p2p.bind_request(&ctx))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RaftEnvelope {
@@ -115,15 +126,19 @@ impl RaftMount {
             }
         }
         let node = self.node.get()?.upgrade()?;
-        let p2p = node.p2p()?;
+        let p2p = p2p_ops_as_node(&node)?;
         let transport_peer = TransportPeerId::new(peer_id).ok()?;
         match p2p.resolve_peer_identity(&transport_peer).await {
             Ok(Some(did)) => {
                 let did_str = did.to_string();
-                self.peer_did_cache
-                    .write()
-                    .await
-                    .insert(peer_id.to_owned(), (did_str.clone(), Instant::now()));
+                let mut cache = self.peer_did_cache.write().await;
+                if cache.len() >= PEER_DID_CACHE_MAX_ENTRIES {
+                    cache.retain(|_, (_, at)| at.elapsed() < PEER_DID_CACHE_TTL);
+                    if cache.len() >= PEER_DID_CACHE_MAX_ENTRIES {
+                        cache.clear();
+                    }
+                }
+                cache.insert(peer_id.to_owned(), (did_str.clone(), Instant::now()));
                 Some(did_str)
             }
             Ok(None) => {

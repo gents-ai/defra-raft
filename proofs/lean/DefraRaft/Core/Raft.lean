@@ -194,6 +194,51 @@ theorem commit_index_monotone
     computeCommitIndex currentTerm commitIndex log voterMatchIndices ≥ commitIndex :=
   foldl_commitStep_ge voterMatchIndices voterMatchIndices.length _ commitIndex
 
+/-- **Ongaro §5.4.2 Commit Safety Theorem (zero `sorry`)**:
+Whenever `computeCommitIndex` advances past `commitIndex`, the returned index is an
+actual current-term entry in `log.entries` replicated on a majority quorum of voters. -/
+theorem computeCommitIndex_safety
+    (currentTerm commitIndex : Nat) (log : LogState) (voterMatchIndices : List Nat)
+    (hadv : computeCommitIndex currentTerm commitIndex log voterMatchIndices > commitIndex) :
+    ∃ e ∈ log.entries,
+      e.index = computeCommitIndex currentTerm commitIndex log voterMatchIndices ∧
+      e.term = currentTerm ∧
+      isQuorum (voterMatchIndices.filter (fun m => m >= e.index)).length voterMatchIndices.length = true := by
+  have hmem : ∀ (entries : List LogEntry) (acc : Nat),
+      (∀ e ∈ entries, e ∈ log.entries ∧ e.index > commitIndex ∧ e.term = currentTerm) →
+      (acc = commitIndex ∨ ∃ e ∈ log.entries, e.index = acc ∧ e.term = currentTerm ∧
+        isQuorum (voterMatchIndices.filter (fun m => m >= e.index)).length voterMatchIndices.length = true) →
+      let res := entries.foldl (commitStep voterMatchIndices voterMatchIndices.length) acc
+      res = commitIndex ∨ ∃ e ∈ log.entries, e.index = res ∧ e.term = currentTerm ∧
+        isQuorum (voterMatchIndices.filter (fun m => m >= e.index)).length voterMatchIndices.length = true := by
+    intro entries
+    induction entries with
+    | nil => intro acc _ hacc; exact hacc
+    | cons e rest ih =>
+      intro acc hall2 hacc
+      have he := hall2 e (List.Mem.head rest)
+      apply ih _ (fun x hx => hall2 x (List.Mem.tail e hx))
+      unfold commitStep
+      dsimp only
+      split
+      · rename_i hcond
+        simp only [Bool.and_eq_true, decide_eq_true_eq] at hcond
+        exact Or.inr ⟨e, he.1, rfl, he.2.2, hcond.1⟩
+      · exact hacc
+  have hall2 : ∀ e ∈ log.entries.filter (fun e => e.index > commitIndex && e.term == currentTerm),
+      e ∈ log.entries ∧ e.index > commitIndex ∧ e.term = currentTerm := by
+    intro e he
+    rw [List.mem_filter] at he
+    have h := he.2
+    simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at h
+    exact ⟨he.1, h⟩
+  have hres := hmem _ commitIndex hall2 (Or.inl rfl)
+  unfold computeCommitIndex at hadv ⊢
+  dsimp only at hadv ⊢
+  cases hres with
+  | inl heq => omega
+  | inr hex => exact hex
+
 /-- DID-based cluster membership configuration. -/
 structure ConfState where
   voters : List String
@@ -252,6 +297,33 @@ theorem conf_change_preserves_nonempty_voters
       | nil => simp [h] at hneRem
       | cons _ _ => simp [h]
 
+/-- **Single-Server Voter Delta Theorem (zero `sorry`)**:
+Applying any single-server `ConfChange` adds at most one voter and preserves every
+existing voter other than `did`. -/
+theorem conf_change_voter_delta_le_one
+    (conf : ConfState) (action : ConfChangeAction) (did : String) :
+    (conf.applyChange action did).voters.length ≤ conf.voters.length + 1 ∧
+    (∀ v ∈ conf.voters, v ≠ did → v ∈ (conf.applyChange action did).voters) := by
+  cases action
+  · simp only [ConfState.applyChange]
+    split
+    · exact ⟨Nat.le_succ _, fun _ hv _ => hv⟩
+    · exact ⟨Nat.le_succ _, fun _ hv _ => hv⟩
+  · simp only [ConfState.applyChange]
+    split
+    · constructor
+      · simp
+      · intro v hv _; exact List.mem_append_left _ hv
+    · exact ⟨Nat.le_succ _, fun _ hv _ => hv⟩
+  · simp only [ConfState.applyChange]
+    split
+    · exact ⟨Nat.le_succ _, fun _ hv _ => hv⟩
+    · constructor
+      · exact Nat.le_trans (List.length_filter_le _ _) (Nat.le_succ _)
+      · intro v hv hneq
+        rw [List.mem_filter]
+        exact ⟨hv, by simp [bne_iff_ne, hneq]⟩
+
 -- ============================================================================
 -- Conformance Families (replayed 1:1 against `defra-raft-core`)
 -- ============================================================================
@@ -300,6 +372,18 @@ def appendLogFamily : Conformance.Family AppendLogInput AppendLogOutput :=
         { log := { snapshotIndex := 5, snapshotTerm := 2, entries := [] }
         , prevIndex := 5, prevTerm := 1
         , incoming := [e 6 2 "x"] }
+      , -- prevIndex strictly below snapshotIndex rejected
+        { log := { snapshotIndex := 5, snapshotTerm := 2, entries := [e 6 2 "x"] }
+        , prevIndex := 3, prevTerm := 1
+        , incoming := [e 4 1 "old"] }
+      , -- Empty heartbeat with matching prevIndex preserves log
+        { log := { snapshotIndex := 0, snapshotTerm := 0, entries := [e 1 1 "a"] }
+        , prevIndex := 1, prevTerm := 1
+        , incoming := [] }
+      , -- Mid-batch conflict: first entry matches, second conflicts and replaces tail
+        { log := { snapshotIndex := 0, snapshotTerm := 0, entries := [e 1 1 "a", e 2 1 "b", e 3 1 "old"] }
+        , prevIndex := 1, prevTerm := 1
+        , incoming := [e 2 1 "b", e 3 2 "new", e 4 2 "new2"] }
       ]
   , model := fun input =>
       let matched := input.log.prevLogMatches input.prevIndex input.prevTerm
@@ -338,6 +422,18 @@ def commitIndexFamily : Conformance.Family CommitInput Nat :=
         { currentTerm := 1, commitIndex := 1
         , log := { snapshotIndex := 0, snapshotTerm := 0, entries := [e 1 1, e 2 1] }
         , voterMatchIndices := [2, 1, 1] }
+      , -- Even cluster (2 nodes): 1 of 2 is NOT a quorum; 2 of 2 IS a quorum
+        { currentTerm := 1, commitIndex := 0
+        , log := { snapshotIndex := 0, snapshotTerm := 0, entries := [e 1 1, e 2 1] }
+        , voterMatchIndices := [2, 1] }
+      , -- Even cluster (4 nodes): 2 of 4 is NOT a quorum; 3 of 4 IS a quorum
+        { currentTerm := 2, commitIndex := 0
+        , log := { snapshotIndex := 0, snapshotTerm := 0, entries := [e 1 2, e 2 2] }
+        , voterMatchIndices := [2, 2, 1, 0] }
+      , -- Empty voter set never advances commit
+        { currentTerm := 1, commitIndex := 0
+        , log := { snapshotIndex := 0, snapshotTerm := 0, entries := [e 1 1] }
+        , voterMatchIndices := [] }
       ]
   , model := fun i => computeCommitIndex i.currentTerm i.commitIndex i.log i.voterMatchIndices
   }
@@ -361,6 +457,10 @@ def confChangeFamily : Conformance.Family ConfChangeInput ConfState :=
         { conf := { voters := ["did:key:A"], learners := ["did:key:B"] }, action := .removeMember, did := "did:key:A" }
       , -- Removing a learner leaves voters intact
         { conf := { voters := ["did:key:A"], learners := ["did:key:B"] }, action := .removeMember, did := "did:key:B" }
+      , -- No-op invalid transitions leave conf unchanged
+        { conf := { voters := ["did:key:A"], learners := ["did:key:B"] }, action := .addLearner, did := "did:key:A" }
+      , { conf := { voters := ["did:key:A"], learners := [] }, action := .promoteVoter, did := "did:key:C" }
+      , { conf := { voters := ["did:key:A"], learners := [] }, action := .removeMember, did := "did:key:Z" }
       ]
   , model := fun i => i.conf.applyChange i.action i.did
   }
@@ -387,8 +487,30 @@ def installSnapshotFamily : Conformance.Family InstallSnapshotInput LogState :=
       , -- Snapshot strictly past lastIndex resets log cleanly
         { log := { snapshotIndex := 0, snapshotTerm := 0, entries := [e 1 1] }
         , snapIndex := 10, snapTerm := 3 }
+      , -- Snapshot equal to current snapshotIndex is a no-op
+        { log := { snapshotIndex := 5, snapshotTerm := 2, entries := [e 6 2] }
+        , snapIndex := 5, snapTerm := 2 }
       ]
   , model := fun i => i.log.installSnapshot i.snapIndex i.snapTerm
+  }
+
+structure CompareLogInput where
+  candTerm : Nat
+  candIndex : Nat
+  voterTerm : Nat
+  voterIndex : Nat
+  deriving Repr, ToJson
+
+@[conformance_family]
+def compareLogFamily : Conformance.Family CompareLogInput LogOrder :=
+  { inputs :=
+      [ { candTerm := 2, candIndex := 1, voterTerm := 1, voterIndex := 10 }
+      , { candTerm := 1, candIndex := 10, voterTerm := 2, voterIndex := 1 }
+      , { candTerm := 2, candIndex := 5, voterTerm := 2, voterIndex := 5 }
+      , { candTerm := 2, candIndex := 6, voterTerm := 2, voterIndex := 5 }
+      , { candTerm := 2, candIndex := 4, voterTerm := 2, voterIndex := 5 }
+      ]
+  , model := fun i => compareLog i.candTerm i.candIndex i.voterTerm i.voterIndex
   }
 
 end RaftCore

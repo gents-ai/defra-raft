@@ -9,6 +9,7 @@ anyhow.workspace = true
 async-trait.workspace = true
 bytes.workspace = true
 crypto.workspace = true
+defra-core.workspace = true
 defra-node.workspace = true
 defra-p2p-adapter.workspace = true
 defra-raft-core.workspace = true

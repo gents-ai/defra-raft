@@ -14,20 +14,21 @@ VARIABLES
   commitIndex,
   nowTick,
   maxFencingToken,
-  holder,           \* "none" or h \in Holders
+  holder,            \* "none" or h \in Holders
   leaseToken,
   expiresAt,
-  activeTokens,     \* set of <<h, tok, exp>> granted (for exclusion check)
+  activeTokens,      \* set of <<h, tok, exp>> granted (for lease mutual exclusion)
   \* Durable Task Queue state (reclaimed across lease expiry + regressed leader clocks)
-  taskStatus,       \* "pending" | "claimed" | "completed"
-  taskHolder,       \* "none" or h \in Holders
+  taskStatus,        \* "pending" | "claimed" | "completed" | "failed"
+  taskHolder,        \* "none" or h \in Holders
   taskToken,
   taskExpiresAt,
-  issuedTaskTokens, \* set of <<h, tok>> ever handed to workers (including zombies)
-  completedBy       \* set of <<h, tok, expiredAtAck>> that acknowledged the task
+  activeTaskClaims,  \* set of <<w, tok, exp>> granted (for task lease mutual exclusion)
+  issuedTaskTokens,  \* set of <<w, tok>> ever handed to workers (including zombies)
+  completedBy        \* set of <<w, tok, expiredAtAck>> that completed/failed the task
 
 vars == <<commitIndex, nowTick, maxFencingToken, holder, leaseToken, expiresAt, activeTokens,
-          taskStatus, taskHolder, taskToken, taskExpiresAt, issuedTaskTokens, completedBy>>
+          taskStatus, taskHolder, taskToken, taskExpiresAt, activeTaskClaims, issuedTaskTokens, completedBy>>
 
 AdvanceClock(cur, stamped) == IF stamped >= cur THEN stamped ELSE cur
 
@@ -45,6 +46,7 @@ Init ==
   /\ taskHolder = "none"
   /\ taskToken = 0
   /\ taskExpiresAt = 0
+  /\ activeTaskClaims = {}
   /\ issuedTaskTokens = {}
   /\ completedBy = {}
 
@@ -52,37 +54,43 @@ AdvanceTick ==
   /\ nowTick < MaxTick
   /\ nowTick' = nowTick + 1
   /\ UNCHANGED <<commitIndex, maxFencingToken, holder, leaseToken, expiresAt, activeTokens,
-                 taskStatus, taskHolder, taskToken, taskExpiresAt, issuedTaskTokens, completedBy>>
+                 taskStatus, taskHolder, taskToken, taskExpiresAt, activeTaskClaims, issuedTaskTokens, completedBy>>
 
-Acquire(h, ttl) ==
+Acquire(h, ttl, stamped) ==
   /\ h \in Holders
   /\ ttl \in 1..2
+  /\ stamped \in 0..MaxTick
   /\ commitIndex < MaxCommit
-  /\ LET blocked == IF BugSkipExpiryCheck THEN FALSE ELSE (holder # "none" /\ expiresAt > nowTick)
+  /\ LET effTick == AdvanceClock(nowTick, stamped)
+         blocked == IF BugSkipExpiryCheck THEN FALSE ELSE (holder # "none" /\ expiresAt > effTick)
          nextIdx == commitIndex + 1
          newTok == NextToken(nextIdx, maxFencingToken)
      IN
      /\ ~blocked
      /\ commitIndex' = nextIdx
+     /\ nowTick' = effTick
      /\ maxFencingToken' = newTok
      /\ holder' = h
      /\ leaseToken' = newTok
-     /\ expiresAt' = nowTick + ttl
-     /\ activeTokens' = activeTokens \cup {<<h, newTok, nowTick + ttl>>}
-     /\ UNCHANGED <<nowTick, taskStatus, taskHolder, taskToken, taskExpiresAt, issuedTaskTokens, completedBy>>
+     /\ expiresAt' = effTick + ttl
+     /\ activeTokens' = activeTokens \cup {<<h, newTok, effTick + ttl>>}
+     /\ UNCHANGED <<taskStatus, taskHolder, taskToken, taskExpiresAt, activeTaskClaims, issuedTaskTokens, completedBy>>
 
-Renew(h, tok, ttl) ==
+Renew(h, tok, ttl, stamped) ==
   /\ h \in Holders
   /\ ttl \in 1..2
+  /\ stamped \in 0..MaxTick
   /\ commitIndex < MaxCommit
-  /\ holder = h
-  /\ leaseToken = tok
-  /\ expiresAt > nowTick
-  /\ commitIndex' = commitIndex + 1
-  /\ expiresAt' = nowTick + ttl
-  /\ activeTokens' = (activeTokens \ {<<h, tok, expiresAt>>}) \cup {<<h, tok, nowTick + ttl>>}
-  /\ UNCHANGED <<nowTick, maxFencingToken, holder, leaseToken,
-                 taskStatus, taskHolder, taskToken, taskExpiresAt, issuedTaskTokens, completedBy>>
+  /\ LET effTick == AdvanceClock(nowTick, stamped) IN
+     /\ holder = h
+     /\ leaseToken = tok
+     /\ expiresAt > effTick
+     /\ commitIndex' = commitIndex + 1
+     /\ nowTick' = effTick
+     /\ expiresAt' = effTick + ttl
+     /\ activeTokens' = (activeTokens \ {<<h, tok, expiresAt>>}) \cup {<<h, tok, effTick + ttl>>}
+     /\ UNCHANGED <<maxFencingToken, holder, leaseToken,
+                    taskStatus, taskHolder, taskToken, taskExpiresAt, activeTaskClaims, issuedTaskTokens, completedBy>>
 
 Release(h, tok) ==
   /\ h \in Holders
@@ -95,28 +103,30 @@ Release(h, tok) ==
   /\ expiresAt' = 0
   /\ activeTokens' = activeTokens \ {<<h, tok, expiresAt>>}
   /\ UNCHANGED <<nowTick, maxFencingToken,
-                 taskStatus, taskHolder, taskToken, taskExpiresAt, issuedTaskTokens, completedBy>>
+                 taskStatus, taskHolder, taskToken, taskExpiresAt, activeTaskClaims, issuedTaskTokens, completedBy>>
 
 Next ==
   \/ AdvanceTick
-  \/ \E h \in Holders, ttl \in 1..2 : Acquire(h, ttl)
-  \/ \E h \in Holders, ttl \in 1..2 : Renew(h, leaseToken, ttl)
+  \/ \E h \in Holders, ttl \in 1..2, stamped \in 0..MaxTick : Acquire(h, ttl, stamped)
+  \/ \E h \in Holders, ttl \in 1..2, stamped \in 0..MaxTick : Renew(h, leaseToken, ttl, stamped)
   \/ \E h \in Holders : Release(h, leaseToken)
 
 Spec == Init /\ [][Next]_vars
 
 \* ============================================================================
-\* Durable Task Queue Sub-Spec (fencing tokens, lease reclaim, zombie workers,
-\* and regressed leader wall clocks clamped by `AdvanceClock`).
+\* Durable Task Queue Sub-Spec (fencing tokens, lease reclaim, heartbeat, ack,
+\* nack, fail, zombie workers, and regressed leader clocks via `AdvanceClock`).
 \* ============================================================================
 
 TaskClaim(w, ttl, stamped) ==
   /\ w \in Holders
   /\ ttl \in 1..2
-  /\ stamped \in 0..MaxTick   \* includes regressed leader clocks stamped < nowTick!
+  /\ stamped \in 0..MaxTick
   /\ commitIndex < MaxCommit
   /\ LET effTick == AdvanceClock(nowTick, stamped)
-         claimable == taskStatus = "pending" \/ (taskStatus = "claimed" /\ taskExpiresAt <= effTick)
+         claimable == IF BugSkipExpiryCheck
+                      THEN taskStatus \in {"pending", "claimed"}
+                      ELSE (taskStatus = "pending" \/ (taskStatus = "claimed" /\ taskExpiresAt <= effTick))
          nextIdx == commitIndex + 1
          newTok == NextToken(nextIdx, maxFencingToken)
      IN
@@ -128,45 +138,76 @@ TaskClaim(w, ttl, stamped) ==
      /\ taskHolder' = w
      /\ taskToken' = newTok
      /\ taskExpiresAt' = effTick + ttl
+     /\ activeTaskClaims' = activeTaskClaims \cup {<<w, newTok, effTick + ttl>>}
      /\ issuedTaskTokens' = issuedTaskTokens \cup {<<w, newTok>>}
      /\ UNCHANGED <<holder, leaseToken, expiresAt, activeTokens, completedBy>>
 
-\* Any worker holding a previously issued (w, tok) — including a stale zombie worker! —
-\* attempts to acknowledge completion.
-TaskAck(w, tok) ==
+TaskHeartbeat(w, tok, ttl, stamped) ==
   /\ <<w, tok>> \in issuedTaskTokens
+  /\ ttl \in 1..2
+  /\ stamped \in 0..MaxTick
   /\ commitIndex < MaxCommit
   /\ taskStatus = "claimed"
-  /\ LET expired == taskExpiresAt <= nowTick
-         valid == IF BugSkipTokenCheck THEN TRUE
-                  ELSE (~expired /\ taskHolder = w /\ taskToken = tok)
-     IN
-     /\ valid
+  /\ LET effTick == AdvanceClock(nowTick, stamped) IN
+     /\ taskExpiresAt > effTick
+     /\ taskHolder = w
+     /\ taskToken = tok
      /\ commitIndex' = commitIndex + 1
-     /\ taskStatus' = "completed"
-     /\ completedBy' = completedBy \cup {<<w, tok, expired>>}
-     /\ UNCHANGED <<nowTick, maxFencingToken, holder, leaseToken, expiresAt, activeTokens,
-                    taskHolder, taskToken, taskExpiresAt, issuedTaskTokens>>
+     /\ nowTick' = effTick
+     /\ taskExpiresAt' = effTick + ttl
+     /\ activeTaskClaims' = (activeTaskClaims \ {<<w, tok, taskExpiresAt>>}) \cup {<<w, tok, effTick + ttl>>}
+     /\ UNCHANGED <<maxFencingToken, holder, leaseToken, expiresAt, activeTokens,
+                    taskStatus, taskHolder, taskToken, issuedTaskTokens, completedBy>>
 
-TaskNack(w, tok) ==
+\* Any worker holding a previously issued (w, tok) — including a stale zombie worker! —
+\* attempts to acknowledge or fail the task at monotonic `AdvanceClock(nowTick, stamped)`.
+\* `BugSkipTokenCheck` skips ONLY holder/token equality (preserving expiry check) so
+\* `MCCoord_Red_SkipTokenCheck` genuinely detects stale-token zombie acks!
+TaskTerminate(w, tok, stamped, newStatus) ==
   /\ <<w, tok>> \in issuedTaskTokens
+  /\ stamped \in 0..MaxTick
+  /\ newStatus \in {"completed", "failed"}
   /\ commitIndex < MaxCommit
   /\ taskStatus = "claimed"
-  /\ taskExpiresAt > nowTick
-  /\ taskHolder = w
-  /\ taskToken = tok
-  /\ commitIndex' = commitIndex + 1
-  /\ taskStatus' = "pending"
-  /\ taskHolder' = "none"
-  /\ taskExpiresAt' = 0
-  /\ UNCHANGED <<nowTick, maxFencingToken, holder, leaseToken, expiresAt, activeTokens,
-                 taskToken, issuedTaskTokens, completedBy>>
+  /\ LET effTick == AdvanceClock(nowTick, stamped)
+         expired == taskExpiresAt <= effTick
+         tokenOk == IF BugSkipTokenCheck THEN TRUE ELSE (taskHolder = w /\ taskToken = tok)
+     IN
+     /\ ~expired
+     /\ tokenOk
+     /\ commitIndex' = commitIndex + 1
+     /\ nowTick' = effTick
+     /\ taskStatus' = newStatus
+     /\ taskExpiresAt' = 0
+     /\ activeTaskClaims' = activeTaskClaims \ {<<taskHolder, taskToken, taskExpiresAt>>}
+     /\ completedBy' = completedBy \cup {<<w, tok, expired>>}
+     /\ UNCHANGED <<maxFencingToken, holder, leaseToken, expiresAt, activeTokens,
+                    taskHolder, taskToken, issuedTaskTokens>>
+
+TaskNack(w, tok, stamped) ==
+  /\ <<w, tok>> \in issuedTaskTokens
+  /\ stamped \in 0..MaxTick
+  /\ commitIndex < MaxCommit
+  /\ taskStatus = "claimed"
+  /\ LET effTick == AdvanceClock(nowTick, stamped) IN
+     /\ taskExpiresAt > effTick
+     /\ taskHolder = w
+     /\ taskToken = tok
+     /\ commitIndex' = commitIndex + 1
+     /\ nowTick' = effTick
+     /\ taskStatus' = "pending"
+     /\ taskHolder' = "none"
+     /\ taskExpiresAt' = 0
+     /\ activeTaskClaims' = activeTaskClaims \ {<<w, tok, taskExpiresAt>>}
+     /\ UNCHANGED <<maxFencingToken, holder, leaseToken, expiresAt, activeTokens,
+                    taskToken, issuedTaskTokens, completedBy>>
 
 NextTaskQueue ==
   \/ AdvanceTick
   \/ \E w \in Holders, ttl \in 1..2, stamped \in 0..MaxTick : TaskClaim(w, ttl, stamped)
-  \/ \E claim \in issuedTaskTokens : TaskAck(claim[1], claim[2])
-  \/ \E claim \in issuedTaskTokens : TaskNack(claim[1], claim[2])
+  \/ \E claim \in issuedTaskTokens, ttl \in 1..2, stamped \in 0..MaxTick : TaskHeartbeat(claim[1], claim[2], ttl, stamped)
+  \/ \E claim \in issuedTaskTokens, stamped \in 0..MaxTick, st \in {"completed", "failed"} : TaskTerminate(claim[1], claim[2], stamped, st)
+  \/ \E claim \in issuedTaskTokens, stamped \in 0..MaxTick : TaskNack(claim[1], claim[2], stamped)
 
 SpecTaskQueue == Init /\ [][NextTaskQueue]_vars
 
@@ -179,11 +220,16 @@ LeaseMutualExclusion ==
   \A a, b \in activeTokens :
     (a[3] > nowTick /\ b[3] > nowTick) => (a = b)
 
+\* No two distinct unexpired task claims exist simultaneously at `nowTick`.
+TaskLeaseMutualExclusion ==
+  \A a, b \in activeTaskClaims :
+    (a[3] > nowTick /\ b[3] > nowTick) => (a = b)
+
 \* Active lease token never exceeds maxFencingToken, and maxFencingToken is monotone.
 FencingTokenBounded ==
   (holder # "none") => (leaseToken > 0 /\ leaseToken <= maxFencingToken)
 
-\* A completed task has at most one winner, holding the latest fencing token and an unexpired lease.
+\* A completed/failed task has at most one winner, holding the latest fencing token and an unexpired lease.
 TaskSingleWinner ==
   /\ Cardinality(completedBy) <= 1
   /\ \A c \in completedBy :

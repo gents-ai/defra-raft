@@ -6,12 +6,14 @@ use defra_raft_conformance::tla::{
     checked_in_modules, generated_dir, named_owners, render_modules, tla_dir, FamilyView,
 };
 use defra_raft_core::{
-    append_decision, apply_kv_cas, apply_lock_acquire, apply_task_claim, compute_commit_index,
-    may_advance_commit, may_propose_conf_change, may_serve_read_index, term_action, vote_decision,
-    AppendVerdict, BarrierArrival, BarrierEntry, ConfChangeAction, ConfState, CoordState,
-    DedupEntry, KvCasOutcome, KvEntry, LeaseEntry, LeaseOutcome, LogEntry, LogOrder, LogState,
-    MemberKind, Ord, Role, TaskEntry, TaskOutcome, TaskStatus, TermAction, VoteBallot, VoteGrant,
-    VoteProposal, VoteState,
+    append_decision, apply_barrier_arrive, apply_kv_cas, apply_lock_acquire, apply_lock_release,
+    apply_lock_renew, apply_task_ack, apply_task_claim, apply_task_enqueue, apply_task_fail,
+    apply_task_heartbeat, apply_task_nack, compare_log, compute_commit_index, may_advance_commit,
+    may_propose_conf_change, may_serve_read_index, term_action, vote_decision, AppendVerdict,
+    BarrierArrival, BarrierEntry, ConfChangeAction, ConfState, CoordState, DedupEntry,
+    KvCasOutcome, KvEntry, LeaseEntry, LeaseOutcome, LogEntry, LogOrder, LogState, MemberKind, Ord,
+    Role, TaskEntry, TaskOutcome, TaskStatus, TermAction, VoteBallot, VoteGrant, VoteProposal,
+    VoteState,
 };
 
 #[test]
@@ -59,11 +61,20 @@ fn every_emitted_family_has_a_conformance_test() {
         "raft_decisions_may_serve_read_index",
         "raft_core_append_log_family",
         "raft_core_commit_index_family",
+        "raft_core_compare_log_family",
         "raft_core_conf_change_family",
         "raft_core_install_snapshot_family",
+        "coordination_sm_barrier_arrive_family",
         "coordination_sm_kv_cas_family",
         "coordination_sm_lock_acquire_family",
+        "coordination_sm_lock_release_family",
+        "coordination_sm_lock_renew_family",
+        "coordination_sm_task_ack_family",
         "coordination_sm_task_claim_family",
+        "coordination_sm_task_enqueue_family",
+        "coordination_sm_task_fail_family",
+        "coordination_sm_task_heartbeat_family",
+        "coordination_sm_task_nack_family",
     ]
     .into_iter()
     .collect();
@@ -321,6 +332,166 @@ fn coordination_task_claim_conforms_to_lean() {
             outcome,
             task_id,
             fencing_token,
+            new_state: encode_coord_state(&next),
+        }
+    });
+}
+
+#[test]
+fn raft_core_compare_log_conforms_to_lean() {
+    families::raft_core_compare_log_family::replay::<LogOrder>(|i| {
+        compare_log(i.cand_term, i.cand_index, i.voter_term, i.voter_index)
+    });
+}
+
+#[test]
+fn coordination_lock_renew_conforms_to_lean() {
+    use families::coordination_sm_lock_renew_family::LockSimpleResult;
+    families::coordination_sm_lock_renew_family::replay::<LeaseOutcome, TaskStatus>(|i| {
+        let state = decode_coord_state(&serde_json::to_value(&i.state).unwrap());
+        let (next, outcome) = apply_lock_renew(
+            &state,
+            i.commit_index,
+            &i.name,
+            &i.holder_did,
+            i.fencing_token,
+            i.ttl_ticks,
+            i.stamped_tick,
+        );
+        LockSimpleResult {
+            outcome,
+            new_state: encode_coord_state(&next),
+        }
+    });
+}
+
+#[test]
+fn coordination_lock_release_conforms_to_lean() {
+    use families::coordination_sm_lock_release_family::LockSimpleResult;
+    families::coordination_sm_lock_release_family::replay::<LeaseOutcome, TaskStatus>(|i| {
+        let state = decode_coord_state(&serde_json::to_value(&i.state).unwrap());
+        let (next, outcome) =
+            apply_lock_release(&state, i.commit_index, &i.name, &i.holder_did, i.fencing_token);
+        LockSimpleResult {
+            outcome,
+            new_state: encode_coord_state(&next),
+        }
+    });
+}
+
+#[test]
+fn coordination_task_enqueue_conforms_to_lean() {
+    use families::coordination_sm_task_enqueue_family::TaskSimpleResult;
+    families::coordination_sm_task_enqueue_family::replay::<TaskOutcome, TaskStatus>(|i| {
+        let state = decode_coord_state(&serde_json::to_value(&i.state).unwrap());
+        let (next, outcome) =
+            apply_task_enqueue(&state, i.commit_index, &i.task_id, &i.queue, &i.payload);
+        TaskSimpleResult {
+            outcome,
+            new_state: encode_coord_state(&next),
+        }
+    });
+}
+
+#[test]
+fn coordination_task_ack_conforms_to_lean() {
+    use families::coordination_sm_task_ack_family::TaskSimpleResult;
+    families::coordination_sm_task_ack_family::replay::<TaskOutcome, TaskStatus>(|i| {
+        let state = decode_coord_state(&serde_json::to_value(&i.state).unwrap());
+        let (next, outcome) = apply_task_ack(
+            &state,
+            i.commit_index,
+            &i.task_id,
+            &i.worker_did,
+            i.fencing_token,
+            i.stamped_tick,
+            &i.result,
+        );
+        TaskSimpleResult {
+            outcome,
+            new_state: encode_coord_state(&next),
+        }
+    });
+}
+
+#[test]
+fn coordination_task_nack_conforms_to_lean() {
+    use families::coordination_sm_task_nack_family::TaskSimpleResult;
+    families::coordination_sm_task_nack_family::replay::<TaskOutcome, TaskStatus>(|i| {
+        let state = decode_coord_state(&serde_json::to_value(&i.state).unwrap());
+        let (next, outcome) = apply_task_nack(
+            &state,
+            i.commit_index,
+            &i.task_id,
+            &i.worker_did,
+            i.fencing_token,
+            i.stamped_tick,
+        );
+        TaskSimpleResult {
+            outcome,
+            new_state: encode_coord_state(&next),
+        }
+    });
+}
+
+#[test]
+fn coordination_task_heartbeat_conforms_to_lean() {
+    use families::coordination_sm_task_heartbeat_family::TaskHeartbeatResult;
+    families::coordination_sm_task_heartbeat_family::replay::<TaskOutcome, TaskStatus>(|i| {
+        let state = decode_coord_state(&serde_json::to_value(&i.state).unwrap());
+        let (next, outcome, expires_at_tick) = apply_task_heartbeat(
+            &state,
+            i.commit_index,
+            &i.task_id,
+            &i.worker_did,
+            i.fencing_token,
+            i.ttl_ticks,
+            i.stamped_tick,
+        );
+        TaskHeartbeatResult {
+            outcome,
+            expires_at_tick,
+            new_state: encode_coord_state(&next),
+        }
+    });
+}
+
+#[test]
+fn coordination_task_fail_conforms_to_lean() {
+    use families::coordination_sm_task_fail_family::TaskSimpleResult;
+    families::coordination_sm_task_fail_family::replay::<TaskOutcome, TaskStatus>(|i| {
+        let state = decode_coord_state(&serde_json::to_value(&i.state).unwrap());
+        let (next, outcome) = apply_task_fail(
+            &state,
+            i.commit_index,
+            &i.task_id,
+            &i.worker_did,
+            i.fencing_token,
+            i.stamped_tick,
+            &i.error,
+        );
+        TaskSimpleResult {
+            outcome,
+            new_state: encode_coord_state(&next),
+        }
+    });
+}
+
+#[test]
+fn coordination_barrier_arrive_conforms_to_lean() {
+    use families::coordination_sm_barrier_arrive_family::BarrierArriveResult;
+    families::coordination_sm_barrier_arrive_family::replay::<TaskStatus>(|i| {
+        let state = decode_coord_state(&serde_json::to_value(&i.state).unwrap());
+        let (next, released) = apply_barrier_arrive(
+            &state,
+            i.commit_index,
+            &i.name,
+            &i.participant_did,
+            &i.payload,
+            i.required_count,
+        );
+        BarrierArriveResult {
+            released,
             new_state: encode_coord_state(&next),
         }
     });
