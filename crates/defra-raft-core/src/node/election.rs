@@ -17,6 +17,9 @@ impl RaftNode {
         force: bool,
         actions: &mut Vec<RaftAction>,
     ) {
+        if self.hard_state.current_term == u64::MAX {
+            return;
+        }
         if pre_vote {
             self.role = Role::PreCandidate;
             self.pre_votes_granted.clear();
@@ -74,7 +77,7 @@ impl RaftNode {
         self.leader_fresh = true;
         self.set_leader(Some(self.cfg.self_did.clone()), actions);
 
-        let next_idx = self.last_index() + 1;
+        let next_idx = self.last_index().saturating_add(1);
         self.next_index.clear();
         self.match_index.clear();
         self.snap_progress.clear();
@@ -186,11 +189,11 @@ impl RaftNode {
             return;
         }
         let is_voter = self.conf.member_kind(&resp.from_did) == MemberKind::Voter;
-        if !resp.granted && resp.term > self.hard_state.current_term + 1 && is_voter {
+        if !resp.granted && resp.term > self.hard_state.current_term.saturating_add(1) && is_voter {
             self.step_down(resp.term, None, None, actions);
             return;
         }
-        if resp.term == self.hard_state.current_term + 1 && resp.granted && is_voter {
+        if resp.term == self.hard_state.current_term.saturating_add(1) && resp.granted && is_voter {
             self.pre_votes_granted.insert(resp.from_did);
             if is_quorum(self.pre_votes_granted.len(), self.conf.voters.len()) {
                 self.start_campaign(false, false, actions);

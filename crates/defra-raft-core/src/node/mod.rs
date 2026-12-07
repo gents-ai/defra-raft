@@ -494,14 +494,15 @@ impl RaftNode {
         actions: &mut Vec<RaftAction>,
     ) -> u64 {
         let entry = RaftEntry {
-            index: self.last_index() + 1,
+            index: self.last_index().saturating_add(1),
             term: self.hard_state.current_term,
             payload,
         };
         let index = entry.index;
         self.entries.push(entry.clone());
         self.match_index.insert(self.cfg.self_did.clone(), index);
-        self.next_index.insert(self.cfg.self_did.clone(), index + 1);
+        self.next_index
+            .insert(self.cfg.self_did.clone(), index.saturating_add(1));
         actions.push(RaftAction::PersistEntries { truncate_from: None, entries: vec![entry] });
         index
     }
@@ -629,7 +630,7 @@ impl RaftNode {
         self.conf = next_conf;
         self.last_conf_index = index;
         if matches!(action, ConfChangeAction::AddLearner) {
-            let next_for_learner = self.last_index() + 1;
+            let next_for_learner = self.last_index().saturating_add(1);
             self.next_index.entry(target_did.clone()).or_insert(next_for_learner);
             self.match_index.entry(target_did).or_insert(0);
         } else if matches!(action, ConfChangeAction::RemoveMember) {

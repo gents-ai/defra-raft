@@ -128,6 +128,7 @@ struct NodeDriver {
     pending_writes: BTreeMap<(u64, u64), ReplyTarget>,
     pending_reads: BTreeMap<u64, PendingRead>,
     uncompacted: u64,
+    compact_every: u64,
     stdout: io::BufWriter<io::Stdout>,
 }
 
@@ -137,6 +138,16 @@ impl NodeDriver {
         let mut cfg = RaftConfig::new(&self_id);
         cfg.election_timeout_ticks = rng.range(ELECTION_MIN_TICKS, ELECTION_MAX_TICKS);
         cfg.heartbeat_interval_ticks = HEARTBEAT_TICKS;
+        if let Ok(raw) = std::env::var("DEFRA_RAFT_SNAP_CHUNK_BYTES") {
+            if let Ok(v) = raw.parse::<usize>() {
+                cfg.snapshot_chunk_bytes = v.max(32);
+            }
+        }
+        let compact_every = std::env::var("DEFRA_RAFT_COMPACT_EVERY")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(COMPACT_EVERY_APPLIED);
         let raft = RaftNode::new(
             cfg,
             HardState::default(),
@@ -153,6 +164,7 @@ impl NodeDriver {
             pending_writes: BTreeMap::new(),
             pending_reads: BTreeMap::new(),
             uncompacted: 0,
+            compact_every,
             stdout: io::BufWriter::new(io::stdout()),
         }
     }
@@ -411,11 +423,12 @@ impl NodeDriver {
                 }
             }
 
-            if self.uncompacted >= COMPACT_EVERY_APPLIED
+            if self.uncompacted >= self.compact_every
                 && !self.raft.has_inflight_snapshot_transfers()
             {
                 let applied = self.kv.last_applied.min(self.raft.commit_index());
-                if applied > self.raft.snapshot_index().saturating_add(16) {
+                let min_gap = (self.compact_every / 4).max(2);
+                if applied > self.raft.snapshot_index().saturating_add(min_gap) {
                     if let Ok(bytes) = serde_json::to_vec(&self.kv) {
                         if let Some(snap) = self.raft.prepare_snapshot(applied, bytes) {
                             let snap: SnapshotData = snap;

@@ -198,6 +198,21 @@ impl RaftNode {
         req: AppendReq,
         actions: &mut Vec<RaftAction>,
     ) {
+        let malformed_entries = req.entries.iter().enumerate().any(|(i, e)| {
+            let expected_idx = req
+                .prev_log_index
+                .checked_add(1)
+                .and_then(|base| base.checked_add(i as u64));
+            let empty_conf = matches!(
+                &e.payload,
+                EntryPayload::ConfChange { resulting_conf, .. } if resulting_conf.voters.is_empty()
+            );
+            expected_idx != Some(e.index) || empty_conf
+        });
+        if malformed_entries {
+            self.send_append_resp(req.leader_did, false, 0, None, None, req.read_ctx, actions);
+            return;
+        }
         let t_cmp = cmp_nat(req.term, self.hard_state.current_term);
         let prev_matches = self
             .log_state_view()
@@ -230,7 +245,7 @@ impl RaftNode {
                                 req.leader_did,
                                 false,
                                 0,
-                                Some(self.commit_index + 1),
+                                Some(self.commit_index.saturating_add(1)),
                                 None,
                                 req.read_ctx,
                                 actions,
@@ -278,16 +293,16 @@ impl RaftNode {
                     actions,
                 );
                 let (conflict_index, conflict_term) = if req.prev_log_index > self.last_index() {
-                    (Some(self.last_index() + 1), None)
+                    (Some(self.last_index().saturating_add(1)), None)
                 } else if let Some(ct) = self.term_at(req.prev_log_index) {
                     let first = self
                         .entries
                         .iter()
                         .find(|e| e.term == ct)
-                        .map_or(self.snapshot_meta.index + 1, |e| e.index);
+                        .map_or(self.snapshot_meta.index.saturating_add(1), |e| e.index);
                     (Some(first), Some(ct))
                 } else {
-                    (Some(self.snapshot_meta.index + 1), None)
+                    (Some(self.snapshot_meta.index.saturating_add(1)), None)
                 };
                 self.send_append_resp(
                     req.leader_did,
@@ -386,7 +401,12 @@ impl RaftNode {
         }
 
         if req.total_bytes > MAX_SNAPSHOT_REASSEMBLY_BYTES
-            || req.offset.saturating_add(req.data.len() as u64) > req.total_bytes
+            || req.meta.index == u64::MAX
+            || req.meta.conf.voters.is_empty()
+            || req
+                .offset
+                .checked_add(req.data.len() as u64)
+                .is_none_or(|end| end > req.total_bytes)
         {
             self.incoming_snap = None;
             self.send_snap_resp(req.leader_did, req.meta.index, 0, false, true, actions);
@@ -566,7 +586,7 @@ impl RaftNode {
             .next_index
             .get(peer)
             .copied()
-            .unwrap_or_else(|| self.last_index() + 1);
+            .unwrap_or_else(|| self.last_index().saturating_add(1));
         if next_idx <= self.snapshot_meta.index {
             if let Some(snapshot) = self.latest_snapshot.as_ref() {
                 let total_bytes = snapshot.bytes.len() as u64;
