@@ -75,4 +75,5 @@ Other primitives on the same API: `cluster status`, `recovery inspect|checkpoint
 make verify      # Lean zero-sorry + lake build + 20 non-vacuous TLA+ Green/Red TLC configs + 27 Lean conformance tests + unit/sim tests + 5 real multi-process OS e2e tests (incl. 7-process Multi-Raft 4/7 + live migration & 3-process quorum-loss dual-fork DAG recovery)
 make pack-build  # Compiles pack/plugins/raft/source/main.rs -> pack/plugins/raft.afb (wasm32-wasip1), packs gents.defra_raft-0.1.0.pack, runs `gents config pack check` + `gents config pack test`
 make eval-gents  # Boots an isolated Gents node + real 3-process defra-raft cluster + installs gents/defra_raft pack and runs a live-inference Gents agent driving the full coordination & DAG fork-lineage lifecycle
+make eval-ui     # Launches the live Mission-Control web visualizer (http://127.0.0.1:8787) streaming real-time 3-node Raft replication, Gents RaftCommands, KV/Lock/Task SM views, and the Merkle-DAG checkpoint graph over SSE
 ```

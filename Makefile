@@ -24,4 +24,7 @@ pack-build:
 eval-gents:
 	python3 scripts/eval/run_gents_live_eval.py
 
+eval-ui:
+	python3 scripts/eval/visualizer.py --port 8787
+
 verify: lean-check-sorry lean-build tla-check test
