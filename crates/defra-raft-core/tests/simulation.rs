@@ -368,3 +368,172 @@ fn rolling_did_migration_with_snapshot_install_zero_data_loss() {
     );
     let _ = (KvCasOutcome::Applied, LeaseOutcome::Acquired);
 }
+
+#[test]
+fn chunked_snapshot_checksum_rejection_and_batched_append_entries() {
+    use defra_raft_core::{sha256_hex, ProposeError, RaftConfig, SnapshotMeta, MAX_COMMAND_BYTES};
+
+    let conf = ConfState {
+        voters: vec!["did:key:A".into(), "did:key:B".into()],
+        learners: vec![],
+    };
+    let mut cfg_a = RaftConfig::new("did:key:A");
+    cfg_a.election_timeout_ticks = 4;
+    cfg_a.max_entries_per_append = 2;
+    cfg_a.snapshot_chunk_bytes = 64;
+
+    let mut cfg_b = RaftConfig::new("did:key:B");
+    cfg_b.election_timeout_ticks = 9;
+    cfg_b.max_entries_per_append = 2;
+    cfg_b.snapshot_chunk_bytes = 64;
+
+    let mut a = RaftNode::new(cfg_a, HardState::default(), None, vec![], conf.clone());
+    let mut b = RaftNode::new(cfg_b, HardState::default(), None, vec![], conf.clone());
+
+    let mut queue: VecDeque<(String, RaftMessage)> = VecDeque::new();
+    let drain = |a: &mut RaftNode, b: &mut RaftNode, q: &mut VecDeque<(String, RaftMessage)>| {
+        let mut guard = 0;
+        while let Some((to, msg)) = q.pop_front() {
+            guard += 1;
+            assert!(guard < 5000, "infinite message loop");
+            let acts = if to == "did:key:A" {
+                a.step_message(msg)
+            } else {
+                b.step_message(msg)
+            };
+            for act in acts {
+                if let RaftAction::Send { to_did, msg } = act {
+                    q.push_back((to_did, msg));
+                }
+            }
+        }
+    };
+
+    for _ in 0..10 {
+        for act in a.tick() {
+            if let RaftAction::Send { to_did, msg } = act {
+                queue.push_back((to_did, msg));
+            }
+        }
+        drain(&mut a, &mut b, &mut queue);
+    }
+    assert_eq!(a.role(), Role::Leader);
+
+    // Oversized command is rejected immediately
+    let err = a.propose_command(vec![0u8; MAX_COMMAND_BYTES + 1]).unwrap_err();
+    assert!(matches!(err, ProposeError::EntryTooLarge { .. }));
+
+    // Propose 7 commands while B is temporarily offline, then verify batch size <= 2 on catch-up
+    for i in 0..7u32 {
+        let _ = a.propose_command(format!("cmd-{i}").into_bytes()).unwrap();
+    }
+    let mut saw_batched_append = false;
+    for _ in 0..6 {
+        for act in a.tick() {
+            if let RaftAction::Send { to_did, msg } = act {
+                if let RaftMessage::AppendEntriesReq { ref entries, .. } = msg {
+                    assert!(entries.len() <= 2, "must respect max_entries_per_append=2");
+                    if entries.len() == 2 {
+                        saw_batched_append = true;
+                    }
+                }
+                queue.push_back((to_did, msg));
+            }
+        }
+        drain(&mut a, &mut b, &mut queue);
+    }
+    assert!(saw_batched_append, "expected batched AppendEntries of size 2");
+    assert_eq!(b.commit_index(), a.commit_index());
+
+    // Test chunked InstallSnapshot onto a fresh blank node C (250 bytes -> 4 chunks of 64B)
+    let snap_payload = vec![42u8; 250];
+    let snap_idx = a.commit_index();
+    assert!(a.compact_log(snap_idx, snap_payload.clone()).is_some());
+
+    let mut cfg_c = RaftConfig::new("did:key:C");
+    cfg_c.snapshot_chunk_bytes = 64;
+    let mut c = RaftNode::new(cfg_c, HardState::default(), None, vec![], ConfState::default());
+
+    // Corrupted final chunk (bad SHA-256) MUST be rejected without installing!
+    let bad_acts = c.step_message(RaftMessage::InstallSnapshotReq {
+        term: a.current_term(),
+        leader_did: "did:key:A".into(),
+        meta: SnapshotMeta {
+            index: snap_idx,
+            term: a.snapshot_term(),
+            conf: conf.clone(),
+        },
+        offset: 0,
+        total_bytes: snap_payload.len() as u64,
+        sha256: "0000000000000000000000000000000000000000000000000000000000000000".into(),
+        data: snap_payload.clone(),
+        done: true,
+    });
+    assert!(
+        !bad_acts
+            .iter()
+            .any(|x| matches!(x, RaftAction::PersistSnapshot { .. })),
+        "corrupted SHA-256 snapshot MUST NOT be installed"
+    );
+    assert_eq!(c.snapshot_index(), 0);
+    assert!(bad_acts.iter().any(|x| matches!(
+        x,
+        RaftAction::Send {
+            msg: RaftMessage::InstallSnapshotResp {
+                rejected: true,
+                done: false,
+                ..
+            },
+            ..
+        }
+    )));
+
+    // Add C as learner on A and stream the real snapshot in 64-byte chunks
+    let (_, acts) = a
+        .propose_conf_change(ConfChangeAction::AddLearner, "did:key:C".into())
+        .unwrap();
+    for act in acts {
+        if let RaftAction::Send { to_did, msg } = act {
+            queue.push_back((to_did, msg));
+        }
+    }
+    let mut snap_chunks_seen = 0usize;
+    let mut installed_bytes: Option<Vec<u8>> = None;
+    for _ in 0..10 {
+        for act in a.tick() {
+            if let RaftAction::Send { to_did, msg } = act {
+                queue.push_back((to_did, msg));
+            }
+        }
+        let mut guard = 0;
+        while let Some((to, msg)) = queue.pop_front() {
+            guard += 1;
+            assert!(guard < 5000);
+            if matches!(msg, RaftMessage::InstallSnapshotReq { .. }) && to == "did:key:C" {
+                snap_chunks_seen += 1;
+            }
+            let acts = match to.as_str() {
+                "did:key:A" => a.step_message(msg),
+                "did:key:B" => b.step_message(msg),
+                "did:key:C" => c.step_message(msg),
+                _ => vec![],
+            };
+            for act in acts {
+                match act {
+                    RaftAction::Send { to_did, msg } => queue.push_back((to_did, msg)),
+                    RaftAction::PersistSnapshot { snapshot, .. } if to == "did:key:C" => {
+                        installed_bytes = Some(snapshot.bytes);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    assert!(
+        snap_chunks_seen >= 4,
+        "250B snapshot at 64B/chunk must transfer in >=4 chunks, got {snap_chunks_seen}"
+    );
+    let bytes = installed_bytes.expect("C installed reassembled snapshot");
+    assert_eq!(sha256_hex(&bytes), sha256_hex(&snap_payload));
+    assert_eq!(c.snapshot_index(), snap_idx);
+}

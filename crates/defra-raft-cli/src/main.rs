@@ -7,7 +7,7 @@ use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use crypto::{generate_ed25519, Key};
 use defra_node::{Node, PincConfig, SigningKey};
-use defra_raft_core::{ConfChangeAction, CoordCommand};
+use defra_raft_core::{ConfChangeAction, CoordCommand, DEFAULT_SNAPSHOT_CHUNK_BYTES};
 use defra_raft_node::{HostTiming, MultiRaftHost, RaftMount};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -35,6 +35,12 @@ enum Cmd {
         tick_ms: u64,
         #[arg(long, default_value_t = 64)]
         snapshot_threshold: u64,
+        #[arg(long, default_value_t = DEFAULT_SNAPSHOT_CHUNK_BYTES)]
+        snapshot_chunk_bytes: usize,
+        /// Allow client-supplied logical `now_tick` values (for deterministic tests only;
+        /// disabled by default in production so leaders own monotonic wall-ms lease clocks).
+        #[arg(long, default_value_t = false)]
+        allow_client_ticks: bool,
     },
 }
 
@@ -85,7 +91,19 @@ async fn main() -> Result<()> {
             bind,
             tick_ms,
             snapshot_threshold,
-        } => run_node(data_dir, bind, tick_ms, snapshot_threshold).await,
+            snapshot_chunk_bytes,
+            allow_client_ticks,
+        } => {
+            run_node(
+                data_dir,
+                bind,
+                tick_ms,
+                snapshot_threshold,
+                snapshot_chunk_bytes,
+                allow_client_ticks,
+            )
+            .await
+        }
     }
 }
 
@@ -94,6 +112,8 @@ async fn run_node(
     bind: SocketAddr,
     tick_ms: u64,
     snapshot_threshold: u64,
+    snapshot_chunk_bytes: usize,
+    allow_client_ticks: bool,
 ) -> Result<()> {
     let key_bytes = load_or_create_ed25519_key(&data_dir)?;
     let db_dir = data_dir.join("db");
@@ -113,6 +133,8 @@ async fn run_node(
     let timing = HostTiming {
         tick_interval: Duration::from_millis(tick_ms),
         snapshot_threshold_entries: snapshot_threshold,
+        snapshot_chunk_bytes,
+        allow_client_ticks,
         ..HostTiming::default()
     };
     let host = MultiRaftHost::start(Arc::clone(&node), mount, timing).await?;
@@ -169,6 +191,17 @@ fn req_str<'a>(req: &'a Value, field: &str) -> Result<&'a str> {
     req.get(field)
         .and_then(Value::as_str)
         .with_context(|| format!("missing string field `{field}`"))
+}
+
+fn opt_str(req: &Value, field: &str) -> Option<String> {
+    req.get(field)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn opt_u64(req: &Value, field: &str, default: u64) -> u64 {
+    req.get(field).and_then(Value::as_u64).unwrap_or(default)
 }
 
 fn req_u64(req: &Value, field: &str) -> Result<u64> {
@@ -322,6 +355,47 @@ fn normalize_argv_request(req: &Value) -> Result<Value> {
             set_pos(1, "proposal_id");
             "vote_cast"
         }
+        ("queue", "enqueue") | ("enqueue", "task") => {
+            set_pos(0, "group_id");
+            set_pos(1, "queue");
+            set_pos(2, "task_id");
+            "queue_enqueue"
+        }
+        ("queue", "claim") | ("claim", "task") => {
+            set_pos(0, "group_id");
+            set_pos(1, "queue");
+            "queue_claim"
+        }
+        ("queue", "heartbeat") | ("heartbeat", "task") => {
+            set_pos(0, "group_id");
+            set_pos(1, "task_id");
+            "queue_heartbeat"
+        }
+        ("queue", "ack") | ("ack", "task") => {
+            set_pos(0, "group_id");
+            set_pos(1, "task_id");
+            "queue_ack"
+        }
+        ("queue", "nack") | ("nack", "task") => {
+            set_pos(0, "group_id");
+            set_pos(1, "task_id");
+            "queue_nack"
+        }
+        ("queue", "fail") | ("fail", "task") => {
+            set_pos(0, "group_id");
+            set_pos(1, "task_id");
+            "queue_fail"
+        }
+        ("queue", "inspect") | ("queue", "status") | ("inspect", "task") => {
+            set_pos(0, "group_id");
+            set_pos(1, "task_id");
+            "queue_inspect"
+        }
+        ("queue", "list") | ("list", "tasks") => {
+            set_pos(0, "group_id");
+            set_pos(1, "queue");
+            "queue_list"
+        }
         _ => bail!("unknown argv command `{}`", argv.join(" ")),
     };
     out.insert("op".to_owned(), Value::String(op.to_owned()));
@@ -331,6 +405,8 @@ fn normalize_argv_request(req: &Value) -> Result<Value> {
 async fn dispatch(host: &Arc<MultiRaftHost>, req: &Value) -> Result<Value> {
     let normalized = normalize_argv_request(req)?;
     let req = &normalized;
+    let req_id = opt_str(req, "request_id");
+    let principal = opt_str(req, "principal_did");
     let op = req_str(req, "op")?;
     match op {
         "cluster_init" => {
@@ -401,7 +477,7 @@ async fn dispatch(host: &Arc<MultiRaftHost>, req: &Value) -> Result<Value> {
             let key = req_str(req, "key")?.to_owned();
             let value = req_str(req, "value")?.to_owned();
             let (idx, out) = host
-                .propose(group_id, CoordCommand::KvPut { key, value })
+                .propose_idempotent(group_id, req_id, principal, CoordCommand::KvPut { key, value })
                 .await?;
             Ok(json!({ "index": idx, "output": out }))
         }
@@ -411,8 +487,10 @@ async fn dispatch(host: &Arc<MultiRaftHost>, req: &Value) -> Result<Value> {
             let value = req_str(req, "value")?.to_owned();
             let expected_version = req_u64(req, "expected_version")?;
             let (idx, out) = host
-                .propose(
+                .propose_idempotent(
                     group_id,
+                    req_id,
+                    principal,
                     CoordCommand::KvCas {
                         key,
                         value,
@@ -437,10 +515,12 @@ async fn dispatch(host: &Arc<MultiRaftHost>, req: &Value) -> Result<Value> {
             let name = req_str(req, "name")?.to_owned();
             let holder_did = req_str(req, "holder_did")?.to_owned();
             let ttl_ticks = req_u64(req, "ttl_ticks")?;
-            let now_tick = req_u64(req, "now_tick")?;
+            let now_tick = opt_u64(req, "now_tick", 0);
             let (idx, out) = host
-                .propose(
+                .propose_idempotent(
                     group_id,
+                    req_id,
+                    principal,
                     CoordCommand::LockAcquire {
                         name,
                         holder_did,
@@ -457,10 +537,12 @@ async fn dispatch(host: &Arc<MultiRaftHost>, req: &Value) -> Result<Value> {
             let holder_did = req_str(req, "holder_did")?.to_owned();
             let fencing_token = req_u64(req, "fencing_token")?;
             let ttl_ticks = req_u64(req, "ttl_ticks")?;
-            let now_tick = req_u64(req, "now_tick")?;
+            let now_tick = opt_u64(req, "now_tick", 0);
             let (idx, out) = host
-                .propose(
+                .propose_idempotent(
                     group_id,
+                    req_id,
+                    principal,
                     CoordCommand::LockRenew {
                         name,
                         holder_did,
@@ -478,8 +560,10 @@ async fn dispatch(host: &Arc<MultiRaftHost>, req: &Value) -> Result<Value> {
             let holder_did = req_str(req, "holder_did")?.to_owned();
             let fencing_token = req_u64(req, "fencing_token")?;
             let (idx, out) = host
-                .propose(
+                .propose_idempotent(
                     group_id,
+                    req_id,
+                    principal,
                     CoordCommand::LockRelease {
                         name,
                         holder_did,
@@ -499,6 +583,161 @@ async fn dispatch(host: &Arc<MultiRaftHost>, req: &Value) -> Result<Value> {
             let lease = host.lease_get(group_id, name, linearizable).await?;
             Ok(json!({ "lease": lease }))
         }
+        "queue_enqueue" => {
+            let group_id = req_str(req, "group_id")?;
+            let queue = req_str(req, "queue")?.to_owned();
+            let task_id = req_str(req, "task_id")?.to_owned();
+            let payload = req
+                .get("payload")
+                .map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_owned))
+                .unwrap_or_default();
+            let (idx, out) = host
+                .propose_idempotent(
+                    group_id,
+                    req_id,
+                    principal,
+                    CoordCommand::TaskEnqueue {
+                        task_id,
+                        queue,
+                        payload,
+                    },
+                )
+                .await?;
+            Ok(json!({ "index": idx, "output": out }))
+        }
+        "queue_claim" => {
+            let group_id = req_str(req, "group_id")?;
+            let queue = req_str(req, "queue")?.to_owned();
+            let worker_did = opt_str(req, "worker_did").unwrap_or_else(|| host.self_did().to_owned());
+            let ttl_ticks = opt_u64(req, "ttl_ticks", 30_000);
+            let now_tick = opt_u64(req, "now_tick", 0);
+            let (idx, out) = host
+                .propose_idempotent(
+                    group_id,
+                    req_id,
+                    principal,
+                    CoordCommand::TaskClaim {
+                        queue,
+                        worker_did,
+                        ttl_ticks,
+                        now_tick,
+                    },
+                )
+                .await?;
+            Ok(json!({ "index": idx, "output": out }))
+        }
+        "queue_heartbeat" => {
+            let group_id = req_str(req, "group_id")?;
+            let task_id = req_str(req, "task_id")?.to_owned();
+            let worker_did = opt_str(req, "worker_did").unwrap_or_else(|| host.self_did().to_owned());
+            let fencing_token = req_u64(req, "fencing_token")?;
+            let ttl_ticks = opt_u64(req, "ttl_ticks", 30_000);
+            let now_tick = opt_u64(req, "now_tick", 0);
+            let (idx, out) = host
+                .propose_idempotent(
+                    group_id,
+                    req_id,
+                    principal,
+                    CoordCommand::TaskHeartbeat {
+                        task_id,
+                        worker_did,
+                        fencing_token,
+                        ttl_ticks,
+                        now_tick,
+                    },
+                )
+                .await?;
+            Ok(json!({ "index": idx, "output": out }))
+        }
+        "queue_ack" => {
+            let group_id = req_str(req, "group_id")?;
+            let task_id = req_str(req, "task_id")?.to_owned();
+            let worker_did = opt_str(req, "worker_did").unwrap_or_else(|| host.self_did().to_owned());
+            let fencing_token = req_u64(req, "fencing_token")?;
+            let result = req
+                .get("result")
+                .map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_owned))
+                .unwrap_or_default();
+            let (idx, out) = host
+                .propose_idempotent(
+                    group_id,
+                    req_id,
+                    principal,
+                    CoordCommand::TaskAck {
+                        task_id,
+                        worker_did,
+                        fencing_token,
+                        result,
+                    },
+                )
+                .await?;
+            Ok(json!({ "index": idx, "output": out }))
+        }
+        "queue_nack" => {
+            let group_id = req_str(req, "group_id")?;
+            let task_id = req_str(req, "task_id")?.to_owned();
+            let worker_did = opt_str(req, "worker_did").unwrap_or_else(|| host.self_did().to_owned());
+            let fencing_token = req_u64(req, "fencing_token")?;
+            let (idx, out) = host
+                .propose_idempotent(
+                    group_id,
+                    req_id,
+                    principal,
+                    CoordCommand::TaskNack {
+                        task_id,
+                        worker_did,
+                        fencing_token,
+                    },
+                )
+                .await?;
+            Ok(json!({ "index": idx, "output": out }))
+        }
+        "queue_fail" => {
+            let group_id = req_str(req, "group_id")?;
+            let task_id = req_str(req, "task_id")?.to_owned();
+            let worker_did = opt_str(req, "worker_did").unwrap_or_else(|| host.self_did().to_owned());
+            let fencing_token = req_u64(req, "fencing_token")?;
+            let error = req
+                .get("error")
+                .map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_owned))
+                .unwrap_or_default();
+            let (idx, out) = host
+                .propose_idempotent(
+                    group_id,
+                    req_id,
+                    principal,
+                    CoordCommand::TaskFail {
+                        task_id,
+                        worker_did,
+                        fencing_token,
+                        error,
+                    },
+                )
+                .await?;
+            Ok(json!({ "index": idx, "output": out }))
+        }
+        "queue_inspect" => {
+            let group_id = req_str(req, "group_id")?;
+            let task_id = req_str(req, "task_id")?;
+            let linearizable = req
+                .get("linearizable")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let task = host.task_get(group_id, task_id, linearizable).await?;
+            Ok(json!({ "task": task }))
+        }
+        "queue_list" => {
+            let group_id = req_str(req, "group_id")?;
+            let queue = opt_str(req, "queue");
+            let linearizable = req
+                .get("linearizable")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let tasks = host
+                .task_list(group_id, queue.as_deref(), linearizable)
+                .await?;
+            Ok(json!({ "tasks": tasks }))
+        }
         "barrier_arrive" => {
             let group_id = req_str(req, "group_id")?;
             let name = req_str(req, "name")?.to_owned();
@@ -506,8 +745,10 @@ async fn dispatch(host: &Arc<MultiRaftHost>, req: &Value) -> Result<Value> {
             let payload = req_str(req, "payload")?.to_owned();
             let required_count = req_u64(req, "required_count")?;
             let (idx, out) = host
-                .propose(
+                .propose_idempotent(
                     group_id,
+                    req_id,
+                    principal,
                     CoordCommand::BarrierArrive {
                         name,
                         participant_did,
@@ -525,8 +766,10 @@ async fn dispatch(host: &Arc<MultiRaftHost>, req: &Value) -> Result<Value> {
             let threshold = req_u64(req, "threshold")?;
             let payload = req_str(req, "payload")?.to_owned();
             let (idx, out) = host
-                .propose(
+                .propose_idempotent(
                     group_id,
+                    req_id,
+                    principal,
                     CoordCommand::VotePropose {
                         proposal_id,
                         proposer_did,
@@ -546,8 +789,10 @@ async fn dispatch(host: &Arc<MultiRaftHost>, req: &Value) -> Result<Value> {
                 .and_then(Value::as_bool)
                 .context("missing bool field `approve`")?;
             let (idx, out) = host
-                .propose(
+                .propose_idempotent(
                     group_id,
+                    req_id,
+                    principal,
                     CoordCommand::VoteCast {
                         proposal_id,
                         voter_did,

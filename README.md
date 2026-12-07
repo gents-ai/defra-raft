@@ -1,0 +1,75 @@
+# `defra-raft`
+
+Formally verified, stack-native **Multi-Raft consensus engine and coordination kit** mounted directly on DefraDB (`defra-node`, `RegolithStore`, and `defra-pinc`).
+
+- **Zero sidecars, zero extra ports, zero `defradb.rs` patches**: rides DefraDB's own `defra-pinc` stream protocols (`/gents/raft-rpc/1`, `/gents/raft-snap/1`) with cryptographic `STREAM_IDENTITY` `PeerId <-> DID` verification on every inbound stream.
+- **Zero `@branchable` collections**: Raft owns replication, chunked SHA-256 `InstallSnapshot`, and WAL compaction under private `RegolithStore` prefix `x/raft/`. Local non-`@branchable` DefraDB views (`RaftGroupStatus`, `RaftKvView`, `RaftLeaseView`, `RaftTaskView`, `RaftCommand`) expose live cluster state natively to agents, GraphQL clients, and Gents packs.
+- **Formal-model-first**: every consensus decision, reconfiguration rule, and coordination invariant is proved in **Lean 4** (`v4.18.0`, zero Mathlib, zero `sorry`), checked under concurrent interleavings in **TLA+** (16 Green/Red TLC configs), and replayed 1:1 against Rust via generated conformance families.
+
+## Formal Proof Architecture & External Premises
+
+`defra-raft` proves its own consensus, reconfiguration, and coordination invariants and relies explicitly on the lower-layer products' guarantees at its boundaries (zero duplicated proofs):
+
+| Layer | Verified Here (Lean 4 + TLA+ + 1:1 Rust Conformance) | External Premise Owned By |
+| --- | --- | --- |
+| **Consensus & Elections** | `Decisions.lean`, `Raft.lean`, `RaftSafety.tla` (incl. Ongaro Fig. 8 + PreVote + Crash-Safe HardState, 7 Green/Red configs) | `defradb.rs` / `RegolithStore` atomic durable KV/WAL writes & fsync under `x/raft/` |
+| **Single-Server DID Reconfig** | `mayProposeConfChange` (`committedInCurrentTerm`, one pending conf, non-empty voters), `RaftReconfig.tla` (5 Green/Red configs incl. genuine 4-node Ongaro 2015 split-brain check) | `defra-pinc` `STREAM_IDENTITY` cryptographic `PeerId <-> DID` verification on every inbound stream |
+| **Coordination & Task Queue** | `Coordination.lean` (`advanceClock`, `nextToken`, KV CAS, fenced leases, durable task queue claim/reclaim/ack/nack, expired-lease rejection), `CoordinationSafety.tla` (4 Green/Red configs incl. regressed leader clocks & zombie workers) | `gents` pack host `data.stamped: { principal_did: caller_did }` cryptographic caller stamping + ACP access policy over local DefraDB collections |
+
+## Workspace Layout
+
+| Path | Role |
+| --- | --- |
+| `proofs/lean/DefraRaft/` | Lean 4 proofs (`Decisions`, `Raft`, `Coordination`) & `@[conformance_family]` contract emitter |
+| `proofs/tla/` | `RaftSafety.tla`, `RaftReconfig.tla` (incl. Ongaro 2015 split-brain check), `Coordination.tla` + Green/Red TLC configs |
+| `crates/defra-raft-core` | Pure, zero-IO Multi-Raft state machine, chunked SHA-256 snapshot transfer, bounded `AppendEntries` batching, `request_id` dedup, monotonic leader clocks, and coordination SM (`KV/CAS`, fenced leases, durable task queue, barriers, quorum votes) |
+| `crates/defra-raft-conformance` | 1:1 Lean -> Rust conformance harness + schema/TLA freshness checks |
+| `crates/defra-raft-node` | `RaftMount`, `MultiRaftHost`, `RegolithRaftStore`, bounded per-peer `defra-pinc` senders, and local DefraDB view/command bridge |
+| `crates/defra-raft-cli` | Embedded `defra-node` stdin/stdout JSON driver (`etcdctl` `{argv, options}` grammar) + real multi-process OS e2e tests |
+| `pack/` | Pure document-driven Gents Afterburner (`.afb`) pack (`gents/defra_raft`, `plugins/raft.afb`) with `caller_did`-stamped `principal_did` |
+
+## 3-Line `NodeBuilder` Embed
+
+```rust
+let mount = RaftMount::new();
+let builder = Node::builder().data_path(&db_dir).with_signing_key(key).with_pinc(pinc);
+let node = Arc::new(mount.register_on(builder).build().await?);
+let host = MultiRaftHost::start(Arc::clone(&node), mount, HostTiming::default()).await?;
+host.start_command_watcher().await?;
+```
+
+## Durable Task Queue (Amygdala) & `script` JS API
+
+Every CLI/pack command accepts `{argv, options}` in `etcdctl` `<noun> <verb>` (or `<verb> <noun>`) form, mapping directly to Gents's `script` JS API:
+
+```js
+// 1. Idempotent enqueue (snapshotted request_id dedup across leader failover & retries)
+await tools.raft.queue.enqueue("amygdala-jobs", "amygdala", "job-001", {
+  request_id: "enq-job-001",
+  payload: JSON.stringify({ pipeline: "summarize", doc: "mem-42" }),
+});
+
+// 2. Worker claims next pending or lease-expired task -> strictly monotonic fencing_token
+const claimed = await tools.raft.queue.claim("amygdala-jobs", "amygdala", {
+  request_id: "claim-1",
+  worker_did: selfDid,
+  ttl_ticks: 30_000, // ms; stamped by leader's monotonic clock (never regresses)
+});
+
+// 3. Extend lease while working, then ack/nack/fail guarded by fencing_token
+await tools.raft.queue.heartbeat("amygdala-jobs", "job-001", {
+  request_id: "hb-1", worker_did: selfDid, fencing_token: token, ttl_ticks: 30_000,
+});
+await tools.raft.queue.ack("amygdala-jobs", "job-001", {
+  request_id: "ack-1", worker_did: selfDid, fencing_token: token, result: "{\"ok\":true}",
+});
+```
+
+Other primitives on the same API: `cluster status`, `kv get|put|cas|del`, `lock status|acquire|renew|release`, `barrier arrive`, `vote propose|cast`, `command status`.
+
+## Verification
+
+```bash
+make verify      # Lean zero-sorry + lake build + 16 TLA+ Green/Red TLC configs + 16 Lean conformance tests + unit/sim tests + 3 real multi-process OS e2e tests
+make pack-build  # Compiles pack/plugins/raft/source/main.rs -> pack/plugins/raft.afb (wasm32-wasip1) and packs gents.defra_raft-0.1.0.pack
+```

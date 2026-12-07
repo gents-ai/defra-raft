@@ -19,15 +19,29 @@ struct NodeProc {
 
 impl NodeProc {
     async fn spawn(name: &str, data_dir: PathBuf) -> Self {
+        Self::spawn_with_chunk_bytes(name, data_dir, None).await
+    }
+
+    async fn spawn_with_chunk_bytes(
+        name: &str,
+        data_dir: PathBuf,
+        snapshot_chunk_bytes: Option<usize>,
+    ) -> Self {
         let bin = env!("CARGO_BIN_EXE_defra-raft-cli");
+        let mut args = vec![
+            "node".to_owned(),
+            "--data-dir".to_owned(),
+            data_dir.to_str().expect("utf8 path").to_owned(),
+            "--tick-ms".to_owned(),
+            "40".to_owned(),
+            "--allow-client-ticks".to_owned(),
+        ];
+        if let Some(chunk_bytes) = snapshot_chunk_bytes {
+            args.push("--snapshot-chunk-bytes".to_owned());
+            args.push(chunk_bytes.to_string());
+        }
         let mut child = Command::new(bin)
-            .args([
-                "node",
-                "--data-dir",
-                data_dir.to_str().expect("utf8 path"),
-                "--tick-ms",
-                "40",
-            ])
+            .args(&args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -113,9 +127,10 @@ async fn wait_for_leader(nodes: &mut [NodeProc], group_id: &str, timeout: Durati
             }
         }
         if let Some(idx) = leader_idx {
-            // Confirm leader has committed its current-term Noop barrier (commit_index >= 1).
+            // Confirm leader has committed a current-term entry (Ongaro §5.4.2 / 2015
+            // single-server reconfiguration safety guard) before issuing proposals/reconfigs.
             let st = nodes[idx].status(group_id).await;
-            if st["commit_index"].as_u64().unwrap_or(0) >= 1 {
+            if st["committed_in_current_term"] == true {
                 return idx;
             }
         }
@@ -488,6 +503,213 @@ async fn real_six_process_rolling_did_migration_with_snapshot_install() {
     assert!(tok2 > tok1, "fencing token must strictly increase after full cluster migration");
 
     for n in &mut active {
+        n.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn real_three_process_durable_task_queue_idempotency_and_chunked_snapshot() {
+    let tmp = TempDir::new().expect("tempdir");
+    let group_id = "amygdala-jobs";
+
+    // Boot 3 real OS processes with tiny 256-byte snapshot chunks to force multi-chunk
+    // SHA-256 verified InstallSnapshot over real defra-pinc TCP sockets.
+    let mut nodes = vec![
+        NodeProc::spawn_with_chunk_bytes("A", dir(tmp.path(), "a"), Some(256)).await,
+        NodeProc::spawn_with_chunk_bytes("B", dir(tmp.path(), "b"), Some(256)).await,
+        NodeProc::spawn_with_chunk_bytes("C", dir(tmp.path(), "c"), Some(256)).await,
+    ];
+    let voters: Vec<Value> = nodes
+        .iter()
+        .map(|n| json!([n.did, n.p2p_addr]))
+        .collect();
+    for n in &mut nodes {
+        n.call_ok(json!({
+            "op": "cluster_init",
+            "group_id": group_id,
+            "voters": voters,
+        }))
+        .await;
+    }
+
+    let leader_idx = wait_for_leader(&mut nodes, group_id, Duration::from_secs(15)).await;
+
+    // 1. Enqueue task with explicit `request_id` (proves snapshotted idempotency across retries!)
+    let enq1 = nodes[leader_idx]
+        .call_ok(json!({
+            "argv": ["queue", "enqueue", group_id, "amygdala", "job-001"],
+            "options": {
+                "request_id": "req-enq-job-001",
+                "payload": "{\"pipeline\":\"summarize\",\"doc\":\"mem-42\",\"padding\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}",
+            },
+        }))
+        .await;
+    assert_eq!(enq1["output"]["outcome"], "enqueued");
+    let enq1_idx = enq1["index"].as_u64().unwrap();
+
+    // Retry with the exact same request_id -> returns original (index, enqueued), NOT duplicate_task_id!
+    let enq1_retry = nodes[leader_idx]
+        .call_ok(json!({
+            "argv": ["queue", "enqueue", group_id, "amygdala", "job-001"],
+            "options": {
+                "request_id": "req-enq-job-001",
+                "payload": "{\"pipeline\":\"summarize\",\"doc\":\"mem-42\",\"padding\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}",
+            },
+        }))
+        .await;
+    assert_eq!(enq1_retry["output"]["outcome"], "enqueued");
+    assert_eq!(enq1_retry["index"].as_u64().unwrap(), enq1_idx);
+
+    // 2. Worker A claims job-001 (with principal_did binding check!)
+    let bad_principal = nodes[leader_idx]
+        .call_ok(json!({
+            "argv": ["queue", "claim", group_id, "amygdala"],
+            "options": {
+                "worker_did": "did:key:worker-a",
+                "principal_did": "did:key:impostor",
+                "ttl_ticks": 50,
+                "now_tick": 1000,
+            },
+        }))
+        .await;
+    assert_eq!(bad_principal["output"]["kind"], "unauthorized_principal");
+
+    let claim1 = nodes[leader_idx]
+        .call_ok(json!({
+            "argv": ["queue", "claim", group_id, "amygdala"],
+            "options": {
+                "worker_did": "did:key:worker-a",
+                "principal_did": "did:key:worker-a",
+                "ttl_ticks": 50,
+                "now_tick": 1000,
+            },
+        }))
+        .await;
+    assert_eq!(claim1["output"]["outcome"], "claimed");
+    assert_eq!(claim1["output"]["task_id"], "job-001");
+    let tok1 = claim1["output"]["fencing_token"].as_u64().unwrap();
+    assert!(tok1 > 0);
+
+    // 3. SIGKILL the active leader while job-001 is claimed!
+    nodes[leader_idx].kill_hard().await;
+    nodes.remove(leader_idx);
+    let new_leader = wait_for_leader(&mut nodes, group_id, Duration::from_secs(15)).await;
+
+    // 4. After lease expires (tick 1200 >= 1050), Worker B reclaims job-001 with strictly higher token!
+    let claim2 = nodes[new_leader]
+        .call_ok(json!({
+            "argv": ["claim", "task", group_id, "amygdala"],
+            "options": {
+                "worker_did": "did:key:worker-b",
+                "principal_did": "did:key:worker-b",
+                "ttl_ticks": 100,
+                "now_tick": 1200,
+            },
+        }))
+        .await;
+    assert_eq!(claim2["output"]["outcome"], "claimed");
+    assert_eq!(claim2["output"]["task_id"], "job-001");
+    assert_eq!(claim2["output"]["attempts"], 2);
+    let tok2 = claim2["output"]["fencing_token"].as_u64().unwrap();
+    assert!(tok2 > tok1, "reclaimed fencing token must strictly increase");
+
+    // 5. Zombie Worker A tries to ack with stale tok1 -> REJECTED!
+    let stale_ack = nodes[new_leader]
+        .call_ok(json!({
+            "argv": ["queue", "ack", group_id, "job-001"],
+            "options": {
+                "worker_did": "did:key:worker-a",
+                "principal_did": "did:key:worker-a",
+                "fencing_token": tok1,
+                "result": "stale-overwrite",
+            },
+        }))
+        .await;
+    assert_eq!(stale_ack["output"]["outcome"], "stale_token");
+
+    // 6. Worker B acks with tok2 -> completed, and RaftTaskView is projected in DefraDB!
+    let good_ack = nodes[new_leader]
+        .call_ok(json!({
+            "argv": ["queue", "ack", group_id, "job-001"],
+            "options": {
+                "request_id": "req-ack-job-001",
+                "worker_did": "did:key:worker-b",
+                "principal_did": "did:key:worker-b",
+                "fencing_token": tok2,
+                "result": "{\"summary\":\"all_clear\"}",
+            },
+        }))
+        .await;
+    assert_eq!(good_ack["output"]["outcome"], "acked");
+
+    // Verify RaftTaskView projected into local non-@branchable DefraDB on the leader!
+    wait_until!(
+        Duration::from_secs(10),
+        "RaftTaskView projected with completed status",
+        async {
+            let res = nodes[new_leader]
+                .call_ok(json!({
+                    "op": "graphql",
+                    "query": format!(
+                        r#"query {{ RaftTaskView(filter: {{ group_id: {{ _eq: "{group_id}" }}, task_id: {{ _eq: "job-001" }} }}) {{ status attempts fencing_token result }} }}"#
+                    ),
+                }))
+                .await;
+            res["RaftTaskView"]
+                .as_array()
+                .and_then(|a| a.first())
+                .is_some_and(|r| {
+                    r["status"] == "completed"
+                        && r["attempts"] == 2
+                        && r["fencing_token"] == tok2
+                })
+        }
+    );
+
+    // 7. Compact log on leader (>700B CoordState -> >=3 real 256B PINC chunks with SHA-256!)
+    //    and join a blank 4th process D to verify multi-chunk InstallSnapshot restores task & dedup!
+    let snap = nodes[new_leader]
+        .call_ok(json!({ "op": "compact", "group_id": group_id }))
+        .await;
+    assert!(snap["snapshot_index"].as_u64().unwrap() >= 4);
+
+    let mut d = NodeProc::spawn_with_chunk_bytes("D", dir(tmp.path(), "d"), Some(256)).await;
+    let known_peers: Vec<Value> = nodes
+        .iter()
+        .map(|n| json!([n.did, n.p2p_addr]))
+        .collect();
+    d.call_ok(json!({
+        "op": "cluster_join",
+        "group_id": group_id,
+        "peers": known_peers,
+    }))
+    .await;
+    nodes[new_leader]
+        .call_ok(json!({
+            "op": "member_add_learner",
+            "group_id": group_id,
+            "target_did": d.did,
+            "target_addr": d.p2p_addr,
+        }))
+        .await;
+
+    wait_until!(
+        Duration::from_secs(15),
+        "learner D caught up via multi-chunk SHA-256 InstallSnapshot",
+        async {
+            let res = d
+                .call_ok(json!({
+                    "argv": ["queue", "inspect", group_id, "job-001"],
+                    "options": { "linearizable": false },
+                }))
+                .await;
+            res["task"]["status"] == "completed"
+                && res["task"]["fencing_token"].as_u64() == Some(tok2)
+        }
+    );
+
+    d.shutdown().await;
+    for n in &mut nodes {
         n.shutdown().await;
     }
 }

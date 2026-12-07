@@ -4,9 +4,11 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use defra_raft_core::{
-    ConfChangeAction, ConfState, CoordCommand, CoordOutput, CoordState, CoordinationStateMachine,
-    EntryPayload, HardState, KvEntry, LeaseEntry, MemberKind, ProposeError, RaftAction, RaftConfig,
-    RaftMessage, RaftNode, Role, StateMachine,
+    advance_clock, ConfChangeAction, ConfState, CoordCommand, CoordOutput, CoordState,
+    CoordinationStateMachine, EntryPayload, HardState, KvEntry, LeaseEntry, MemberKind,
+    ProposeError, RaftAction, RaftConfig, RaftMessage, RaftNode, ReplicatedCommand, Role,
+    StateMachine, TaskEntry, DEFAULT_MAX_APPEND_BYTES, DEFAULT_MAX_ENTRIES_PER_APPEND,
+    DEFAULT_SNAPSHOT_CHUNK_BYTES, MAX_SNAPSHOT_CHUNK_BYTES,
 };
 use rand::Rng;
 use serde::{Deserialize, Serialize};
@@ -25,6 +27,7 @@ pub struct GroupStatus {
     pub term: u64,
     pub leader_did: Option<String>,
     pub commit_index: u64,
+    pub committed_in_current_term: bool,
     pub applied_index: u64,
     pub snapshot_index: u64,
     pub voters: Vec<String>,
@@ -38,6 +41,13 @@ pub struct HostTiming {
     pub election_timeout_max_ticks: u64,
     pub heartbeat_interval_ticks: u64,
     pub snapshot_threshold_entries: u64,
+    pub max_entries_per_append: usize,
+    pub max_append_bytes: usize,
+    pub snapshot_chunk_bytes: usize,
+    /// When `false` (production default), the leader ignores client-supplied `now_tick`
+    /// and stamps its own monotonic wall-ms clock so clients cannot jump/DoS lease clocks.
+    /// Set `true` only in deterministic tests that drive synthetic logical ticks.
+    pub allow_client_ticks: bool,
 }
 
 impl Default for HostTiming {
@@ -48,6 +58,10 @@ impl Default for HostTiming {
             election_timeout_max_ticks: 16,
             heartbeat_interval_ticks: 2,
             snapshot_threshold_entries: 64,
+            max_entries_per_append: DEFAULT_MAX_ENTRIES_PER_APPEND,
+            max_append_bytes: DEFAULT_MAX_APPEND_BYTES,
+            snapshot_chunk_bytes: DEFAULT_SNAPSHOT_CHUNK_BYTES,
+            allow_client_ticks: false,
         }
     }
 }
@@ -55,6 +69,8 @@ impl Default for HostTiming {
 enum GroupReq {
     Inbound(VerifiedInbound),
     Propose {
+        request_id: Option<String>,
+        principal_did: Option<String>,
         cmd: CoordCommand,
         reply: oneshot::Sender<Result<(u64, CoordOutput), String>>,
     },
@@ -209,7 +225,7 @@ impl MultiRaftHost {
     }
 
     async fn process_pending_command_docs(&self) -> Result<()> {
-        let q = r#"query { RaftCommand(filter: { status: { _eq: "pending" } }) { _docID group_id request_id command_json } }"#;
+        let q = r#"query { RaftCommand(filter: { status: { _eq: "pending" } }) { _docID group_id request_id principal_did command_json } }"#;
         let resp = self.node.execute(q).await;
         if resp.has_errors() {
             bail!("query RaftCommand failed: {:?}", resp.errors);
@@ -232,15 +248,39 @@ impl MultiRaftHost {
             let Some(cmd_json) = row.get("command_json").and_then(|v| v.as_str()) else {
                 continue;
             };
+            let request_id = row
+                .get("request_id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            // Always pass Some(principal) from RaftCommand documents (empty string when unstamped)
+            // so actor-bound commands (locks, tasks, barriers, votes) CANNOT bypass principal checks
+            // via an unstamped GraphQL insert while actor-less KV/enqueue commands still succeed.
+            let principal_did = Some(
+                row.get("principal_did")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_owned(),
+            );
             let (status, result_json) = match serde_json::from_str::<CoordCommand>(cmd_json) {
-                Ok(cmd) => match self.propose(group_id, cmd).await {
-                    Ok((index, output)) => (
+                Ok(cmd) => match tokio::time::timeout(
+                    Duration::from_secs(15),
+                    self.propose_idempotent(group_id, request_id, principal_did, cmd),
+                )
+                .await
+                {
+                    Ok(Ok((index, output))) => (
                         "committed",
                         serde_json::json!({ "index": index, "output": output }).to_string(),
                     ),
-                    Err(err) => (
+                    Ok(Err(err)) => (
                         "error",
                         serde_json::json!({ "error": err.to_string() }).to_string(),
+                    ),
+                    Err(_) => (
+                        "error",
+                        serde_json::json!({ "error": "proposal timed out; retry with same request_id" })
+                            .to_string(),
                     ),
                 },
                 Err(err) => (
@@ -337,6 +377,12 @@ impl MultiRaftHost {
             .random_range(self.timing.election_timeout_min_ticks..=self.timing.election_timeout_max_ticks);
         cfg.election_timeout_ticks = timeout_ticks;
         cfg.heartbeat_interval_ticks = self.timing.heartbeat_interval_ticks;
+        cfg.max_entries_per_append = self.timing.max_entries_per_append;
+        cfg.max_append_bytes = self.timing.max_append_bytes;
+        cfg.snapshot_chunk_bytes = self
+            .timing
+            .snapshot_chunk_bytes
+            .clamp(1, MAX_SNAPSHOT_CHUNK_BYTES);
 
         let mut sm = CoordinationStateMachine::new();
         if let Some(ref snap) = snapshot {
@@ -354,6 +400,7 @@ impl MultiRaftHost {
         let raft = RaftNode::new(cfg, hard_state, snapshot, entries, meta.initial_conf.clone());
 
         let (tx, rx) = mpsc::unbounded_channel();
+        let initial_clock = sm.state().clock_tick;
         let actor = GroupActor {
             group_id: group_id.clone(),
             node: Arc::clone(&self.node),
@@ -363,6 +410,8 @@ impl MultiRaftHost {
             raft,
             sm,
             rx,
+            peer_senders: BTreeMap::new(),
+            last_stamped_tick: initial_clock,
             pending_proposals: BTreeMap::new(),
             pending_conf: BTreeMap::new(),
             pending_reads: BTreeMap::new(),
@@ -395,10 +444,25 @@ impl MultiRaftHost {
     }
 
     pub async fn propose(&self, group_id: &str, cmd: CoordCommand) -> Result<(u64, CoordOutput)> {
+        self.propose_idempotent(group_id, None, None, cmd).await
+    }
+
+    pub async fn propose_idempotent(
+        &self,
+        group_id: &str,
+        request_id: Option<String>,
+        principal_did: Option<String>,
+        cmd: CoordCommand,
+    ) -> Result<(u64, CoordOutput)> {
         let tx = self.group_tx(group_id).await?;
         let (reply_tx, rx) = oneshot::channel();
-        tx.send(GroupReq::Propose { cmd, reply: reply_tx })
-            .map_err(|_| anyhow!("group actor stopped"))?;
+        tx.send(GroupReq::Propose {
+            request_id,
+            principal_did,
+            cmd,
+            reply: reply_tx,
+        })
+        .map_err(|_| anyhow!("group actor stopped"))?;
         rx.await
             .map_err(|_| anyhow!("group actor dropped reply"))?
             .map_err(|e| anyhow!(e))
@@ -503,6 +567,30 @@ impl MultiRaftHost {
         Ok(state.leases.into_iter().find(|l| l.name == name))
     }
 
+    pub async fn task_get(
+        &self,
+        group_id: &str,
+        task_id: &str,
+        linearizable: bool,
+    ) -> Result<Option<TaskEntry>> {
+        let state = self.coord_state(group_id, linearizable).await?;
+        Ok(state.tasks.into_iter().find(|t| t.task_id == task_id))
+    }
+
+    pub async fn task_list(
+        &self,
+        group_id: &str,
+        queue: Option<&str>,
+        linearizable: bool,
+    ) -> Result<Vec<TaskEntry>> {
+        let state = self.coord_state(group_id, linearizable).await?;
+        Ok(state
+            .tasks
+            .into_iter()
+            .filter(|t| queue.is_none_or(|q| t.queue == q))
+            .collect())
+    }
+
     pub async fn shutdown(&self) {
         if let Some(w) = self.watcher_task.lock().await.take() {
             w.abort();
@@ -520,6 +608,78 @@ impl MultiRaftHost {
     }
 }
 
+const PEER_SEND_QUEUE_CAP: usize = 8;
+
+/// Bounded, single in-flight outbound sender per peer DID.
+/// Guarantees at most 1 active `defra-pinc` stream per peer per group, prevents dead/slow
+/// peers from spawning unbounded tasks, and coalesces stale heartbeats under backpressure.
+struct PeerSender {
+    queue: Arc<std::sync::Mutex<VecDeque<(String, RaftEnvelope)>>>,
+    notify: Arc<tokio::sync::Notify>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl PeerSender {
+    fn spawn(node: Arc<defra_node::Node>) -> Self {
+        let queue: Arc<std::sync::Mutex<VecDeque<(String, RaftEnvelope)>>> =
+            Arc::new(std::sync::Mutex::new(VecDeque::with_capacity(PEER_SEND_QUEUE_CAP)));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let q_clone = Arc::clone(&queue);
+        let n_clone = Arc::clone(&notify);
+        let task = tokio::spawn(async move {
+            loop {
+                let next = { q_clone.lock().unwrap().pop_front() };
+                let Some((peer_addr, envelope)) = next else {
+                    n_clone.notified().await;
+                    continue;
+                };
+                if let Err(err) = send_envelope(&node, &peer_addr, &envelope).await {
+                    debug!(to = %peer_addr, %err, "raft send failed (will retry on heartbeat)");
+                }
+            }
+        });
+        Self {
+            queue,
+            notify,
+            task,
+        }
+    }
+
+    fn enqueue(&self, peer_addr: String, envelope: RaftEnvelope) {
+        let mut q = self.queue.lock().unwrap();
+        if q.len() >= PEER_SEND_QUEUE_CAP {
+            // Prefer evicting an older empty heartbeat, then an older AppendEntriesReq;
+            // never evict control-critical TimeoutNow, Vote, or InstallSnapshot frames.
+            if let Some(pos) = q.iter().position(|(_, env)| {
+                matches!(
+                    env.msg,
+                    RaftMessage::AppendEntriesReq { ref entries, .. } if entries.is_empty()
+                )
+            }) {
+                q.remove(pos);
+            } else if let Some(pos) = q
+                .iter()
+                .position(|(_, env)| matches!(env.msg, RaftMessage::AppendEntriesReq { .. }))
+            {
+                q.remove(pos);
+            } else if matches!(envelope.msg, RaftMessage::AppendEntriesReq { .. }) {
+                // Queue is full of high-priority control/snapshot frames; drop incoming AppendEntries
+                // (heartbeat will cleanly retry).
+                return;
+            }
+        }
+        q.push_back((peer_addr, envelope));
+        drop(q);
+        self.notify.notify_one();
+    }
+}
+
+impl Drop for PeerSender {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 struct GroupActor {
     group_id: String,
     node: Arc<defra_node::Node>,
@@ -529,6 +689,8 @@ struct GroupActor {
     raft: RaftNode,
     sm: CoordinationStateMachine,
     rx: mpsc::UnboundedReceiver<GroupReq>,
+    peer_senders: BTreeMap<String, PeerSender>,
+    last_stamped_tick: u64,
     pending_proposals: BTreeMap<(u64, u64), oneshot::Sender<Result<(u64, CoordOutput), String>>>,
     pending_conf: BTreeMap<(u64, u64), oneshot::Sender<Result<u64, String>>>,
     pending_reads: BTreeMap<u64, oneshot::Sender<Result<u64, String>>>,
@@ -583,37 +745,34 @@ impl GroupActor {
                                 );
                                 continue;
                             }
-                            // Validate incoming snapshot payload (exact applied_index == meta.index)
-                            // BEFORE letting Raft install or acknowledge it.
-                            if let RaftMessage::InstallSnapshotReq { ref snapshot, .. } = inbound.envelope.msg {
-                                match serde_json::from_slice::<CoordState>(&snapshot.bytes) {
-                                    Ok(coord) if coord.last_applied_index == snapshot.meta.index => {}
-                                    Ok(coord) => {
-                                        warn!(
-                                            group = %self.group_id,
-                                            applied = coord.last_applied_index,
-                                            snap_idx = snapshot.meta.index,
-                                            "dropping snapshot with applied_index != meta.index"
-                                        );
-                                        continue;
-                                    }
-                                    Err(err) => {
-                                        warn!(group = %self.group_id, %err, "dropping corrupt snapshot payload");
-                                        continue;
-                                    }
-                                }
-                            }
                             self.meta
                                 .peer_addrs
                                 .entry(inbound.verified_did.clone())
                                 .or_insert(inbound.peer_id);
-                            let actions = self.raft.step_message(inbound.envelope.msg);
+                            let actions =
+                                self.raft
+                                    .step_message_with_validator(inbound.envelope.msg, |snap| {
+                                        serde_json::from_slice::<CoordState>(&snap.bytes)
+                                            .is_ok_and(|c| c.last_applied_index == snap.meta.index)
+                                    });
                             if !self.execute_actions(actions).await {
                                 break;
                             }
                         }
-                        GroupReq::Propose { cmd, reply } => {
-                            match serde_json::to_vec(&cmd) {
+                        GroupReq::Propose {
+                            request_id,
+                            principal_did,
+                            cmd,
+                            reply,
+                        } => {
+                            let stamped_tick = self.stamp_leader_tick(&cmd);
+                            let envelope = ReplicatedCommand {
+                                request_id,
+                                leader_tick: stamped_tick,
+                                principal_did,
+                                cmd,
+                            };
+                            match serde_json::to_vec(&envelope) {
                                 Ok(bytes) => {
                                     let term = self.raft.current_term();
                                     match self.raft.propose_command(bytes) {
@@ -720,6 +879,8 @@ impl GroupActor {
             term: self.raft.current_term(),
             leader_did: self.raft.leader_did().map(str::to_owned),
             commit_index: self.raft.commit_index(),
+            committed_in_current_term: self.raft.term_at(self.raft.commit_index())
+                == Some(self.raft.current_term()),
             applied_index: self.sm.last_applied(),
             snapshot_index: self.raft.snapshot_index(),
             voters: self.raft.conf().voters.clone(),
@@ -739,12 +900,44 @@ impl GroupActor {
         }
     }
 
-    fn fail_pending_not_leader(&mut self) {
-        let err = ProposeError::NotLeader {
+    fn stamp_leader_tick(&mut self, cmd: &CoordCommand) -> Option<u64> {
+        let explicit = match cmd {
+            CoordCommand::LockAcquire { now_tick, .. }
+            | CoordCommand::LockRenew { now_tick, .. }
+            | CoordCommand::TaskClaim { now_tick, .. }
+            | CoordCommand::TaskHeartbeat { now_tick, .. } => *now_tick,
+            _ => return None,
+        };
+        let raw = if self.timing.allow_client_ticks && explicit > 0 {
+            explicit
+        } else {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(1, |d| d.as_millis() as u64)
+        };
+        let floor = self.sm.state().clock_tick.max(self.last_stamped_tick);
+        let stamped = advance_clock(floor, raw);
+        self.last_stamped_tick = stamped;
+        Some(stamped)
+    }
+
+    fn fail_pending_step_down(&mut self) {
+        // Already-appended proposals may have replicated to a quorum before step-down,
+        // so report OutcomeUnknown (prompting idempotent retry with the same request_id).
+        for ((term, index), tx) in std::mem::take(&mut self.pending_proposals) {
+            let err = ProposeError::OutcomeUnknown { index, term }.to_string();
+            let _ = tx.send(Err(err));
+        }
+        let not_leader = ProposeError::NotLeader {
             leader: self.raft.leader_did().map(str::to_owned),
         }
         .to_string();
-        self.fail_all_pending(&err);
+        for (_, tx) in std::mem::take(&mut self.pending_conf) {
+            let _ = tx.send(Err(not_leader.clone()));
+        }
+        for (_, tx) in std::mem::take(&mut self.pending_reads) {
+            let _ = tx.send(Err(not_leader.clone()));
+        }
     }
 
     async fn perform_compaction(&mut self) -> Result<u64, String> {
@@ -800,7 +993,10 @@ impl GroupActor {
                             .collect();
                         for key in displaced_p {
                             if let Some(tx) = self.pending_proposals.remove(&key) {
-                                let _ = tx.send(Err("uncommitted entry truncated by new leader".to_owned()));
+                                let (term, index) = key;
+                                let _ = tx.send(Err(
+                                    ProposeError::OutcomeUnknown { index, term }.to_string()
+                                ));
                             }
                         }
                         let displaced_c: Vec<(u64, u64)> = self
@@ -829,8 +1025,18 @@ impl GroupActor {
                     snapshot,
                     clear_all_entries,
                 } => {
-                    let coord_snap: CoordState = match serde_json::from_slice(&snapshot.bytes) {
-                        Ok(c) => c,
+                    let coord_snap: CoordState = match serde_json::from_slice::<CoordState>(&snapshot.bytes) {
+                        Ok(c) if c.last_applied_index == snapshot.meta.index => c,
+                        Ok(c) => {
+                            warn!(
+                                group = %self.group_id,
+                                applied = c.last_applied_index,
+                                snap_idx = snapshot.meta.index,
+                                "FATAL: snapshot applied_index != meta.index; halting group"
+                            );
+                            self.fail_all_pending("corrupt snapshot applied index");
+                            return false;
+                        }
                         Err(err) => {
                             warn!(group = %self.group_id, %err, "FATAL: invalid snapshot bytes during persist; halting group");
                             self.fail_all_pending("invalid snapshot bytes");
@@ -877,7 +1083,7 @@ impl GroupActor {
             }
         }
 
-        // Phase 2: Emit network RPCs concurrently over defra-pinc (non-blocking).
+        // Phase 2: Enqueue outbound RPCs onto per-peer bounded single in-flight senders.
         while let Some((to_did, msg)) = outbound.pop_front() {
             let Some(peer_addr) = self.meta.peer_addrs.get(&to_did).cloned() else {
                 debug!(group = %self.group_id, to_did, "no peer address for DID yet");
@@ -886,15 +1092,14 @@ impl GroupActor {
             let envelope = RaftEnvelope {
                 group_id: self.group_id.clone(),
                 from_did: self.raft.self_did().to_owned(),
-                to_did,
+                to_did: to_did.clone(),
                 msg,
             };
-            let node = Arc::clone(&self.node);
-            tokio::spawn(async move {
-                if let Err(err) = send_envelope(&node, &peer_addr, &envelope).await {
-                    debug!(to = %peer_addr, %err, "raft send failed (will retry on heartbeat)");
-                }
-            });
+            let sender = self
+                .peer_senders
+                .entry(to_did)
+                .or_insert_with(|| PeerSender::spawn(Arc::clone(&self.node)));
+            sender.enqueue(peer_addr, envelope);
         }
 
         // Phase 3: Apply newly committed entries deterministically into CoordinationStateMachine.
@@ -927,6 +1132,7 @@ impl GroupActor {
                             && self.raft.conf().member_kind(&target_did) == MemberKind::Absent
                         {
                             self.meta.peer_addrs.remove(&target_did);
+                            self.peer_senders.remove(&target_did);
                             meta_dirty = true;
                         }
                         self.sm.advance_applied(entry.index);
@@ -937,19 +1143,25 @@ impl GroupActor {
                         status_dirty = true;
                     }
                     EntryPayload::Command { data } => {
-                        let cmd: CoordCommand = match serde_json::from_slice(&data) {
-                            Ok(c) => c,
-                            Err(err) => {
-                                warn!(group = %self.group_id, idx = entry.index, %err, "FATAL: undecodable committed command; halting group");
-                                self.fail_all_pending("undecodable committed command");
-                                return false;
-                            }
+                        let (result_idx, out) = if let Ok(env) =
+                            serde_json::from_slice::<ReplicatedCommand>(&data)
+                        {
+                            self.sm.apply_replicated(entry.index, entry.term, env)
+                        } else {
+                            let cmd: CoordCommand = match serde_json::from_slice(&data) {
+                                Ok(c) => c,
+                                Err(err) => {
+                                    warn!(group = %self.group_id, idx = entry.index, %err, "FATAL: undecodable committed command; halting group");
+                                    self.fail_all_pending("undecodable committed command");
+                                    return false;
+                                }
+                            };
+                            (entry.index, self.sm.apply(entry.index, entry.term, cmd))
                         };
-                        let out = self.sm.apply(entry.index, entry.term, cmd);
                         if let Some(reply) =
                             self.pending_proposals.remove(&(entry.term, entry.index))
                         {
-                            let _ = reply.send(Ok((entry.index, out)));
+                            let _ = reply.send(Ok((result_idx, out)));
                         }
                         applied_any = true;
                         self.uncompacted_applied += 1;
@@ -965,7 +1177,9 @@ impl GroupActor {
             if applied_any {
                 let _ = project_coord_state(&self.node, &self.group_id, self.sm.state()).await;
             }
-            if self.uncompacted_applied >= self.timing.snapshot_threshold_entries {
+            if self.uncompacted_applied >= self.timing.snapshot_threshold_entries
+                && !self.raft.has_inflight_snapshot_transfers()
+            {
                 if let Err(err) = self.perform_compaction().await {
                     warn!(group = %self.group_id, %err, "automatic log compaction failed");
                 }
@@ -978,7 +1192,7 @@ impl GroupActor {
                 || !self.pending_conf.is_empty()
                 || !self.pending_reads.is_empty())
         {
-            self.fail_pending_not_leader();
+            self.fail_pending_step_down();
         }
 
         for (req_id, reason) in failed_reads {

@@ -1,4 +1,4 @@
-.PHONY: lean-build lean-check-sorry lean-regen tla-check test verify
+.PHONY: lean-build lean-check-sorry lean-regen tla-check test pack-build verify
 
 lean-build:
 	cd proofs/lean && lake build
@@ -14,6 +14,9 @@ tla-check:
 	python3 proofs/tla/scripts/tla_check.py run --all
 
 test:
-	cargo test --workspace
+	RUST_MIN_STACK=16777216 cargo test --workspace
+
+pack-build:
+	gents config pack build pack --out /tmp/gents.defra_raft-0.1.0.pack
 
 verify: lean-check-sorry lean-build tla-check test

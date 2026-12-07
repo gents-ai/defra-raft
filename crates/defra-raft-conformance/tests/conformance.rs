@@ -6,11 +6,12 @@ use defra_raft_conformance::tla::{
     checked_in_modules, generated_dir, named_owners, render_modules, tla_dir, FamilyView,
 };
 use defra_raft_core::{
-    append_decision, apply_kv_cas, apply_lock_acquire, compute_commit_index, may_advance_commit,
-    may_propose_conf_change, may_serve_read_index, term_action, vote_decision, AppendVerdict,
-    BarrierArrival, BarrierEntry, ConfChangeAction, ConfState, CoordState, KvCasOutcome, KvEntry,
-    LeaseEntry, LeaseOutcome, LogEntry, LogOrder, LogState, MemberKind, Ord, Role, TermAction,
-    VoteBallot, VoteGrant, VoteProposal, VoteState,
+    append_decision, apply_kv_cas, apply_lock_acquire, apply_task_claim, compute_commit_index,
+    may_advance_commit, may_propose_conf_change, may_serve_read_index, term_action, vote_decision,
+    AppendVerdict, BarrierArrival, BarrierEntry, ConfChangeAction, ConfState, CoordState,
+    DedupEntry, KvCasOutcome, KvEntry, LeaseEntry, LeaseOutcome, LogEntry, LogOrder, LogState,
+    MemberKind, Ord, Role, TaskEntry, TaskOutcome, TaskStatus, TermAction, VoteBallot, VoteGrant,
+    VoteProposal, VoteState,
 };
 
 #[test]
@@ -62,6 +63,7 @@ fn every_emitted_family_has_a_conformance_test() {
         "raft_core_install_snapshot_family",
         "coordination_sm_kv_cas_family",
         "coordination_sm_lock_acquire_family",
+        "coordination_sm_task_claim_family",
     ]
     .into_iter()
     .collect();
@@ -270,7 +272,7 @@ fn encode_coord_state<T: serde::de::DeserializeOwned>(state: &CoordState) -> T {
 #[test]
 fn coordination_kv_cas_conforms_to_lean() {
     use families::coordination_sm_kv_cas_family::KvCasResult;
-    families::coordination_sm_kv_cas_family::replay::<KvCasOutcome>(|i| {
+    families::coordination_sm_kv_cas_family::replay::<KvCasOutcome, TaskStatus>(|i| {
         let state = decode_coord_state(&serde_json::to_value(&i.state).unwrap());
         let (next, outcome) =
             apply_kv_cas(&state, i.commit_index, &i.key, &i.value, i.expected_version);
@@ -284,7 +286,7 @@ fn coordination_kv_cas_conforms_to_lean() {
 #[test]
 fn coordination_lock_acquire_conforms_to_lean() {
     use families::coordination_sm_lock_acquire_family::LockAcquireResult;
-    families::coordination_sm_lock_acquire_family::replay::<LeaseOutcome>(|i| {
+    families::coordination_sm_lock_acquire_family::replay::<LeaseOutcome, TaskStatus>(|i| {
         let state = decode_coord_state(&serde_json::to_value(&i.state).unwrap());
         let (next, outcome, fencing_token) = apply_lock_acquire(
             &state,
@@ -302,6 +304,41 @@ fn coordination_lock_acquire_conforms_to_lean() {
     });
 }
 
+#[test]
+fn coordination_task_claim_conforms_to_lean() {
+    use families::coordination_sm_task_claim_family::TaskClaimResult;
+    families::coordination_sm_task_claim_family::replay::<TaskOutcome, TaskStatus>(|i| {
+        let state = decode_coord_state(&serde_json::to_value(&i.state).unwrap());
+        let (next, outcome, task_id, fencing_token) = apply_task_claim(
+            &state,
+            i.commit_index,
+            &i.queue,
+            &i.worker_did,
+            i.ttl_ticks,
+            i.stamped_tick,
+        );
+        TaskClaimResult {
+            outcome,
+            task_id,
+            fencing_token,
+            new_state: encode_coord_state(&next),
+        }
+    });
+}
+
 // Keep unused imports checked when CoordState evolves
 #[allow(dead_code)]
-fn _assert_coord_types(_: (BarrierArrival, BarrierEntry, KvEntry, LeaseEntry, VoteBallot, VoteProposal)) {}
+fn _assert_coord_types(
+    _: (
+        BarrierArrival,
+        BarrierEntry,
+        DedupEntry,
+        KvEntry,
+        LeaseEntry,
+        TaskEntry,
+        TaskStatus,
+        VoteBallot,
+        VoteProposal,
+    ),
+) {
+}

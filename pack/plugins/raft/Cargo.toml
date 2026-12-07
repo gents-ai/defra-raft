@@ -1,8 +1,14 @@
+[workspace]
+
 [package]
-name = "defra-raft-pack-plugin"
+name = "raft"
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
+
+[[bin]]
+name = "raft"
+path = "source/main.rs"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

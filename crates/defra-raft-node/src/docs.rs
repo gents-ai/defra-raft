@@ -4,7 +4,7 @@
 //! Zero `@branchable` collections are used: Raft owns replication and log compaction.
 
 use anyhow::{bail, Result};
-use defra_raft_core::{CoordState, Role};
+use defra_raft_core::{CoordState, Role, TaskStatus};
 
 use crate::engine::GroupStatus;
 
@@ -36,9 +36,23 @@ type RaftLeaseView {
   expires_at_tick: Int
 }
 
+type RaftTaskView {
+  group_id: String
+  task_id: String
+  queue: String
+  payload: String
+  status: String
+  holder_did: String
+  fencing_token: Int
+  lease_expires_at_tick: Int
+  attempts: Int
+  result: String
+}
+
 type RaftCommand {
   group_id: String
   request_id: String
+  principal_did: String
   command_json: String
   status: String
   result_json: String
@@ -60,12 +74,94 @@ pub fn escape_gql(s: &str) -> String {
     out
 }
 
+const SCHEMA_PARTS: &[(&str, &str)] = &[
+    (
+        "RaftGroupStatus",
+        r#"
+type RaftGroupStatus {
+  group_id: String
+  self_did: String
+  role: String
+  term: Int
+  leader_did: String
+  commit_index: Int
+  applied_index: Int
+  voters_json: String
+  learners_json: String
+}
+"#,
+    ),
+    (
+        "RaftKvView",
+        r#"
+type RaftKvView {
+  group_id: String
+  key: String
+  value: String
+  version: Int
+}
+"#,
+    ),
+    (
+        "RaftLeaseView",
+        r#"
+type RaftLeaseView {
+  group_id: String
+  name: String
+  holder_did: String
+  fencing_token: Int
+  expires_at_tick: Int
+}
+"#,
+    ),
+    (
+        "RaftTaskView",
+        r#"
+type RaftTaskView {
+  group_id: String
+  task_id: String
+  queue: String
+  payload: String
+  status: String
+  holder_did: String
+  fencing_token: Int
+  lease_expires_at_tick: Int
+  attempts: Int
+  result: String
+}
+"#,
+    ),
+    (
+        "RaftCommand",
+        r#"
+type RaftCommand {
+  group_id: String
+  request_id: String
+  principal_did: String
+  command_json: String
+  status: String
+  result_json: String
+}
+"#,
+    ),
+];
+
 pub async fn ensure_raft_schemas(node: &defra_node::Node) -> Result<()> {
-    if node.get_collection("RaftGroupStatus")?.is_some() {
-        return Ok(());
+    for &(name, sdl) in SCHEMA_PARTS {
+        if node.get_collection(name)?.is_none() {
+            node.add_collection(sdl).await?;
+        }
     }
-    node.add_collection(RAFT_SCHEMA_SDL).await?;
     Ok(())
+}
+
+fn task_status_str(status: TaskStatus) -> &'static str {
+    match status {
+        TaskStatus::Pending => "pending",
+        TaskStatus::Claimed => "claimed",
+        TaskStatus::Completed => "completed",
+        TaskStatus::Failed => "failed",
+    }
 }
 
 fn role_str(role: Role) -> &'static str {
@@ -239,6 +335,58 @@ pub async fn project_coord_state(
         }
         for (_, stale_id) in existing_leases {
             let m = format!(r#"mutation {{ delete_RaftLeaseView(docID: "{stale_id}") {{ _docID }} }}"#);
+            let _ = node.execute(&m).await;
+        }
+    }
+
+    // Reconcile Durable Task Queue rows (upsert tasks, delete removed tasks).
+    let q_tasks = format!(
+        r#"query {{ RaftTaskView(filter: {{ group_id: {{ _eq: "{gid}" }} }}) {{ _docID task_id }} }}"#
+    );
+    let resp_tasks = node.execute(&q_tasks).await;
+    if !resp_tasks.has_errors() {
+        let mut existing_tasks: std::collections::BTreeMap<String, String> =
+            std::collections::BTreeMap::new();
+        if let Some(rows) = resp_tasks
+            .data
+            .as_ref()
+            .and_then(|d| d.get("RaftTaskView"))
+            .and_then(|x| x.as_array())
+        {
+            for row in rows {
+                if let (Some(id), Some(tid)) = (
+                    row.get("_docID").and_then(|v| v.as_str()),
+                    row.get("task_id").and_then(|v| v.as_str()),
+                ) {
+                    existing_tasks.insert(tid.to_owned(), id.to_owned());
+                }
+            }
+        }
+        for task in &state.tasks {
+            let tid = escape_gql(&task.task_id);
+            let queue = escape_gql(&task.queue);
+            let payload = escape_gql(&task.payload);
+            let status = task_status_str(task.status);
+            let holder = escape_gql(task.holder_did.as_deref().unwrap_or(""));
+            let result = escape_gql(&task.result);
+            let m = match existing_tasks.remove(&task.task_id) {
+                Some(id) => format!(
+                    r#"mutation {{ update_RaftTaskView(docID: "{id}", input: {{ status: "{status}", holder_did: "{holder}", fencing_token: {tok}, lease_expires_at_tick: {exp}, attempts: {att}, result: "{result}" }}) {{ _docID }} }}"#,
+                    tok = task.fencing_token,
+                    exp = task.lease_expires_at_tick,
+                    att = task.attempts,
+                ),
+                None => format!(
+                    r#"mutation {{ create_RaftTaskView(input: {{ group_id: "{gid}", task_id: "{tid}", queue: "{queue}", payload: "{payload}", status: "{status}", holder_did: "{holder}", fencing_token: {tok}, lease_expires_at_tick: {exp}, attempts: {att}, result: "{result}" }}) {{ _docID }} }}"#,
+                    tok = task.fencing_token,
+                    exp = task.lease_expires_at_tick,
+                    att = task.attempts,
+                ),
+            };
+            let _ = node.execute(&m).await;
+        }
+        for (_, stale_id) in existing_tasks {
+            let m = format!(r#"mutation {{ delete_RaftTaskView(docID: "{stale_id}") {{ _docID }} }}"#);
             let _ = node.execute(&m).await;
         }
     }

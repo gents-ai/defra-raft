@@ -14,11 +14,15 @@ pub use decisions::{
 };
 pub use log::{cmp_nat, compare_log, compute_commit_index, is_quorum, ConfState, LogEntry, LogState};
 pub use node::{
-    EntryPayload, HardState, ProposeError, RaftAction, RaftConfig, RaftEntry, RaftMessage,
-    RaftNode, SnapshotData, SnapshotMeta,
+    sha256_hex, EntryPayload, HardState, ProposeError, RaftAction, RaftConfig, RaftEntry,
+    RaftMessage, RaftNode, SnapshotData, SnapshotMeta, DEFAULT_MAX_APPEND_BYTES,
+    DEFAULT_MAX_ENTRIES_PER_APPEND, DEFAULT_SNAPSHOT_CHUNK_BYTES, MAX_COMMAND_BYTES,
+    MAX_SNAPSHOT_CHUNK_BYTES, MAX_SNAPSHOT_REASSEMBLY_BYTES,
 };
 pub use state_machine::{
-    apply_barrier_arrive, apply_kv_cas, apply_lock_acquire, apply_lock_release, apply_lock_renew,
-    BarrierArrival, BarrierEntry, CoordCommand, CoordOutput, CoordState, CoordinationStateMachine,
-    KvCasOutcome, KvEntry, LeaseEntry, LeaseOutcome, StateMachine, VoteBallot, VoteProposal,
+    advance_clock, apply_barrier_arrive, apply_kv_cas, apply_lock_acquire, apply_lock_release,
+    apply_lock_renew, apply_task_ack, apply_task_claim, apply_task_enqueue, apply_task_nack,
+    next_token, BarrierArrival, BarrierEntry, CoordCommand, CoordOutput, CoordState,
+    CoordinationStateMachine, DedupEntry, KvCasOutcome, KvEntry, LeaseEntry, LeaseOutcome,
+    ReplicatedCommand, StateMachine, TaskEntry, TaskOutcome, TaskStatus, VoteBallot, VoteProposal,
 };

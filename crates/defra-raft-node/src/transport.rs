@@ -28,7 +28,10 @@ pub const RAFT_SNAP_PROTOCOL: StreamProtocol = StreamProtocol {
     deadline: Duration::from_secs(120),
 };
 
-const MAX_SNAP_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum single bulk stream frame (snapshot chunks are <=32 KiB raw / ~140 KiB JSON;
+/// single max-size commands are <=256 KiB raw / ~1 MiB JSON). Full snapshots stream across
+/// arbitrarily many chunks with SHA-256 verification.
+const MAX_SNAP_BYTES: usize = 2 * 1024 * 1024;
 const PEER_DID_CACHE_TTL: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

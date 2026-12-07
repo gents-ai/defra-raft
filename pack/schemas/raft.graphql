@@ -25,9 +25,23 @@ type RaftLeaseView {
   expires_at_tick: Int
 }
 
+type RaftTaskView {
+  group_id: String
+  task_id: String
+  queue: String
+  payload: String
+  status: String
+  holder_did: String
+  fencing_token: Int
+  lease_expires_at_tick: Int
+  attempts: Int
+  result: String
+}
+
 type RaftCommand {
   group_id: String
   request_id: String
+  principal_did: String
   command_json: String
   status: String
   result_json: String
