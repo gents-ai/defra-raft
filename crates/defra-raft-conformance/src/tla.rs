@@ -6,13 +6,9 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-pub const MODULE_PREFIX: &str = "LeanDecision_";
+use crate::{FamilySnapshot, LeanContractSnapshot};
 
-pub struct FamilyView<'a> {
-    pub input: &'a Value,
-    pub output: &'a Value,
-    pub cases: Vec<(&'a Value, &'a Value)>,
-}
+pub const MODULE_PREFIX: &str = "LeanDecision_";
 
 pub fn tla_dir() -> PathBuf {
     crate::repo_root().join("proofs/tla")
@@ -24,22 +20,19 @@ pub fn generated_dir() -> PathBuf {
 
 pub fn named_owners(tla: &Path) -> Result<BTreeSet<String>, String> {
     let mut owners = BTreeSet::new();
-    let entries = fs::read_dir(tla).map_err(|e| format!("{}: {e}", tla.display()))?;
-    for entry in entries {
+    for entry in fs::read_dir(tla).map_err(|e| format!("{}: {e}", tla.display()))? {
         let path = entry.map_err(|e| e.to_string())?.path();
         let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
         if path.extension().is_none_or(|ext| ext != "tla") || stem.starts_with("MC") {
             continue;
         }
         let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let Some(list) = text
+        if let Some(list) = text
             .lines()
             .nth(1)
             .and_then(|line| line.strip_prefix("\\* lean: "))
-        else {
-            continue;
-        };
-        if list != "none" {
+            .filter(|l| *l != "none")
+        {
             owners.extend(list.split(", ").map(str::to_owned));
         }
     }
@@ -52,13 +45,12 @@ fn wire_name(lean: &str) -> String {
     for (index, &c) in chars.iter().enumerate() {
         let starts_word = c.is_ascii_uppercase()
             && index > 0
-            && match chars[index - 1] {
-                prev if prev.is_ascii_lowercase() || prev.is_ascii_digit() => true,
-                prev if prev.is_ascii_uppercase() => chars
-                    .get(index + 1)
-                    .is_some_and(|next| next.is_ascii_lowercase()),
-                _ => false,
-            };
+            && (chars[index - 1].is_ascii_lowercase()
+                || chars[index - 1].is_ascii_digit()
+                || (chars[index - 1].is_ascii_uppercase()
+                    && chars
+                        .get(index + 1)
+                        .is_some_and(|next| next.is_ascii_lowercase())));
         if starts_word {
             out.push('_');
         }
@@ -68,8 +60,11 @@ fn wire_name(lean: &str) -> String {
 }
 
 fn components(owner: &str) -> Vec<&str> {
-    let owner = owner.strip_prefix("Conformance.").unwrap_or(owner);
-    owner.split('.').collect()
+    owner
+        .strip_prefix("Conformance.")
+        .unwrap_or(owner)
+        .split('.')
+        .collect()
 }
 
 pub fn wire_key(owner: &str) -> String {
@@ -85,22 +80,22 @@ fn is_identifier(name: &str) -> bool {
         && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-fn domain(schema: &Value) -> Option<Vec<Value>> {
+fn domain_len(schema: &Value) -> Option<usize> {
     if schema == "bool" {
-        return Some(vec![Value::Bool(false), Value::Bool(true)]);
+        return Some(2);
     }
     schema.get("enum")?;
-    Some(schema.get("values")?.as_array()?.clone())
+    Some(schema.get("values")?.as_array()?.len())
 }
 
 fn literal(value: &Value) -> Option<String> {
     match value {
-        Value::Bool(true) => Some("TRUE".to_owned()),
-        Value::Bool(false) => Some("FALSE".to_owned()),
-        Value::Number(number) => number.as_u64().map(|n| n.to_string()),
-        Value::String(text) if text.chars().all(|c| c.is_ascii_graphic() || c == ' ') => Some(
-            format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\"")),
-        ),
+        Value::Bool(true) => Some("TRUE".into()),
+        Value::Bool(false) => Some("FALSE".into()),
+        Value::Number(n) => n.as_u64().map(|v| v.to_string()),
+        Value::String(s) if s.chars().all(|c| c.is_ascii_graphic() || c == ' ') => {
+            Some(format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"")))
+        }
         _ => None,
     }
 }
@@ -113,30 +108,23 @@ fn balanced(rows: &[String]) -> Vec<String> {
     let mut lines: Vec<String> = balanced(left)
         .into_iter()
         .enumerate()
-        .map(|(i, line)| {
-            if i == 0 {
-                format!("({line}")
-            } else {
-                format!(" {line}")
-            }
-        })
+        .map(|(i, l)| format!("{}{l}", if i == 0 { "(" } else { " " }))
         .collect();
-    lines.extend(balanced(right).into_iter().enumerate().map(|(i, line)| {
-        if i == 0 {
-            format!(" @@ {line}")
-        } else {
-            format!("    {line}")
-        }
-    }));
+    lines.extend(
+        balanced(right)
+            .into_iter()
+            .enumerate()
+            .map(|(i, l)| format!("{}{l}", if i == 0 { " @@ " } else { "    " })),
+    );
     if let Some(last) = lines.last_mut() {
         last.push(')');
     }
     lines
 }
 
-fn render_decision(owner: &str, name: &str, family: &FamilyView<'_>) -> Option<String> {
+fn render_decision(owner: &str, name: &str, family: &FamilySnapshot) -> Option<String> {
     let optional = family.output.get("option");
-    let result = optional.unwrap_or(family.output);
+    let result = optional.unwrap_or(&family.output);
     if !(result == "bool" || result == "nat" || result.get("enum").is_some()) {
         return None;
     }
@@ -149,33 +137,29 @@ fn render_decision(owner: &str, name: &str, family: &FamilyView<'_>) -> Option<S
         if !is_identifier(parameter) {
             return None;
         }
-        size = size.checked_mul(domain(field.get(1)?)?.len())?;
+        size = size.checked_mul(domain_len(field.get(1)?)?)?;
         parameters.push(parameter);
     }
     let mut seen = BTreeSet::new();
     let mut rows = Vec::new();
-    for (input, expected) in &family.cases {
+    for case in &family.cases {
         let key = parameters
             .iter()
-            .map(|p| literal(input.get(*p)?))
+            .map(|p| literal(case.input.get(*p)?))
             .collect::<Option<Vec<_>>>()?
             .join(", ");
         if !seen.insert(key.clone()) {
             return None;
         }
-        let expected = match (optional, expected) {
+        let expected = match (optional, &case.expected) {
             (Some(_), Value::Null) => &none,
-            _ => *expected,
+            _ => &case.expected,
         };
-        rows.push((key, literal(expected)?));
+        rows.push(format!("<<{key}>> :> {}", literal(expected)?));
     }
     if parameters.is_empty() || rows.len() != size {
         return None;
     }
-    let rows: Vec<String> = rows
-        .iter()
-        .map(|(key, res)| format!("<<{key}>> :> {res}"))
-        .collect();
     let mut text = format!("\\* Lean `{owner}`.\n{name}_table ==\n");
     for line in balanced(&rows) {
         text.push_str(&format!("  {line}\n"));
@@ -185,19 +169,21 @@ fn render_decision(owner: &str, name: &str, family: &FamilyView<'_>) -> Option<S
     Some(text)
 }
 
-pub fn render_modules<'a>(
-    owners: &BTreeSet<String>,
-    family: impl Fn(&str) -> Option<FamilyView<'a>>,
+pub fn render_modules(
+    snapshot: &LeanContractSnapshot,
+    tla: &Path,
 ) -> Result<BTreeMap<String, String>, String> {
     let mut modules: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for owner in owners {
-        let key = wire_key(owner);
-        let view = family(&key)
+    for owner in named_owners(tla)? {
+        let key = wire_key(&owner);
+        let family = snapshot
+            .families
+            .get(&key)
             .ok_or_else(|| format!("Lean owner {owner} has no conformance family {key}"))?;
-        let parts = components(owner);
+        let parts = components(&owner);
         let (name, namespace) = parts.split_last().expect("owner has name");
         let text = (!namespace.is_empty() && is_identifier(name))
-            .then(|| render_decision(owner, name, &view))
+            .then(|| render_decision(&owner, name, family))
             .flatten()
             .ok_or_else(|| format!("Lean owner {owner} is not a finite-domain TLA+ decision"))?;
         modules
@@ -208,36 +194,15 @@ pub fn render_modules<'a>(
     Ok(modules
         .into_iter()
         .map(|(module, decisions)| {
-            let text = format!(
-                "---- MODULE {module} ----\n\\* Generated by `make lean-regen`; do not edit.\nEXTENDS TLC\n\n{}\n====\n",
-                decisions.join("\n")
-            );
-            (format!("{module}.tla"), text)
+            (
+                format!("{module}.tla"),
+                format!(
+                    "---- MODULE {module} ----\n\\* Generated by `make lean-regen`; do not edit.\nEXTENDS TLC\n\n{}\n====\n",
+                    decisions.join("\n")
+                ),
+            )
         })
         .collect())
-}
-
-pub fn render_modules_from_snapshot(
-    snapshot: &Value,
-    tla: &Path,
-) -> Result<BTreeMap<String, String>, String> {
-    let families = snapshot
-        .get("families")
-        .and_then(Value::as_object)
-        .ok_or("snapshot has no families object")?;
-    render_modules(&named_owners(tla)?, |key| {
-        let family = families.get(key)?;
-        Some(FamilyView {
-            input: family.get("input")?,
-            output: family.get("output")?,
-            cases: family
-                .get("cases")?
-                .as_array()?
-                .iter()
-                .map(|case| Some((case.get("input")?, case.get("expected")?)))
-                .collect::<Option<_>>()?,
-        })
-    })
 }
 
 pub fn write_modules(dir: &Path, modules: &BTreeMap<String, String>) -> std::io::Result<bool> {

@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -8,41 +9,39 @@ use serde_json::Value;
 
 const CHECKED_IN_SCHEMA: &str = include_str!("../families.schema.json");
 
-type Schema<'a> = BTreeMap<&'static str, BTreeMap<&'a str, Value>>;
+type Schema = BTreeMap<String, BTreeMap<String, Value>>;
 
-fn build_schema<'a>(
-    functions: impl Iterator<Item = (&'a str, &'a Value, &'a Value)>,
-    vocabularies: impl Iterator<Item = (&'a str, &'a Value)>,
-) -> Schema<'a> {
-    let functions = functions
-        .map(|(key, input, output)| (key, serde_json::json!({ "input": input, "output": output })));
-    let vocabularies = vocabularies.map(|(key, vocabulary)| (key, vocabulary.clone()));
-    BTreeMap::from([
-        ("functions", functions.collect()),
-        ("vocabularies", vocabularies.collect()),
-    ])
+fn live_schema() -> &'static Schema {
+    static LIVE: OnceLock<Schema> = OnceLock::new();
+    LIVE.get_or_init(|| {
+        let snapshot = crate::lean_contract_snapshot();
+        BTreeMap::from([
+            (
+                "functions".into(),
+                snapshot
+                    .families
+                    .iter()
+                    .map(|(k, f)| {
+                        (
+                            k.clone(),
+                            serde_json::json!({ "input": f.input, "output": f.output }),
+                        )
+                    })
+                    .collect(),
+            ),
+            ("vocabularies".into(), snapshot.family_vocabularies.clone()),
+        ])
+    })
+}
+
+fn checked_in_schema() -> &'static Schema {
+    static CHECKED_IN: OnceLock<Schema> = OnceLock::new();
+    CHECKED_IN
+        .get_or_init(|| serde_json::from_str(CHECKED_IN_SCHEMA).expect("checked-in family schema"))
 }
 
 pub fn live_schema_text() -> String {
-    let snapshot = crate::lean_contract_snapshot();
-    render(&build_schema(
-        snapshot
-            .families
-            .iter()
-            .map(|(key, family)| (key.as_str(), &family.input, &family.output)),
-        snapshot
-            .family_vocabularies
-            .iter()
-            .map(|(key, vocabulary)| (key.as_str(), vocabulary)),
-    ))
-}
-
-pub fn checked_in_schema_text() -> &'static str {
-    CHECKED_IN_SCHEMA
-}
-
-fn render(schema: &Schema<'_>) -> String {
-    let kinds: Vec<String> = schema
+    let kinds: Vec<String> = live_schema()
         .iter()
         .map(|(kind, families)| {
             let entries: Vec<String> = families
@@ -55,80 +54,16 @@ fn render(schema: &Schema<'_>) -> String {
     format!("{{\n{}\n}}\n", kinds.join(",\n"))
 }
 
-pub fn render_family_schema(snapshot: &Value) -> Result<String, String> {
-    let object = |key: &str| {
-        snapshot
-            .get(key)
-            .and_then(Value::as_object)
-            .ok_or_else(|| format!("snapshot has no {key} object"))
-    };
-    let families = object("families")?;
-    let vocabularies = object("family_vocabularies")?;
-    let functions = families
-        .iter()
-        .map(|(key, family)| {
-            let input = family
-                .get("input")
-                .ok_or_else(|| format!("family {key} has no input"))?;
-            let output = family
-                .get("output")
-                .ok_or_else(|| format!("family {key} has no output"))?;
-            Ok((key.as_str(), input, output))
-        })
-        .collect::<Result<Vec<_>, String>>()?;
-    Ok(render(&build_schema(
-        functions.into_iter(),
-        vocabularies
-            .iter()
-            .map(|(key, vocabulary)| (key.as_str(), vocabulary)),
-    )))
+pub fn checked_in_schema_text() -> &'static str {
+    CHECKED_IN_SCHEMA
 }
 
-fn assert_shape_is_checked_in(kind: &str, key: &str) {
-    let checked_in: BTreeMap<&str, BTreeMap<&str, Value>> =
-        serde_json::from_str(CHECKED_IN_SCHEMA).expect("checked-in family schema");
-    let snapshot = crate::lean_contract_snapshot();
-    let live = build_schema(
-        snapshot
-            .families
-            .iter()
-            .map(|(k, f)| (k.as_str(), &f.input, &f.output)),
-        snapshot
-            .family_vocabularies
-            .iter()
-            .map(|(k, v)| (k.as_str(), v)),
-    );
+fn assert_shape_is_checked_in(key: &str) {
     assert_eq!(
-        live[kind].get(key),
-        checked_in[kind].get(key),
+        live_schema()["functions"].get(key),
+        checked_in_schema()["functions"].get(key),
         "family {key} changed shape in Lean; regenerate with `make lean-regen`"
     );
-}
-
-pub fn replay_vocabulary<T>(key: &str, all: &[T])
-where
-    T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug,
-{
-    assert_shape_is_checked_in("vocabularies", key);
-    let lean = &crate::lean_contract_snapshot().family_vocabularies[key]["values"];
-    let lean = lean.as_array().expect("vocabulary values");
-    for name in lean {
-        let decoded: T = serde_json::from_value(name.clone()).unwrap_or_else(|error| {
-            panic!("vocabulary {key}: {name} is not a production value: {error}")
-        });
-        assert!(
-            all.contains(&decoded),
-            "vocabulary {key}: {decoded:?} missing from production list"
-        );
-    }
-    for value in all {
-        let name = serde_json::to_value(value).expect("vocabulary value encodes");
-        assert!(
-            lean.contains(&name),
-            "vocabulary {key}: production {name} is not a Lean value"
-        );
-    }
-    assert_eq!(all.len(), lean.len(), "vocabulary {key} repeats a value");
 }
 
 #[must_use = "each conformance case must be checked with `.check(...)`"]
@@ -173,7 +108,7 @@ pub fn cases<I, O>(key: &str) -> Vec<Case<I, O>>
 where
     I: DeserializeOwned,
 {
-    assert_shape_is_checked_in("functions", key);
+    assert_shape_is_checked_in(key);
     let family = &crate::lean_contract_snapshot().families[key];
     assert!(!family.cases.is_empty(), "family {key} has no cases");
     family

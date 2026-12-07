@@ -232,7 +232,7 @@ pub async fn send_envelope(
     envelope: &RaftEnvelope,
 ) -> anyhow::Result<()> {
     let payload = serde_json::to_vec(envelope)?;
-    let use_bulk = matches!(envelope.msg, RaftMessage::InstallSnapshotReq { .. })
+    let use_bulk = matches!(envelope.msg, RaftMessage::InstallSnapshotReq(_))
         || payload.len() > RAFT_RPC_PROTOCOL.max_message;
 
     if !use_bulk {

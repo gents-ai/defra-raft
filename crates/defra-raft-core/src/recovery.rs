@@ -1,8 +1,7 @@
-//! Pure deterministic DAG-anchored checkpoint inspection and fence-safe
-//! recovery branch reconciliation.
+//! Pure, Lean-verified DAG checkpoint lineage analysis and fence-safe
+//! quorum-loss fork reconciliation.
 //!
-//! Formally owned by `proofs/lean/DefraRaft/Recovery/Checkpoints.lean` and
-//! verified 1:1 via `crates/defra-raft-conformance`.
+//! Lean owner: `proofs/lean/DefraRaft/Recovery/Checkpoints.lean`.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -15,6 +14,7 @@ use crate::state_machine::{
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckpointNode {
     pub checkpoint_id: String,
+    #[serde(default)]
     pub parent_ids: Vec<String>,
     pub term: u64,
     pub last_index: u64,
@@ -62,76 +62,64 @@ pub struct ReconcileResult {
     pub invalidated_lease_count: usize,
 }
 
-fn find_checkpoint<'a>(nodes: &'a [CheckpointNode], id: &str) -> Option<&'a CheckpointNode> {
-    nodes.iter().find(|n| n.checkpoint_id == id)
-}
-
-pub fn ancestors(nodes: &[CheckpointNode], start_id: &str) -> Vec<String> {
-    let mut fuel = nodes.len() * 4 + 4;
-    let mut queue = VecDeque::new();
-    queue.push_back(start_id.to_owned());
-    let mut visited = BTreeSet::new();
+/// BFS ancestor walk starting from `id` (inclusive), matching Lean's `ancestors`.
+pub fn ancestors(nodes: &[CheckpointNode], id: &str) -> Vec<String> {
+    let by_id: BTreeMap<&str, &CheckpointNode> =
+        nodes.iter().map(|n| (n.checkpoint_id.as_str(), n)).collect();
+    let mut visited: BTreeSet<String> = BTreeSet::new();
     let mut out = Vec::new();
-    while fuel > 0 {
-        let Some(cur) = queue.pop_front() else {
-            break;
-        };
-        fuel -= 1;
+    let mut queue = VecDeque::from([id.to_owned()]);
+    while let Some(cur) = queue.pop_front() {
         if !visited.insert(cur.clone()) {
             continue;
         }
-        out.push(cur.clone());
-        if let Some(node) = find_checkpoint(nodes, &cur) {
+        if let Some(node) = by_id.get(cur.as_str()) {
             for p in &node.parent_ids {
                 queue.push_back(p.clone());
             }
         }
+        out.push(cur);
     }
     out
 }
 
 pub fn find_lca(nodes: &[CheckpointNode], head_a: &str, head_b: &str) -> Option<String> {
     let anc_b: BTreeSet<String> = ancestors(nodes, head_b).into_iter().collect();
-    ancestors(nodes, head_a)
-        .into_iter()
-        .find(|id| anc_b.contains(id))
+    ancestors(nodes, head_a).into_iter().find(|id| anc_b.contains(id))
 }
 
 pub fn dag_head_ids(nodes: &[CheckpointNode]) -> Vec<String> {
-    let all_ids: BTreeSet<String> = nodes.iter().map(|n| n.checkpoint_id.clone()).collect();
-    let referenced_parents: BTreeSet<String> = nodes
+    let all_ids: BTreeSet<&str> = nodes.iter().map(|n| n.checkpoint_id.as_str()).collect();
+    let referenced: BTreeSet<&str> = nodes
         .iter()
-        .flat_map(|n| n.parent_ids.iter().cloned())
+        .flat_map(|n| n.parent_ids.iter().map(String::as_str))
         .collect();
     all_ids
         .into_iter()
-        .filter(|id| !referenced_parents.contains(id))
+        .filter(|id| !referenced.contains(id))
+        .map(str::to_owned)
         .collect()
 }
 
-/// Inspect observed checkpoints from DefraDB's Merkle-DAG and classify whether
-/// surviving state has a single dominant head (`Linear`) or divergent recovery
-/// branches (`Forked`, with exact lowest common ancestor `lca_id`).
+/// Lean owner: `DefraRaft.Recovery.inspectCheckpoints`.
 pub fn inspect_checkpoints(nodes: &[CheckpointNode]) -> LineageReport {
     let heads = dag_head_ids(nodes);
     match heads.as_slice() {
-        [] => {
-            if nodes.is_empty() {
-                LineageReport {
-                    kind: LineageKind::Empty,
-                    head_ids: Vec::new(),
-                    lca_id: None,
-                }
-            } else {
-                let all_ids: BTreeSet<String> =
-                    nodes.iter().map(|n| n.checkpoint_id.clone()).collect();
-                LineageReport {
-                    kind: LineageKind::Forked,
-                    head_ids: all_ids.into_iter().collect(),
-                    lca_id: None,
-                }
-            }
-        }
+        [] if nodes.is_empty() => LineageReport {
+            kind: LineageKind::Empty,
+            head_ids: Vec::new(),
+            lca_id: None,
+        },
+        [] => LineageReport {
+            kind: LineageKind::Forked,
+            head_ids: nodes
+                .iter()
+                .map(|n| n.checkpoint_id.clone())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect(),
+            lca_id: None,
+        },
         [head] => LineageReport {
             kind: LineageKind::Linear,
             head_ids: vec![head.clone()],
@@ -139,40 +127,34 @@ pub fn inspect_checkpoints(nodes: &[CheckpointNode]) -> LineageReport {
         },
         [h1, h2, ..] => LineageReport {
             kind: LineageKind::Forked,
-            head_ids: heads.clone(),
             lca_id: find_lca(nodes, h1, h2),
+            head_ids: heads,
         },
     }
 }
 
-fn is_terminal_task(status: TaskStatus) -> bool {
-    matches!(status, TaskStatus::Completed | TaskStatus::Failed)
+fn is_terminal_task(s: TaskStatus) -> bool {
+    matches!(s, TaskStatus::Completed | TaskStatus::Failed)
 }
 
 fn requeue_task(t: &TaskEntry, attempts: u64) -> TaskEntry {
     TaskEntry {
-        task_id: t.task_id.clone(),
-        queue: t.queue.clone(),
-        payload: t.payload.clone(),
         status: TaskStatus::Pending,
         holder_did: None,
         fencing_token: 0,
         lease_expires_at_tick: 0,
         attempts,
         result: String::new(),
+        ..t.clone()
     }
 }
 
 fn kv_conflict_both(k: &str, ea: &KvEntry, eb: &KvEntry) -> (Option<KvEntry>, Option<KvConflict>) {
-    let chosen_val = if eb.version > ea.version {
-        eb.value.clone()
-    } else {
-        ea.value.clone()
-    };
+    let chosen_val = if eb.version > ea.version { &eb.value } else { &ea.value };
     (
         Some(KvEntry {
             key: k.to_owned(),
-            value: chosen_val,
+            value: chosen_val.clone(),
             version: ea.version.max(eb.version).saturating_add(1),
         }),
         Some(KvConflict {
@@ -186,18 +168,22 @@ fn kv_conflict_both(k: &str, ea: &KvEntry, eb: &KvEntry) -> (Option<KvEntry>, Op
 }
 
 fn kv_conflict_one(k: &str, e: &KvEntry, from_a: bool) -> (Option<KvEntry>, Option<KvConflict>) {
+    let (va, vera, vb, verb) = if from_a {
+        (e.value.clone(), e.version, String::new(), 0)
+    } else {
+        (String::new(), 0, e.value.clone(), e.version)
+    };
     (
         Some(KvEntry {
-            key: e.key.clone(),
-            value: e.value.clone(),
             version: e.version.saturating_add(1),
+            ..e.clone()
         }),
         Some(KvConflict {
             key: k.to_owned(),
-            value_a: if from_a { e.value.clone() } else { String::new() },
-            version_a: if from_a { e.version } else { 0 },
-            value_b: if from_a { String::new() } else { e.value.clone() },
-            version_b: if from_a { 0 } else { e.version },
+            value_a: va,
+            version_a: vera,
+            value_b: vb,
+            version_b: verb,
         }),
     )
 }
@@ -208,9 +194,7 @@ fn reconcile_kv_key(
     b_kv: &BTreeMap<&str, &KvEntry>,
     k: &str,
 ) -> (Option<KvEntry>, Option<KvConflict>) {
-    let o_l = lca_kv.get(k).copied();
-    let o_a = a_kv.get(k).copied();
-    let o_b = b_kv.get(k).copied();
+    let (o_l, o_a, o_b) = (lca_kv.get(k).copied(), a_kv.get(k).copied(), b_kv.get(k).copied());
     if o_a == o_b {
         return (o_a.cloned(), None);
     }
@@ -221,27 +205,25 @@ fn reconcile_kv_key(
         if o_b == o_l {
             return (o_a.cloned(), None);
         }
-        match (o_a, o_b) {
+        return match (o_a, o_b) {
             (Some(ea), Some(eb)) => kv_conflict_both(k, ea, eb),
             (Some(ea), None) => kv_conflict_one(k, ea, true),
             (None, Some(eb)) => kv_conflict_one(k, eb, false),
             (None, None) => (None, None),
-        }
-    } else {
-        match (o_a, o_b) {
-            (Some(ea), None) => (Some(ea.clone()), None),
-            (None, Some(eb)) => (Some(eb.clone()), None),
-            (Some(ea), Some(eb)) if ea.value == eb.value => (
-                Some(KvEntry {
-                    key: k.to_owned(),
-                    value: ea.value.clone(),
-                    version: ea.version.max(eb.version),
-                }),
-                None,
-            ),
-            (Some(ea), Some(eb)) => kv_conflict_both(k, ea, eb),
-            (None, None) => (None, None),
-        }
+        };
+    }
+    match (o_a, o_b) {
+        (Some(e), None) | (None, Some(e)) => (Some(e.clone()), None),
+        (Some(ea), Some(eb)) if ea.value == eb.value => (
+            Some(KvEntry {
+                key: k.to_owned(),
+                value: ea.value.clone(),
+                version: ea.version.max(eb.version),
+            }),
+            None,
+        ),
+        (Some(ea), Some(eb)) => kv_conflict_both(k, ea, eb),
+        (None, None) => (None, None),
     }
 }
 
@@ -251,62 +233,35 @@ fn reconcile_task_pair(
 ) -> (Option<TaskEntry>, Option<TaskConflict>) {
     match (o_a, o_b) {
         (None, None) => (None, None),
-        (Some(ta), None) => {
-            if is_terminal_task(ta.status) {
-                (Some(ta.clone()), None)
-            } else {
-                (Some(requeue_task(ta, ta.attempts)), None)
-            }
-        }
-        (None, Some(tb)) => {
-            if is_terminal_task(tb.status) {
-                (Some(tb.clone()), None)
-            } else {
-                (Some(requeue_task(tb, tb.attempts)), None)
-            }
+        (Some(t), None) | (None, Some(t)) => {
+            let out = if is_terminal_task(t.status) { t.clone() } else { requeue_task(t, t.attempts) };
+            (Some(out), None)
         }
         (Some(ta), Some(tb)) => {
             let max_att = ta.attempts.max(tb.attempts);
             match (is_terminal_task(ta.status), is_terminal_task(tb.status)) {
                 (true, true) => {
-                    let mut merged = ta.clone();
-                    merged.attempts = max_att;
-                    if ta.status == tb.status && ta.result == tb.result {
-                        (Some(merged), None)
-                    } else {
-                        (
-                            Some(merged),
-                            Some(TaskConflict {
-                                task_id: ta.task_id.clone(),
-                                status_a: ta.status,
-                                result_a: ta.result.clone(),
-                                status_b: tb.status,
-                                result_b: tb.result.clone(),
-                            }),
-                        )
-                    }
+                    let merged = TaskEntry { attempts: max_att, ..ta.clone() };
+                    let conflict = (ta.status != tb.status || ta.result != tb.result).then(|| {
+                        TaskConflict {
+                            task_id: ta.task_id.clone(),
+                            status_a: ta.status,
+                            result_a: ta.result.clone(),
+                            status_b: tb.status,
+                            result_b: tb.result.clone(),
+                        }
+                    });
+                    (Some(merged), conflict)
                 }
-                (true, false) => {
-                    let mut merged = ta.clone();
-                    merged.attempts = max_att;
-                    (Some(merged), None)
-                }
-                (false, true) => {
-                    let mut merged = tb.clone();
-                    merged.attempts = max_att;
-                    (Some(merged), None)
-                }
+                (true, false) => (Some(TaskEntry { attempts: max_att, ..ta.clone() }), None),
+                (false, true) => (Some(TaskEntry { attempts: max_att, ..tb.clone() }), None),
                 (false, false) => (Some(requeue_task(ta, max_att)), None),
             }
         }
     }
 }
 
-/// Deterministically merge two forked recovery branches (with optional lowest
-/// common ancestor `lca`), strictly raising the fencing token floor above both
-/// branches, invalidating all pre-fork exclusive leases, requeuing active
-/// claims, preserving every task from both sides, and surfacing true
-/// divergences explicitly.
+/// Lean owner: `DefraRaft.Recovery.reconcileForkedState`.
 pub fn reconcile_forked_state(
     lca: Option<&CoordState>,
     branch_a: &CoordState,
@@ -318,10 +273,9 @@ pub fn reconcile_forked_state(
     let a_kv: BTreeMap<&str, &KvEntry> = branch_a.kv.iter().map(|e| (e.key.as_str(), e)).collect();
     let b_kv: BTreeMap<&str, &KvEntry> = branch_b.kv.iter().map(|e| (e.key.as_str(), e)).collect();
 
-    let all_keys: BTreeSet<&str> = a_kv.keys().chain(b_kv.keys()).copied().collect();
     let mut merged_kv = Vec::new();
     let mut kv_conflicts = Vec::new();
-    for k in all_keys {
+    for k in a_kv.keys().chain(b_kv.keys()).copied().collect::<BTreeSet<_>>() {
         let (entry, conflict) = reconcile_kv_key(&lca_kv, &a_kv, &b_kv, k);
         if let Some(e) = entry {
             merged_kv.push(e);
@@ -331,20 +285,14 @@ pub fn reconcile_forked_state(
         }
     }
 
-    let a_tasks: BTreeMap<&str, &TaskEntry> = branch_a
-        .tasks
-        .iter()
-        .map(|t| (t.task_id.as_str(), t))
-        .collect();
-    let b_tasks: BTreeMap<&str, &TaskEntry> = branch_b
-        .tasks
-        .iter()
-        .map(|t| (t.task_id.as_str(), t))
-        .collect();
-    let all_tids: BTreeSet<&str> = a_tasks.keys().chain(b_tasks.keys()).copied().collect();
+    let a_tasks: BTreeMap<&str, &TaskEntry> =
+        branch_a.tasks.iter().map(|t| (t.task_id.as_str(), t)).collect();
+    let b_tasks: BTreeMap<&str, &TaskEntry> =
+        branch_b.tasks.iter().map(|t| (t.task_id.as_str(), t)).collect();
+
     let mut merged_tasks = Vec::new();
     let mut task_conflicts = Vec::new();
-    for tid in all_tids {
+    for tid in a_tasks.keys().chain(b_tasks.keys()).copied().collect::<BTreeSet<_>>() {
         let (task, conflict) = reconcile_task_pair(a_tasks.get(tid).copied(), b_tasks.get(tid).copied());
         if let Some(t) = task {
             merged_tasks.push(t);
@@ -354,23 +302,19 @@ pub fn reconcile_forked_state(
         }
     }
 
-    let invalidated_lease_names: BTreeSet<&str> = branch_a
+    let invalidated_lease_count = branch_a
         .leases
         .iter()
         .chain(branch_b.leases.iter())
         .map(|l| l.name.as_str())
-        .collect();
+        .collect::<BTreeSet<_>>()
+        .len();
 
-    let chosen_tuning = if branch_a.tuning == branch_b.tuning {
-        &branch_a.tuning
-    } else if let Some(l) = lca {
-        if branch_a.tuning == l.tuning {
+    let chosen_tuning = match lca {
+        Some(l) if branch_a.tuning != branch_b.tuning && branch_a.tuning == l.tuning => {
             &branch_b.tuning
-        } else {
-            &branch_a.tuning
         }
-    } else {
-        &branch_a.tuning
+        _ => &branch_a.tuning,
     };
     let tuning = if validate_group_tuning(chosen_tuning) {
         chosen_tuning.clone()
@@ -398,6 +342,6 @@ pub fn reconcile_forked_state(
         merged,
         kv_conflicts,
         task_conflicts,
-        invalidated_lease_count: invalidated_lease_names.len(),
+        invalidated_lease_count,
     }
 }

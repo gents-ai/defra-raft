@@ -57,18 +57,14 @@ impl Module {
                 )
                 .unwrap();
             }
-            let raw = if KEYWORDS.contains(&field_name) {
-                "r#"
-            } else {
-                ""
-            };
+            let raw = if KEYWORDS.contains(&field_name) { "r#" } else { "" };
             writeln!(body, "        pub {raw}{field_name}: {field_type},").unwrap();
         }
         used.sort();
         if optional && !used.is_empty() {
             let bounds: Vec<String> = used
                 .iter()
-                .map(|parameter| format!("{parameter}: serde::Deserialize<'de>"))
+                .map(|p| format!("{p}: serde::Deserialize<'de>"))
                 .collect();
             self.bounds.insert(name.to_owned(), bounds.join(", "));
         }
@@ -104,16 +100,6 @@ fn main() {
             .expect("family schema JSON");
 
     let mut out = String::new();
-    for key in schema["vocabularies"].keys() {
-        writeln!(
-            out,
-            "pub mod {key} {{\n    \
-             pub fn replay<T>(all: &[T])\n    where\n        \
-             T: serde::Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug,\n    {{\n        \
-             crate::family::replay_vocabulary({key:?}, all)\n    }}\n}}"
-        )
-        .unwrap();
-    }
     for (key, family) in &schema["functions"] {
         let mut module = Module::default();
         let mut enums = Vec::new();
@@ -129,22 +115,15 @@ fn main() {
                 module
                     .bounds
                     .get(name)
-                    .map_or(String::new(), |bounds| format!(
-                        ", bound(deserialize = \"{bounds}\")"
-                    )),
+                    .map_or(String::new(), |b| format!(", bound(deserialize = \"{b}\")")),
                 generic(name, parameters)
             )
             .unwrap();
         }
         writeln!(
             out,
-            "    pub type {} = Vec<crate::family::Case<{input}, {output}>>;",
-            generic("Cases", &enums)
-        )
-        .unwrap();
-        writeln!(
-            out,
-            "    pub fn replay<{parameters}>(run: impl Fn(&{input}) -> {output})\n    where\n        \
+            "    pub type {cases} = Vec<crate::family::Case<{input}, {output}>>;\n    \
+             pub fn replay<{parameters}>(run: impl Fn(&{input}) -> {output})\n    where\n        \
              {input}: serde::de::DeserializeOwned,\n        {output}: serde::Serialize,\n    {{\n        \
              crate::family::replay({key:?}, run)\n    }}\n    \
              #[must_use = \"conformance cases must be iterated and verified with `.check(...)`\"]\n    \

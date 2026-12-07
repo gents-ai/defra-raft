@@ -1,21 +1,19 @@
 use std::fs;
 use std::path::PathBuf;
 
-use defra_raft_conformance::family::render_family_schema;
-use defra_raft_conformance::load_raw_snapshot_json;
-use defra_raft_conformance::tla::{generated_dir, render_modules_from_snapshot, tla_dir, write_modules};
+use defra_raft_conformance::family::live_schema_text;
+use defra_raft_conformance::lean_contract_snapshot;
+use defra_raft_conformance::tla::{generated_dir, render_modules, tla_dir, write_modules};
 
 fn main() {
-    let snapshot = load_raw_snapshot_json().expect("load Lean contract snapshot");
-    let schema = render_family_schema(&snapshot).expect("render family schema");
+    let snapshot = lean_contract_snapshot();
     let schema_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("families.schema.json");
-    fs::write(&schema_path, schema).expect("write families.schema.json");
+    fs::write(&schema_path, live_schema_text()).expect("write families.schema.json");
     println!("wrote {}", schema_path.display());
 
     let tla_path = tla_dir();
     if tla_path.exists() {
-        let modules = render_modules_from_snapshot(&snapshot, &tla_path)
-            .expect("render TLA+ LeanDecision modules");
+        let modules = render_modules(snapshot, &tla_path).expect("render TLA+ LeanDecision modules");
         let gen_dir = generated_dir();
         write_modules(&gen_dir, &modules).expect("write TLA+ LeanDecision modules");
         println!(

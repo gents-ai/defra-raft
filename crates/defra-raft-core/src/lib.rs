@@ -15,10 +15,11 @@ pub use decisions::{
 };
 pub use log::{cmp_nat, compare_log, compute_commit_index, is_quorum, ConfState, LogEntry, LogState};
 pub use node::{
-    sha256_hex, EntryPayload, HardState, ProposeError, RaftAction, RaftConfig, RaftEntry,
-    RaftMessage, RaftNode, SnapshotData, SnapshotMeta, DEFAULT_MAX_APPEND_BYTES,
-    DEFAULT_MAX_ENTRIES_PER_APPEND, DEFAULT_SNAPSHOT_CHUNK_BYTES, MAX_COMMAND_BYTES,
-    MAX_SNAPSHOT_CHUNK_BYTES, MAX_SNAPSHOT_REASSEMBLY_BYTES,
+    sha256_hex, AppendReq, AppendResp, EntryPayload, HardState, InstallSnapReq, InstallSnapResp,
+    ProposeError, RaftAction, RaftConfig, RaftEntry, RaftMessage, RaftNode, SnapshotData,
+    SnapshotMeta, VoteReq, VoteResp, DEFAULT_MAX_APPEND_BYTES, DEFAULT_MAX_ENTRIES_PER_APPEND,
+    DEFAULT_SNAPSHOT_CHUNK_BYTES, MAX_COMMAND_BYTES, MAX_SNAPSHOT_CHUNK_BYTES,
+    MAX_SNAPSHOT_REASSEMBLY_BYTES,
 };
 pub use recovery::{
     ancestors, dag_head_ids, find_lca, inspect_checkpoints, reconcile_forked_state, CheckpointNode,

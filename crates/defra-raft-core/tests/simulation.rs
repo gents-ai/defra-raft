@@ -371,7 +371,10 @@ fn rolling_did_migration_with_snapshot_install_zero_data_loss() {
 
 #[test]
 fn chunked_snapshot_checksum_rejection_and_batched_append_entries() {
-    use defra_raft_core::{sha256_hex, ProposeError, RaftConfig, SnapshotMeta, MAX_COMMAND_BYTES};
+    use defra_raft_core::{
+        sha256_hex, InstallSnapReq, InstallSnapResp, ProposeError, RaftConfig, SnapshotMeta,
+        MAX_COMMAND_BYTES,
+    };
 
     let conf = ConfState {
         voters: vec!["did:key:A".into(), "did:key:B".into()],
@@ -431,9 +434,9 @@ fn chunked_snapshot_checksum_rejection_and_batched_append_entries() {
     for _ in 0..6 {
         for act in a.tick() {
             if let RaftAction::Send { to_did, msg } = act {
-                if let RaftMessage::AppendEntriesReq { ref entries, .. } = msg {
-                    assert!(entries.len() <= 2, "must respect max_entries_per_append=2");
-                    if entries.len() == 2 {
+                if let RaftMessage::AppendEntriesReq(ref req) = msg {
+                    assert!(req.entries.len() <= 2, "must respect max_entries_per_append=2");
+                    if req.entries.len() == 2 {
                         saw_batched_append = true;
                     }
                 }
@@ -455,7 +458,7 @@ fn chunked_snapshot_checksum_rejection_and_batched_append_entries() {
     let mut c = RaftNode::new(cfg_c, HardState::default(), None, vec![], ConfState::default());
 
     // Corrupted final chunk (bad SHA-256) MUST be rejected without installing!
-    let bad_acts = c.step_message(RaftMessage::InstallSnapshotReq {
+    let bad_acts = c.step_message(RaftMessage::InstallSnapshotReq(InstallSnapReq {
         term: a.current_term(),
         leader_did: "did:key:A".into(),
         meta: SnapshotMeta {
@@ -468,7 +471,7 @@ fn chunked_snapshot_checksum_rejection_and_batched_append_entries() {
         sha256: "0000000000000000000000000000000000000000000000000000000000000000".into(),
         data: snap_payload.clone(),
         done: true,
-    });
+    }));
     assert!(
         !bad_acts
             .iter()
@@ -479,11 +482,11 @@ fn chunked_snapshot_checksum_rejection_and_batched_append_entries() {
     assert!(bad_acts.iter().any(|x| matches!(
         x,
         RaftAction::Send {
-            msg: RaftMessage::InstallSnapshotResp {
+            msg: RaftMessage::InstallSnapshotResp(InstallSnapResp {
                 rejected: true,
                 done: false,
                 ..
-            },
+            }),
             ..
         }
     )));
@@ -509,7 +512,7 @@ fn chunked_snapshot_checksum_rejection_and_batched_append_entries() {
         while let Some((to, msg)) = queue.pop_front() {
             guard += 1;
             assert!(guard < 5000);
-            if matches!(msg, RaftMessage::InstallSnapshotReq { .. }) && to == "did:key:C" {
+            if matches!(msg, RaftMessage::InstallSnapshotReq(_)) && to == "did:key:C" {
                 snap_chunks_seen += 1;
             }
             let acts = match to.as_str() {

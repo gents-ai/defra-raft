@@ -1,14 +1,14 @@
+use std::cmp::Ordering;
+
 use serde::{Deserialize, Serialize};
 
 use crate::decisions::{may_advance_commit, ConfChangeAction, LogOrder, MemberKind, Ord};
 
 pub fn cmp_nat(a: u64, b: u64) -> Ord {
-    if a < b {
-        Ord::Lt
-    } else if a == b {
-        Ord::Eq
-    } else {
-        Ord::Gt
+    match a.cmp(&b) {
+        Ordering::Less => Ord::Lt,
+        Ordering::Equal => Ord::Eq,
+        Ordering::Greater => Ord::Gt,
     }
 }
 
@@ -17,16 +17,10 @@ pub fn is_quorum(votes: usize, total: usize) -> bool {
 }
 
 pub fn compare_log(cand_term: u64, cand_idx: u64, voter_term: u64, voter_idx: u64) -> LogOrder {
-    if cand_term < voter_term {
-        LogOrder::Behind
-    } else if cand_term > voter_term {
-        LogOrder::Ahead
-    } else if cand_idx < voter_idx {
-        LogOrder::Behind
-    } else if cand_idx == voter_idx {
-        LogOrder::Equal
-    } else {
-        LogOrder::Ahead
+    match (cand_term, cand_idx).cmp(&(voter_term, voter_idx)) {
+        Ordering::Less => LogOrder::Behind,
+        Ordering::Equal => LogOrder::Equal,
+        Ordering::Greater => LogOrder::Ahead,
     }
 }
 
@@ -45,16 +39,6 @@ pub struct LogState {
 }
 
 impl LogState {
-    pub fn last_index(&self) -> u64 {
-        self.entries
-            .last()
-            .map_or(self.snapshot_index, |e| e.index)
-    }
-
-    pub fn last_term(&self) -> u64 {
-        self.entries.last().map_or(self.snapshot_term, |e| e.term)
-    }
-
     pub fn term_at(&self, idx: u64) -> Option<u64> {
         if idx == 0 {
             Some(0)
@@ -81,10 +65,12 @@ impl LogState {
             if inc.index <= self.snapshot_index {
                 continue;
             }
-            if let Some(existing) = entries.iter().find(|e| e.index == inc.index) {
-                if existing.term == inc.term {
-                    continue;
-                }
+            if entries
+                .iter()
+                .find(|e| e.index == inc.index)
+                .is_some_and(|e| e.term == inc.term)
+            {
+                continue;
             }
             entries.retain(|e| e.index < inc.index);
             entries.extend_from_slice(&incoming[pos..]);
@@ -101,7 +87,7 @@ impl LogState {
         if snap_index <= self.snapshot_index {
             return self.clone();
         }
-        let retained = match self.term_at(snap_index) {
+        let entries = match self.term_at(snap_index) {
             Some(t) if t == snap_term => self
                 .entries
                 .iter()
@@ -113,7 +99,7 @@ impl LogState {
         Self {
             snapshot_index: snap_index,
             snapshot_term: snap_term,
-            entries: retained,
+            entries,
         }
     }
 }
@@ -130,15 +116,8 @@ pub fn compute_commit_index(
         if entry.index <= commit_index || entry.term != current_term {
             continue;
         }
-        let count = voter_match_indices
-            .iter()
-            .filter(|&&m| m >= entry.index)
-            .count();
-        if may_advance_commit(
-            entry.term == current_term,
-            is_quorum(count, total),
-            entry.index > best,
-        ) {
+        let count = voter_match_indices.iter().filter(|&&m| m >= entry.index).count();
+        if may_advance_commit(true, is_quorum(count, total), entry.index > best) {
             best = entry.index;
         }
     }
@@ -152,13 +131,6 @@ pub struct ConfState {
 }
 
 impl ConfState {
-    pub fn single_voter(did: impl Into<String>) -> Self {
-        Self {
-            voters: vec![did.into()],
-            learners: Vec::new(),
-        }
-    }
-
     pub fn with_voters(voters: Vec<String>) -> Self {
         let mut dedup = Vec::new();
         for did in voters {
@@ -187,40 +159,18 @@ impl ConfState {
     }
 
     pub fn all_peers(&self) -> impl Iterator<Item = &str> {
-        self.voters
-            .iter()
-            .chain(self.learners.iter())
-            .map(String::as_str)
+        self.voters.iter().chain(self.learners.iter()).map(String::as_str)
     }
 
     pub fn apply_change(&self, action: ConfChangeAction, did: &str) -> Self {
+        let mut next = self.clone();
         match action {
-            ConfChangeAction::AddLearner => {
-                if self.member_kind(did) == MemberKind::Absent {
-                    let mut learners = self.learners.clone();
-                    learners.push(did.to_owned());
-                    Self {
-                        voters: self.voters.clone(),
-                        learners,
-                    }
-                } else {
-                    self.clone()
-                }
+            ConfChangeAction::AddLearner if self.member_kind(did) == MemberKind::Absent => {
+                next.learners.push(did.to_owned());
             }
-            ConfChangeAction::PromoteVoter => {
-                if self.member_kind(did) == MemberKind::Learner {
-                    let mut voters = self.voters.clone();
-                    voters.push(did.to_owned());
-                    let learners = self
-                        .learners
-                        .iter()
-                        .filter(|l| l.as_str() != did)
-                        .cloned()
-                        .collect();
-                    Self { voters, learners }
-                } else {
-                    self.clone()
-                }
+            ConfChangeAction::PromoteVoter if self.member_kind(did) == MemberKind::Learner => {
+                next.voters.push(did.to_owned());
+                next.learners.retain(|l| l != did);
             }
             ConfChangeAction::RemoveMember => {
                 let remaining: Vec<String> = self
@@ -229,21 +179,13 @@ impl ConfState {
                     .filter(|v| v.as_str() != did)
                     .cloned()
                     .collect();
-                if remaining.is_empty() {
-                    self.clone()
-                } else {
-                    let learners = self
-                        .learners
-                        .iter()
-                        .filter(|l| l.as_str() != did)
-                        .cloned()
-                        .collect();
-                    Self {
-                        voters: remaining,
-                        learners,
-                    }
+                if !remaining.is_empty() {
+                    next.voters = remaining;
+                    next.learners.retain(|l| l != did);
                 }
             }
+            _ => {}
         }
+        next
     }
 }

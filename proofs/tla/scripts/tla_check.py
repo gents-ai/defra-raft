@@ -3,15 +3,7 @@
 
 Usage:
   tla_check.py check-headers
-  tla_check.py run (--all | --spec S | --config C) [--fresh]
-
-Config header (`MC*.cfg`):
-  \\* expect: holds | deadlock | violates <Name>[ initially]
-  \\* states: <N>            (optional, default 2)
-
-Spec header (`X.tla`, right after `---- MODULE X ----`):
-  \\* lean: none | <Lean.owner>[, <Lean.owner>]...
-  \\* crates: none | <crate>[, <crate>]...
+  tla_check.py run (--all | --spec S | --config C)
 """
 
 import argparse
@@ -30,9 +22,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 TLA = Path(__file__).resolve().parents[1]
-ROOT = TLA.parents[1]
 GENERATED = TLA / "generated"
-
 TLA_TOOLS = {
     "version": "1.7.4",
     "url": "https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar",
@@ -45,19 +35,18 @@ LEAN_NAME = r"[A-Za-z_][A-Za-z0-9_'?!]*(?:\.[A-Za-z_][A-Za-z0-9_'?!]*)+"
 CRATE = r"[a-z][a-z0-9_-]*"
 EXPECT = re.compile(rf"\\\* expect: (holds|deadlock|violates ({IDENT})( initially)?)")
 STATES = re.compile(r"\\\* states: ([1-9][0-9]*)")
-DEFAULT_FLOOR = 2
 MODULE = re.compile(rf"-{{4,}} MODULE ({IDENT}) -{{4,}}")
 LEAN = re.compile(rf"\\\* lean: (none|{LEAN_NAME}(?:, {LEAN_NAME})*)")
 CRATES = re.compile(rf"\\\* crates: (none|{CRATE}(?:, {CRATE})*)")
 MODULE_PREFIX = "LeanDecision_"
-
-CFG_KEYWORDS = (
-    "CONSTANT", "CONSTANTS", "INIT", "NEXT", "SPECIFICATION",
-    "INVARIANT", "INVARIANTS", "PROPERTY", "PROPERTIES",
-    "CHECK_DEADLOCK", "SYMMETRY", "VIEW", "CONSTRAINT", "CONSTRAINTS",
-    "ACTION_CONSTRAINT", "ACTION_CONSTRAINTS", "POSTCONDITION", "ALIAS",
-)
-
+CFG_KEYWORDS = {
+    "CONSTANT": "CONSTANTS", "CONSTANTS": "CONSTANTS", "INIT": "INIT", "NEXT": "NEXT",
+    "SPECIFICATION": "SPECIFICATION", "INVARIANT": "INVARIANT", "INVARIANTS": "INVARIANT",
+    "PROPERTY": "PROPERTY", "PROPERTIES": "PROPERTY", "CHECK_DEADLOCK": "CHECK_DEADLOCK",
+    "SYMMETRY": "SYMMETRY", "VIEW": "VIEW", "CONSTRAINT": "CONSTRAINT", "CONSTRAINTS": "CONSTRAINT",
+    "ACTION_CONSTRAINT": "ACTION_CONSTRAINT", "ACTION_CONSTRAINTS": "ACTION_CONSTRAINT",
+    "POSTCONDITION": "POSTCONDITION", "ALIAS": "ALIAS",
+}
 Expect = namedtuple("Expect", "verdict floor")
 
 
@@ -66,49 +55,35 @@ class HeaderError(Exception):
 
 
 def strip_comments(text: str) -> str:
-    text = re.sub(r"\(\*.*?\*\)", " ", text, flags=re.S)
-    return re.sub(r"\\\*[^\n]*", "", text)
+    return re.sub(r"\\\*[^\n]*", "", re.sub(r"\(\*.*?\*\)", " ", text, flags=re.S))
 
 
-def cfg_sections(text: str) -> dict:
-    canonical = {
-        "CONSTANT": "CONSTANTS",
-        "INVARIANTS": "INVARIANT",
-        "PROPERTIES": "PROPERTY",
-        "CONSTRAINTS": "CONSTRAINT",
-        "ACTION_CONSTRAINTS": "ACTION_CONSTRAINT",
-    }
+def cfg_sections(text: str) -> dict[str, list[str]]:
     sections, current = {}, None
-    for token in re.findall(r'"(?:\\.|[^"\\])*"|[^\s"]+', strip_comments(text)):
-        if token in CFG_KEYWORDS:
-            current = canonical.get(token, token)
+    for tok in re.findall(r'"(?:\\.|[^"\\])*"|[^\s"]+', strip_comments(text)):
+        if tok in CFG_KEYWORDS:
+            current = CFG_KEYWORDS[tok]
             sections.setdefault(current, [])
         elif current is not None:
-            sections[current].append(token)
+            sections[current].append(tok)
     return sections
 
 
 def expectation(cfg: Path) -> Expect:
-    lines = cfg.read_text().splitlines()
+    raw = cfg.read_text()
+    lines = raw.splitlines()
     match = EXPECT.fullmatch(lines[0]) if lines else None
     if not match:
-        raise HeaderError(
-            f"{cfg.name}: first line must be "
-            "`\\* expect: holds|deadlock|violates <Name>[ initially]`"
-        )
-    floor = DEFAULT_FLOOR
+        raise HeaderError(f"{cfg.name}: first line must be `\\* expect: holds|deadlock|violates <Name>[ initially]`")
+    floor = 2
     if len(lines) > 1 and lines[1].startswith("\\* states:"):
         states = STATES.fullmatch(lines[1])
         if not states:
             raise HeaderError(f"{cfg.name}: second line must be `\\* states: <N>`")
         floor = int(states.group(1))
-    sections = cfg_sections(cfg.read_text())
-    if match.group(2):
-        checked = sections.get("INVARIANT", []) + sections.get("PROPERTY", [])
-        if match.group(2) not in checked:
-            raise HeaderError(
-                f"{cfg.name}: expects {match.group(2)} violated but does not check it"
-            )
+    sections = cfg_sections(raw)
+    if match.group(2) and match.group(2) not in (sections.get("INVARIANT", []) + sections.get("PROPERTY", [])):
+        raise HeaderError(f"{cfg.name}: expects {match.group(2)} violated but does not check it")
     if match.group(1) == "deadlock" and sections.get("CHECK_DEADLOCK") == ["FALSE"]:
         raise HeaderError(f"{cfg.name}: expects deadlock but sets CHECK_DEADLOCK FALSE")
     return Expect(match.group(1), floor)
@@ -116,18 +91,16 @@ def expectation(cfg: Path) -> Expect:
 
 def extends(module_file: Path) -> list[str]:
     text = strip_comments(module_file.read_text())
-    names = []
-    for match in re.finditer(rf"\bEXTENDS\s+({IDENT}(?:\s*,\s*{IDENT})*)", text):
-        names += re.findall(IDENT, match.group(1))
+    names = [n for m in re.finditer(rf"\bEXTENDS\s+({IDENT}(?:\s*,\s*{IDENT})*)", text) for n in re.findall(IDENT, m.group(1))]
     return names + re.findall(rf"\bINSTANCE\s+({IDENT})", text)
 
 
-def specs(tla: Path = TLA) -> dict[str, Path]:
-    return {p.stem: p for p in sorted(tla.glob("*.tla")) if not p.stem.startswith("MC")}
+def specs() -> dict[str, Path]:
+    return {p.stem: p for p in sorted(TLA.glob("*.tla")) if not p.stem.startswith("MC")}
 
 
-def configs(tla: Path = TLA) -> list[Path]:
-    return sorted(tla.glob("*.cfg"))
+def configs() -> list[Path]:
+    return sorted(TLA.glob("*.cfg"))
 
 
 def spec_of(cfg: Path, known: dict[str, Path]) -> str:
@@ -142,19 +115,16 @@ def spec_of(cfg: Path, known: dict[str, Path]) -> str:
     return named[0]
 
 
-def spec_header(spec: Path) -> tuple[list[str], list[str]]:
+def spec_lean_owners(spec: Path) -> list[str]:
     lines = spec.read_text().splitlines()
     if len(lines) < 3 or not MODULE.fullmatch(lines[0]):
         raise HeaderError(f"{spec.name}: must start with MODULE line, then lean and crates lines")
     lean = LEAN.fullmatch(lines[1])
-    crates = CRATES.fullmatch(lines[2])
     if not lean:
         raise HeaderError(f"{spec.name}: line 2 must be `\\* lean: none` or `\\* lean: <Owner>, ...`")
-    if not crates:
+    if not CRATES.fullmatch(lines[2]):
         raise HeaderError(f"{spec.name}: line 3 must be `\\* crates: none` or `\\* crates: <crate>, ...`")
-    lean_list = [] if lean.group(1) == "none" else lean.group(1).split(", ")
-    crate_list = [] if crates.group(1) == "none" else crates.group(1).split(", ")
-    return lean_list, crate_list
+    return [] if lean.group(1) == "none" else lean.group(1).split(", ")
 
 
 def generated_module(owner: str) -> str:
@@ -162,27 +132,21 @@ def generated_module(owner: str) -> str:
 
 
 def find_java() -> str:
-    candidates = []
-    if env_java := os.environ.get("JAVA"):
-        candidates.append(env_java)
-    if java_home := os.environ.get("JAVA_HOME"):
-        candidates.append(str(Path(java_home) / "bin/java"))
-    # Prefer cached Temurin or Homebrew JDK over macOS /usr/bin/java stub
     home = Path.home()
-    for p in sorted((home / ".cache/gents-tla").glob("jdk-*/Contents/Home/bin/java")):
-        candidates.append(str(p))
-    for p in sorted((home / ".cache/gents-tla").glob("jdk-*/bin/java")):
-        candidates.append(str(p))
-    candidates.extend([
+    candidates = [
+        os.environ.get("JAVA"),
+        str(Path(jh) / "bin/java") if (jh := os.environ.get("JAVA_HOME")) else None,
+        *[str(p) for p in sorted((home / ".cache/gents-tla").glob("jdk-*/Contents/Home/bin/java"))],
+        *[str(p) for p in sorted((home / ".cache/gents-tla").glob("jdk-*/bin/java"))],
         "/opt/homebrew/opt/openjdk@17/bin/java",
         "/opt/homebrew/opt/openjdk/bin/java",
         "/opt/homebrew/opt/java/bin/java",
         "/usr/local/opt/openjdk@17/bin/java",
         "/usr/local/opt/java/bin/java",
-    ])
-    which_java = shutil.which("java")
-    if which_java and not (platform.system() == "Darwin" and which_java == "/usr/bin/java"):
-        candidates.append(which_java)
+    ]
+    w = shutil.which("java")
+    if w and not (platform.system() == "Darwin" and w == "/usr/bin/java"):
+        candidates.append(w)
     for cand in candidates:
         if cand and Path(cand).is_file() and os.access(cand, os.X_OK):
             return cand
@@ -198,37 +162,33 @@ def sha256_file(path: Path) -> str:
 
 
 def ensure_tla2tools() -> Path:
-    home = Path.home()
-    for existing in [
-        home / f".cache/defra-raft-tla/tla2tools-{TLA_TOOLS['version']}.jar",
-        home / f".cache/gents-tla/tla2tools-{TLA_TOOLS['version']}.jar",
-    ]:
-        if existing.is_file() and sha256_file(existing) == TLA_TOOLS["sha256"]:
-            return existing
-    dest = home / f".cache/defra-raft-tla/tla2tools-{TLA_TOOLS['version']}.jar"
+    ver, digest = TLA_TOOLS["version"], TLA_TOOLS["sha256"]
+    for sub in ("defra-raft-tla", "gents-tla"):
+        p = Path.home() / f".cache/{sub}/tla2tools-{ver}.jar"
+        if p.is_file() and sha256_file(p) == digest:
+            return p
+    dest = Path.home() / f".cache/defra-raft-tla/tla2tools-{ver}.jar"
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_suffix(".tmp")
     urllib.request.urlretrieve(TLA_TOOLS["url"], tmp)
-    digest = sha256_file(tmp)
-    if digest != TLA_TOOLS["sha256"]:
+    if sha256_file(tmp) != digest:
         tmp.unlink(missing_ok=True)
-        raise RuntimeError(f"tla2tools SHA-256 mismatch: got {digest}")
+        raise RuntimeError("tla2tools SHA-256 mismatch")
     tmp.replace(dest)
     return dest
 
 
 def parse_tlc_output(output: str) -> tuple[str, int]:
-    distinct = 0
-    for m in re.finditer(r"(\d+)\s+distinct states found", output):
-        distinct = int(m.group(1))
-    if m := re.search(r"Error:\s+Invariant\s+(\w+)\s+is violated by the initial state", output):
-        return f"violates {m.group(1)} initially", distinct
-    if m := re.search(r"Error:\s+Invariant\s+(\w+)\s+is violated", output):
-        return f"violates {m.group(1)}", distinct
-    if m := re.search(r"Error:\s+Temporal properties were violated", output):
+    distinct = int(([0] + [int(m.group(1)) for m in re.finditer(r"(\d+)\s+distinct states found", output)])[-1])
+    for pattern, fmt in (
+        (r"Error:\s+Invariant\s+(\w+)\s+is violated by the initial state", "violates {} initially"),
+        (r"Error:\s+Invariant\s+(\w+)\s+is violated", "violates {}"),
+        (r"Error:\s+Action property\s+(\w+)\s+is violated", "violates {}"),
+    ):
+        if m := re.search(pattern, output):
+            return fmt.format(m.group(1)), distinct
+    if re.search(r"Error:\s+Temporal properties were violated", output):
         return "violates Temporal", distinct
-    if m := re.search(r"Error:\s+Action property\s+(\w+)\s+is violated", output):
-        return f"violates {m.group(1)}", distinct
     if "Error: Deadlock reached." in output:
         return "deadlock", distinct
     if "Model checking completed. No error has been found." in output:
@@ -239,25 +199,11 @@ def parse_tlc_output(output: str) -> tuple[str, int]:
 def run_one(cfg: Path, java: str, jar: Path) -> tuple[str, bool, str, float]:
     t0 = time.monotonic()
     exp = expectation(cfg)
-    module = cfg.with_suffix(".tla")
     with tempfile.TemporaryDirectory(prefix="tlc-") as tmp:
         cmd = [
-            java,
-            *JVM_OPTIONS,
-            f"-Djava.io.tmpdir={tmp}",
-            f"-DTLA-Library={GENERATED}",
-            "-cp",
-            str(jar),
-            "tlc2.TLC",
-            "-workers",
-            "4",
-            "-fp",
-            "0",
-            "-metadir",
-            tmp,
-            "-config",
-            str(cfg),
-            str(module),
+            java, *JVM_OPTIONS, f"-Djava.io.tmpdir={tmp}", f"-DTLA-Library={GENERATED}",
+            "-cp", str(jar), "tlc2.TLC", "-workers", "4", "-fp", "0",
+            "-metadir", tmp, "-config", str(cfg), str(cfg.with_suffix(".tla")),
         ]
         proc = subprocess.run(cmd, cwd=TLA, capture_output=True, text=True)
         out = proc.stdout + "\n" + proc.stderr
@@ -267,19 +213,16 @@ def run_one(cfg: Path, java: str, jar: Path) -> tuple[str, bool, str, float]:
     ok = rc_ok and verdict == exp.verdict and states >= exp.floor
     detail = f"got={verdict} expected={exp.verdict} states={states} (floor={exp.floor}) rc={proc.returncode}"
     if not ok:
-        tail = "\n".join(out.splitlines()[-35:])
-        detail = f"{detail}\n--- TLC tail ---\n{tail}"
+        detail = f"{detail}\n--- TLC tail ---\n" + "\n".join(out.splitlines()[-35:])
     return cfg.name, ok, detail, elapsed
 
 
 def cmd_check_headers() -> int:
-    known = specs()
-    errors = []
-    for name, path in known.items():
+    known, errors = specs(), []
+    for path in known.values():
         try:
-            lean_owners, _ = spec_header(path)
             imps = extends(path)
-            for owner in lean_owners:
+            for owner in spec_lean_owners(path):
                 gm = generated_module(owner)
                 if gm not in imps:
                     errors.append(f"{path.name}: names `{owner}` but does not EXTENDS `{gm}`")
@@ -303,34 +246,26 @@ def cmd_check_headers() -> int:
 
 def cmd_run(args) -> int:
     known = specs()
-    selected = []
     if args.all:
         selected = configs()
     elif args.config:
+        selected = []
         for name in args.config:
             p = TLA / (name if name.endswith(".cfg") else f"{name}.cfg")
             if not p.exists():
                 print(f"ERROR: config not found: {p}", file=sys.stderr)
                 return 1
             selected.append(p)
-    elif args.spec:
-        for cfg in configs():
-            if spec_of(cfg, known) in args.spec:
-                selected.append(cfg)
+    else:
+        selected = [cfg for cfg in configs() if spec_of(cfg, known) in args.spec]
     if not selected:
         print("No TLA+ configs selected.", file=sys.stderr)
         return 1
-
-    java = find_java()
-    jar = ensure_tla2tools()
-    failures = 0
-    max_workers = min(len(selected), os.cpu_count() or 4)
-    with ThreadPoolExecutor(max_workers=max_workers) as pool:
-        futs = [pool.submit(run_one, cfg, java, jar) for cfg in selected]
-        for fut in as_completed(futs):
+    java, jar, failures = find_java(), ensure_tla2tools(), 0
+    with ThreadPoolExecutor(max_workers=min(len(selected), os.cpu_count() or 4)) as pool:
+        for fut in as_completed([pool.submit(run_one, cfg, java, jar) for cfg in selected]):
             name, ok, detail, elapsed = fut.result()
-            status = "PASS" if ok else "FAIL"
-            print(f"[{status}] {name:42s} ({elapsed:5.2f}s) {detail.splitlines()[0]}")
+            print(f"[{'PASS' if ok else 'FAIL'}] {name:42s} ({elapsed:5.2f}s) {detail.splitlines()[0]}")
             if not ok:
                 failures += 1
                 print(detail, file=sys.stderr)
@@ -345,11 +280,8 @@ def main() -> int:
     run_p.add_argument("--all", action="store_true")
     run_p.add_argument("--spec", action="append", default=[])
     run_p.add_argument("--config", action="append", default=[])
-    run_p.add_argument("--fresh", action="store_true")
     args = parser.parse_args()
-    if args.cmd == "check-headers":
-        return cmd_check_headers()
-    return cmd_run(args)
+    return cmd_check_headers() if args.cmd == "check-headers" else cmd_run(args)
 
 
 if __name__ == "__main__":

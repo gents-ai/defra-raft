@@ -3,19 +3,8 @@
 
 Runs ONE persistent session at http://127.0.0.1:8787 (3 real OS processes
 `n0`, `n1`, `n2` + isolated Gents home `/tmp/defra-raft-sandbox/gents-home`)
-where you can:
-  1. Watch the live Gents agent bootstrap the 3-node Raft cluster itself
-     (`cluster peers` -> `cluster create`), drive first-class Coordination SM
-     primitives (KV/CAS, Fenced Locks, Amygdala Task Queue), survive a REAL
-     quorum-loss dual force-recovery split, diagnose the exact DAG fork & LCA,
-     reconcile both branches into a converging merge checkpoint (`LINEAR`),
-     prove zombie token rejection, and rejoin all 3 nodes back into one hull.
-  2. Scrub back and forth across every timeline chapter & inspect any node,
-     command (5-layer trace), checkpoint (parsed state + conflict diff),
-     lock/task history, or zombie rejection in a click-to-inspect drawer.
-  3. Immediately keep prompting the SAME live cluster in the browser OR from
-     your terminal (`gents --home /tmp/defra-raft-sandbox/gents-home`) plus
-     run direct chaos controls (kill/revive any node, dual-fork, reconcile).
+supporting live agent-driven bootstrap, coordination primitives, real quorum-loss
+dual-fork + DAG reconciliation, zombie fencing, timeline scrubbing, and live chat.
 """
 
 from __future__ import annotations
@@ -25,7 +14,6 @@ import json
 import os
 import queue
 import shutil
-import socket
 import subprocess
 import sys
 import threading
@@ -43,6 +31,7 @@ DEFAULT_SANDBOX_DIR = Path("/tmp/defra-raft-sandbox")
 sys.path.insert(0, str(SCRIPT_DIR))
 import run_gents_live_eval as live_eval  # noqa: E402
 
+GID = live_eval.GROUP_ID
 
 LEAN_OWNER_FOR_OP = {
     "cluster_create": "DefraRaft.Core.Raft (ConfState bootstrap)",
@@ -64,12 +53,8 @@ LEAN_OWNER_FOR_OP = {
 }
 
 
-parse_parent_ids = live_eval.parse_parent_ids
-
-
 class EventBus:
-    """Append-only session event log + SSE pub/sub broadcaster + live JSONL disk mirror
-    (`/tmp/defra-raft-sandbox/events.jsonl`) so operators can independently `tail -f`."""
+    """Append-only session event log + SSE pub/sub broadcaster + live JSONL disk mirror."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -99,12 +84,7 @@ class EventBus:
     def emit(self, kind: str, data: dict) -> dict:
         with self._lock:
             self._seq += 1
-            ev = {
-                "seq": self._seq,
-                "ts": round(time.time(), 3),
-                "kind": kind,
-                "data": data,
-            }
+            ev = {"seq": self._seq, "ts": round(time.time(), 3), "kind": kind, "data": data}
             self._history.append(ev)
             if self._jsonl_path is not None:
                 try:
@@ -134,21 +114,9 @@ class EventBus:
 
 
 class SessionBridge:
-    """Bridges Gents DefraDB (`RaftPeer`, `RaftCommand`, views, `RaftCheckpoint`)
-    with the 3 real `defra-raft` OS processes (`n0`, `n1`, `n2`), handling:
-      - Uninitialized fleet state (before the agent calls `cluster create`)
-      - Agent-driven `cluster_create` and `recovery_reconcile`
-      - Multi-leader split-brain observation (polls EVERY node independently!)
-      - Rich parsed checkpoint state & conflict metadata for the Inspector Drawer.
-    """
+    """Bridges Gents DefraDB with the 3 real `defra-raft` OS processes (`n0`, `n1`, `n2`)."""
 
-    def __init__(
-        self,
-        ctrl: "SessionController",
-        gents: live_eval.GentsDataClient,
-        bus: EventBus,
-        agent_did: str,
-    ) -> None:
+    def __init__(self, ctrl: "SessionController", gents: live_eval.GentsDataClient, bus: EventBus, agent_did: str) -> None:
         self.ctrl = ctrl
         self.gents = gents
         self.bus = bus
@@ -157,7 +125,7 @@ class SessionBridge:
         self.processed_req_ids: set[str] = set()
         self.commands_processed: list[dict] = []
         self.proj_caches: dict = {}
-        self.last_node_sig: str = ""
+        self.last_node_sig = ""
         self.last_known_node: dict[str, dict] = {}
         self.partition_state: dict = {"kind": "unified", "label": "Unified 3/3 Quorum"}
         self.current_turn_id: int | None = None
@@ -170,7 +138,7 @@ class SessionBridge:
         out = []
         for _, n in self._alive_slots():
             try:
-                st = n.call_ok({"argv": ["cluster", "status", live_eval.GROUP_ID]})
+                st = n.call_ok({"argv": ["cluster", "status", GID]})
                 if st.get("role") == "leader" and st.get("committed_in_current_term"):
                     out.append(n)
             except Exception:
@@ -182,18 +150,29 @@ class SessionBridge:
         return ldrs[0] if ldrs else None
 
     def publish_peers(self) -> None:
-        for i, n in enumerate(self.ctrl.raft_slots):
-            if n is None:
-                continue
-            self.gents.create(
-                "RaftPeer",
-                {
-                    "name": f"n{i}",
-                    "peer_did": n.did,
-                    "p2p_addr": n.p2p_addr,
-                    "status": "online",
-                },
-            )
+        for i, n in self._alive_slots():
+            self.gents.create("RaftPeer", {"name": f"n{i}", "peer_did": n.did, "p2p_addr": n.p2p_addr, "status": "online"})
+
+    @staticmethod
+    def _node_entry(name: str, role: str, prev: dict, **overrides) -> dict:
+        base = {
+            "name": name,
+            "did": prev.get("did", ""),
+            "p2p_addr": prev.get("p2p_addr", ""),
+            "role": role,
+            "term": prev.get("term", 0),
+            "leader_did": "",
+            "commit_index": prev.get("commit_index", 0),
+            "applied_index": prev.get("applied_index", 0),
+            "committed_in_current_term": False,
+            "voters": prev.get("voters", []),
+            "learners": [],
+            "last_observed_at": prev.get("last_observed_at", 0),
+            "group_initialized": prev.get("group_initialized", False),
+            "branch": "offline",
+        }
+        base.update(overrides)
+        return base
 
     def emit_cluster_snapshot(self, pulse: dict | None = None) -> None:
         node_states = []
@@ -202,181 +181,94 @@ class SessionBridge:
             n = self.ctrl.raft_slots[idx] if idx < len(self.ctrl.raft_slots) else None
             prev = self.last_known_node.get(name, {})
             if n is None:
-                node_states.append(
-                    {
-                        "name": name,
-                        "did": prev.get("did", ""),
-                        "p2p_addr": prev.get("p2p_addr", ""),
-                        "role": "killed",
-                        "term": prev.get("term", 0),
-                        "leader_did": "",
-                        "commit_index": prev.get("commit_index", 0),
-                        "applied_index": prev.get("applied_index", 0),
-                        "committed_in_current_term": False,
-                        "voters": prev.get("voters", []),
-                        "learners": [],
-                        "last_observed_at": prev.get("last_observed_at", 0),
-                        "group_initialized": prev.get("group_initialized", False),
-                        "branch": "offline",
-                    }
-                )
+                node_states.append(self._node_entry(name, "killed", prev))
                 continue
             try:
-                resp = n.call({"argv": ["cluster", "status", live_eval.GROUP_ID]})
+                resp = n.call({"argv": ["cluster", "status", GID]})
                 if resp.get("ok"):
                     st = resp.get("data", resp)
                     voters = sorted(st.get("voters", []))
                     branch = "unified"
-                    if self.partition_state.get("kind") == "forked":
-                        if voters == [n.did]:
-                            branch = "branch_a" if name == "n0" else "branch_b"
-                    entry = {
-                        "name": name,
-                        "did": n.did,
-                        "p2p_addr": n.p2p_addr,
-                        "role": st.get("role", "follower"),
-                        "term": st.get("term", 0),
-                        "leader_did": st.get("leader_did") or "",
-                        "commit_index": st.get("commit_index", 0),
-                        "applied_index": st.get("applied_index", 0),
-                        "committed_in_current_term": st.get("committed_in_current_term", False),
-                        "voters": voters,
-                        "learners": sorted(st.get("learners", [])),
-                        "last_observed_at": round(time.time(), 2),
-                        "group_initialized": True,
-                        "branch": branch,
-                    }
+                    if self.partition_state.get("kind") == "forked" and voters == [n.did]:
+                        branch = "branch_a" if name == "n0" else "branch_b"
+                    entry = self._node_entry(
+                        name, st.get("role", "follower"), prev,
+                        did=n.did, p2p_addr=n.p2p_addr, term=st.get("term", 0),
+                        leader_did=st.get("leader_did") or "",
+                        commit_index=st.get("commit_index", 0), applied_index=st.get("applied_index", 0),
+                        committed_in_current_term=st.get("committed_in_current_term", False),
+                        voters=voters, learners=sorted(st.get("learners", [])),
+                        last_observed_at=round(time.time(), 2), group_initialized=True, branch=branch,
+                    )
                 else:
-                    entry = {
-                        "name": name,
-                        "did": n.did,
-                        "p2p_addr": n.p2p_addr,
-                        "role": "uninitialized",
-                        "term": 0,
-                        "leader_did": "",
-                        "commit_index": 0,
-                        "applied_index": 0,
-                        "committed_in_current_term": False,
-                        "voters": [],
-                        "learners": [],
-                        "last_observed_at": round(time.time(), 2),
-                        "group_initialized": False,
-                        "branch": "uninitialized",
-                    }
+                    entry = self._node_entry(
+                        name, "uninitialized", {}, did=n.did, p2p_addr=n.p2p_addr,
+                        last_observed_at=round(time.time(), 2), branch="uninitialized",
+                    )
                 self.last_known_node[name] = entry
                 node_states.append(entry)
             except Exception:
-                node_states.append(
-                    {
-                        "name": name,
-                        "did": prev.get("did", n.did),
-                        "p2p_addr": prev.get("p2p_addr", n.p2p_addr),
-                        "role": "unreachable",
-                        "term": prev.get("term", 0),
-                        "leader_did": "",
-                        "commit_index": prev.get("commit_index", 0),
-                        "applied_index": prev.get("applied_index", 0),
-                        "committed_in_current_term": False,
-                        "voters": prev.get("voters", []),
-                        "learners": [],
-                        "last_observed_at": prev.get("last_observed_at", 0),
-                        "group_initialized": prev.get("group_initialized", False),
-                        "branch": "offline",
-                    }
-                )
+                node_states.append(self._node_entry(name, "unreachable", prev, did=prev.get("did", n.did), p2p_addr=prev.get("p2p_addr", n.p2p_addr)))
+
         sig = json.dumps(
-            [{k: v for k, v in s.items() if k != "last_observed_at"} for s in node_states]
-            + [self.partition_state],
+            [{k: v for k, v in s.items() if k != "last_observed_at"} for s in node_states] + [self.partition_state],
             sort_keys=True,
         )
         if pulse is not None or sig != self.last_node_sig:
             self.last_node_sig = sig
-            self.bus.emit(
-                "cluster_status",
-                {
-                    "group_id": live_eval.GROUP_ID,
-                    "nodes": node_states,
-                    "partition": self.partition_state,
-                    "pulse": pulse,
-                },
-            )
+            self.bus.emit("cluster_status", {"group_id": GID, "nodes": node_states, "partition": self.partition_state, "pulse": pulse})
 
     def emit_sm_snapshot(self) -> None:
-        # Poll ALL active leaders so during a real dual-fork we surface BOTH Branch A & Branch B state!
         ldrs = self.leaders()
         if not ldrs:
-            self.bus.emit(
-                "state_snapshot",
-                {"group_id": live_eval.GROUP_ID, "kv": [], "leases": [], "tasks": [], "branches": []},
-            )
+            self.bus.emit("state_snapshot", {"group_id": GID, "kv": [], "leases": [], "tasks": [], "branches": []})
             return
         branches = []
         for ldr in ldrs:
             try:
-                views = live_eval.read_leader_views(ldr, live_eval.GROUP_ID)
-                branches.append({"leader": ldr.name, "leader_did": ldr.did, **views})
+                branches.append({"leader": ldr.name, "leader_did": ldr.did, **live_eval.read_leader_views(ldr, GID)})
             except Exception:
                 continue
-        if not branches:
-            return
-        primary = branches[0]
-        self.bus.emit(
-            "state_snapshot",
-            {
-                "group_id": live_eval.GROUP_ID,
-                "source_leader": primary["leader"],
-                "kv": primary["kv"],
-                "leases": primary["leases"],
-                "tasks": primary["tasks"],
-                "config": primary.get("config"),
-                "branches": branches,
-            },
-        )
+        if branches:
+            primary = branches[0]
+            self.bus.emit(
+                "state_snapshot",
+                {
+                    "group_id": GID, "source_leader": primary["leader"],
+                    "kv": primary["kv"], "leases": primary["leases"], "tasks": primary["tasks"],
+                    "config": primary.get("config"), "branches": branches,
+                },
+            )
 
     def emit_checkpoint_dag(self) -> None:
         rows = self.gents.query(
             "RaftCheckpoint",
-            [
-                "checkpoint_id",
-                "parent_checkpoint_id",
-                "term",
-                "last_index",
-                "voters_json",
-                "state_sha256",
-                "state_json",
-            ],
-            {"group_id": {"_eq": live_eval.GROUP_ID}},
+            ["checkpoint_id", "parent_checkpoint_id", "term", "last_index", "voters_json", "state_sha256", "state_json"],
+            {"group_id": {"_eq": GID}},
             limit=64,
         )
         seen: dict[str, dict] = {}
         for r in rows:
             cid = r.get("checkpoint_id")
-            if cid and cid not in seen:
-                pids = parse_parent_ids(r.get("parent_checkpoint_id"))
+            if not cid or cid in seen:
+                continue
+            pids = live_eval.parse_parent_ids(r.get("parent_checkpoint_id"))
+            try:
+                parsed_state = json.loads(r.get("state_json") or "") if r.get("state_json") else None
+            except Exception:
                 parsed_state = None
-                try:
-                    raw_sj = r.get("state_json") or ""
-                    if raw_sj:
-                        parsed_state = json.loads(raw_sj)
-                except Exception:
-                    parsed_state = None
-                try:
-                    voters = json.loads(r.get("voters_json") or "[]")
-                except Exception:
-                    voters = []
-                seen[cid] = {
-                    "checkpoint_id": cid,
-                    "parent_checkpoint_id": r.get("parent_checkpoint_id") or "",
-                    "parent_ids": pids,
-                    "term": r.get("term", 0),
-                    "last_index": r.get("last_index", 0),
-                    "voters": voters,
-                    "state_sha256": r.get("state_sha256") or "",
-                    "max_fencing_token": parsed_state.get("max_fencing_token", 0) if isinstance(parsed_state, dict) else 0,
-                    "clock_tick": parsed_state.get("clock_tick", 0) if isinstance(parsed_state, dict) else 0,
-                    "state": parsed_state,
-                    "is_merge": len(pids) >= 2,
-                }
+            try:
+                voters = json.loads(r.get("voters_json") or "[]")
+            except Exception:
+                voters = []
+            seen[cid] = {
+                "checkpoint_id": cid, "parent_checkpoint_id": r.get("parent_checkpoint_id") or "",
+                "parent_ids": pids, "term": r.get("term", 0), "last_index": r.get("last_index", 0),
+                "voters": voters, "state_sha256": r.get("state_sha256") or "",
+                "max_fencing_token": parsed_state.get("max_fencing_token", 0) if isinstance(parsed_state, dict) else 0,
+                "clock_tick": parsed_state.get("clock_tick", 0) if isinstance(parsed_state, dict) else 0,
+                "state": parsed_state, "is_merge": len(pids) >= 2,
+            }
         checkpoints = list(seen.values())
         referenced = {p for c in checkpoints for p in c["parent_ids"]}
         heads = sorted(c["checkpoint_id"] for c in checkpoints if c["checkpoint_id"] not in referenced)
@@ -386,15 +278,14 @@ class SessionBridge:
             out, vis, q_bfs = [], set(), [start]
             while q_bfs:
                 cur = q_bfs.pop(0)
-                if cur in vis:
-                    continue
-                vis.add(cur)
-                out.append(cur)
-                q_bfs.extend(parents_map.get(cur, []))
+                if cur not in vis:
+                    vis.add(cur)
+                    out.append(cur)
+                    q_bfs.extend(parents_map.get(cur, []))
             return out
 
         lca = None
-        if len(heads) == 0:
+        if not heads:
             kind = "empty"
         elif len(heads) == 1:
             kind = "linear"
@@ -402,29 +293,12 @@ class SessionBridge:
             kind = "forked"
             anc_b = set(ancestors(heads[1]))
             lca = next((x for x in ancestors(heads[0]) if x in anc_b), None)
-
-        self.bus.emit(
-            "checkpoint_dag",
-            {
-                "group_id": live_eval.GROUP_ID,
-                "kind": kind,
-                "head_ids": heads,
-                "lca_id": lca,
-                "checkpoints": checkpoints,
-            },
-        )
+        self.bus.emit("checkpoint_dag", {"group_id": GID, "kind": kind, "head_ids": heads, "lca_id": lca, "checkpoints": checkpoints})
 
     def project_all(self) -> None:
-        ldr = self.primary_leader()
-        if ldr is not None:
+        if (ldr := self.primary_leader()) is not None:
             try:
-                live_eval.project_group_views(
-                    self.gents,
-                    live_eval.GROUP_ID,
-                    ldr,
-                    [n for _, n in self._alive_slots()],
-                    self.proj_caches,
-                )
+                live_eval.project_group_views(self.gents, GID, ldr, [n for _, n in self._alive_slots()], self.proj_caches)
             except Exception:
                 pass
         self.emit_cluster_snapshot()
@@ -432,13 +306,10 @@ class SessionBridge:
         self.emit_checkpoint_dag()
 
     def _summarize_command(self, op: str, cmd: dict, res: dict, leader_name: str) -> str:
-        out = res.get("output") if isinstance(res, dict) else {}
-        if not isinstance(out, dict):
-            out = {}
-        idx = res.get("index") if isinstance(res, dict) else None
-        idx_s = f"idx {idx}" if idx is not None else ""
+        out = res.get("output") if isinstance(res, dict) and isinstance(res.get("output"), dict) else {}
+        idx_s = f"idx {res['index']}" if isinstance(res, dict) and res.get("index") is not None else ""
         if op == "cluster_create":
-            return f"Bootstrapped 3-node Raft cluster `{cmd.get('group_id', live_eval.GROUP_ID)}` → leader {leader_name.upper()}"
+            return f"Bootstrapped 3-node Raft cluster `{cmd.get('group_id', GID)}` → leader {leader_name.upper()}"
         if op == "group_tune":
             t = out.get("tuning") or {}
             return f"Hot-tuned Raft config → {out.get('outcome', 'ok')} (tick={t.get('tick_ms', '?')}ms, hb={t.get('heartbeat_interval_ticks', '?')}, elec={t.get('election_timeout_min_ticks', '?')}..{t.get('election_timeout_max_ticks', '?')}, {idx_s})"
@@ -457,23 +328,16 @@ class SessionBridge:
         if op == "recovery_checkpoint":
             return f"Anchored DAG checkpoint `{res.get('checkpoint_id', '?')}` (term={res.get('term')}, idx={res.get('last_index')})"
         if op == "recovery_reconcile":
-            cp = res.get("checkpoint", {})
-            rec = res.get("reconcile", {})
-            return (
-                f"Reconciled fork → linear head `{cp.get('checkpoint_id', '?')}` "
-                f"(floor=#{rec.get('merged', {}).get('max_fencing_token', '?')}, "
-                f"{len(rec.get('kv_conflicts', []))} KV conflicts, {rec.get('invalidated_lease_count', 0)} leases invalidated)"
-            )
+            cp, rec = res.get("checkpoint", {}), res.get("reconcile", {})
+            return f"Reconciled fork → linear head `{cp.get('checkpoint_id', '?')}` (floor=#{rec.get('merged', {}).get('max_fencing_token', '?')}, {len(rec.get('kv_conflicts', []))} KV conflicts)"
         return f"{op} ({idx_s})"
 
     def _execute_command_doc(self, row: dict) -> None:
-        gid = row["group_id"]
-        req_id = row["request_id"]
+        gid, req_id = row["group_id"], row["request_id"]
         if req_id in self.processed_req_ids:
             return
         self.processed_req_ids.add(req_id)
-        principal = row.get("principal_did") or ""
-        cmd_raw = row["command_json"]
+        principal, cmd_raw = row.get("principal_did") or "", row["command_json"]
         try:
             cmd_obj = json.loads(cmd_raw)
         except Exception:
@@ -481,141 +345,67 @@ class SessionBridge:
         op_name = cmd_obj.get("op", "command")
         did_matches = bool(principal and principal == self.agent_did)
 
-        self.bus.emit(
-            "raft_command",
-            {
-                "phase": "pending",
-                "turn_id": self.current_turn_id,
-                "group_id": gid,
-                "request_id": req_id,
-                "op": op_name,
-                "lean_owner": LEAN_OWNER_FOR_OP.get(op_name, "CoordinationSM"),
-                "command": cmd_obj,
-                "principal_did": principal,
-                "did_matches_agent": did_matches,
-                "summary": f"Pending `{op_name}` submitted by Gents WASM pack...",
-            },
-        )
+        base_ev = {
+            "turn_id": self.current_turn_id, "group_id": gid, "request_id": req_id,
+            "op": op_name, "lean_owner": LEAN_OWNER_FOR_OP.get(op_name, "CoordinationSM"),
+            "command": cmd_obj, "principal_did": principal, "did_matches_agent": did_matches,
+        }
+        self.bus.emit("raft_command", {**base_ev, "phase": "pending", "summary": f"Pending `{op_name}` submitted by Gents WASM pack..."})
 
-        final_status = "error"
-        parsed_res: dict = {}
-        leader_name = "n0"
-
+        final_status, parsed_res, leader_name = "error", {}, "n0"
         try:
             if op_name == "cluster_create":
-                # Agent-driven cluster bootstrap across the 3 uninitialized OS nodes!
                 alive = self._alive_slots()
                 voters = [[n.did, n.p2p_addr] for _, n in alive]
                 for _, n in alive:
                     resp = n.call({"argv": ["cluster", "create", gid], "options": {"voters": voters}})
                     if not resp.get("ok") and "already exists" not in str(resp.get("error", "")):
                         raise RuntimeError(f"cluster create failed on {n.name}: {resp}")
-                deadline = time.time() + 15
-                ldr = None
-                while time.time() < deadline:
-                    ldr = self.primary_leader()
-                    if ldr is not None:
-                        break
-                    time.sleep(0.1)
-                if ldr is None:
-                    raise RuntimeError("Cluster created but leader election timed out")
+                ldr = live_eval.wait_until(self.primary_leader, timeout=15, msg="Cluster created but leader election timed out")
                 leader_name = ldr.name
                 st = ldr.call_ok({"argv": ["cluster", "status", gid]})
                 final_status = "committed"
-                parsed_res = {
-                    "group_id": gid,
-                    "leader_name": ldr.name,
-                    "leader_did": ldr.did,
-                    "term": st["term"],
-                    "voters": st["voters"],
-                    "index": st["commit_index"],
-                }
+                parsed_res = {"group_id": gid, "leader_name": ldr.name, "leader_did": ldr.did, "term": st["term"], "voters": st["voters"], "index": st["commit_index"]}
                 self.partition_state = {"kind": "unified", "label": "Unified 3/3 Quorum"}
-                self.ctrl._log(
-                    f"Agent bootstrapped 3-node Raft cluster `{gid}`! Leader elected: {ldr.name.upper()} (term {st['term']})."
-                )
+                self.ctrl._log(f"Agent bootstrapped 3-node Raft cluster `{gid}`! Leader: {ldr.name.upper()} (term {st['term']}).")
             elif op_name == "recovery_reconcile":
-                # Agent-driven fence-safe DAG reconciliation + automatic 3-node rejoin!
-                report = self.ctrl.execute_reconcile_and_rejoin(
-                    head_a_id=cmd_obj.get("head_a_id"),
-                    head_b_id=cmd_obj.get("head_b_id"),
-                )
-                leader_name = "n0"
+                parsed_res = self.ctrl.execute_reconcile_and_rejoin(cmd_obj.get("head_a_id"), cmd_obj.get("head_b_id"))
                 final_status = "committed"
-                parsed_res = report
             else:
                 ldr = self.primary_leader()
                 if ldr is None:
                     raise RuntimeError("No active Raft cluster/leader yet. Call `cluster create` first.")
                 leader_name = ldr.name
-                final_status, parsed_res = live_eval.submit_leader_command(
-                    ldr, gid, req_id, principal, cmd_raw
-                )
+                final_status, parsed_res = live_eval.submit_leader_command(ldr, gid, req_id, principal, cmd_raw)
         except Exception as exc:
-            final_status = "error"
-            parsed_res = {"error": str(exc)}
+            final_status, parsed_res = "error", {"error": str(exc)}
 
-        final_result_str = json.dumps(parsed_res)
         self.gents.create(
             "RaftCommand",
-            {
-                "group_id": gid,
-                "request_id": req_id,
-                "principal_did": principal,
-                "command_json": cmd_raw,
-                "status": final_status,
-                "result_json": final_result_str,
-            },
+            {"group_id": gid, "request_id": req_id, "principal_did": principal, "command_json": cmd_raw, "status": final_status, "result_json": json.dumps(parsed_res)},
         )
-        self.commands_processed.append(
-            {
-                "request_id": req_id,
-                "op": op_name,
-                "principal_did": principal,
-                "status": final_status,
-                "result": parsed_res,
-            }
-        )
-        summary = self._summarize_command(op_name, cmd_obj, parsed_res, leader_name)
+        self.commands_processed.append({"request_id": req_id, "op": op_name, "command": cmd_obj, "principal_did": principal, "status": final_status, "result": parsed_res})
         self.bus.emit(
             "raft_command",
             {
-                "phase": final_status,
-                "turn_id": self.current_turn_id,
-                "group_id": gid,
-                "request_id": req_id,
-                "op": op_name,
-                "lean_owner": LEAN_OWNER_FOR_OP.get(op_name, "CoordinationSM"),
-                "command": cmd_obj,
-                "principal_did": principal,
-                "did_matches_agent": did_matches,
-                "result": parsed_res,
-                "leader_name": leader_name,
-                "summary": summary,
+                **base_ev, "phase": final_status, "result": parsed_res, "leader_name": leader_name,
+                "summary": self._summarize_command(op_name, cmd_obj, parsed_res, leader_name),
             },
         )
         self.project_all()
         if final_status == "committed":
-            self.emit_cluster_snapshot(
-                pulse={
-                    "from": leader_name,
-                    "op": op_name,
-                    "request_id": req_id,
-                    "index": parsed_res.get("index"),
-                }
-            )
+            self.emit_cluster_snapshot(pulse={"from": leader_name, "op": op_name, "request_id": req_id, "index": parsed_res.get("index")})
 
     def _run(self) -> None:
         tick = 0
         while not self.stop_event.is_set():
             try:
-                pending = self.gents.query(
+                for row in self.gents.query(
                     "RaftCommand",
                     ["group_id", "request_id", "principal_did", "command_json", "status"],
                     {"status": {"_eq": "pending"}},
                     limit=20,
-                )
-                for row in pending:
+                ):
                     self._execute_command_doc(row)
                 tick += 1
                 if tick % 4 == 0:
@@ -636,20 +426,15 @@ class SessionBridge:
 
 
 class SessionController:
-    """One persistent live session (3 OS Raft nodes + isolated Gents home).
-    Supports running the full agent-driven guided lifecycle (bootstrap ->
-    coordination -> real dual force-recovery fork -> agent reconcile -> zombie
-    fencing -> 3-node rejoin) AND immediately handing off the exact same live
-    cluster for interactive human prompting & chaos testing."""
+    """Persistent live session (3 OS Raft nodes + isolated Gents home)."""
 
     def __init__(self, bus: EventBus, sandbox_dir: Path) -> None:
         self.bus = bus
         self.sandbox_dir = sandbox_dir
         self._lock = threading.Lock()
-        self.mode = "idle"  # "idle" | "booting" | "ready" | "guided"
+        self.mode = "idle"
         self.chat_busy = False
         self.turn_counter = 0
-
         self.cli_bin = ""
         self.gents_home: Path | None = None
         self.graphql_url = ""
@@ -664,6 +449,7 @@ class SessionController:
         self.gents_data: live_eval.GentsDataClient | None = None
         self.bridge: SessionBridge | None = None
         self.last_fork_tokens: dict = {}
+        self._check_results: dict[str, bool] = {}
 
     def _log(self, msg: str, level: str = "info") -> None:
         print(f"[eval-ui] {msg}", flush=True)
@@ -673,7 +459,18 @@ class SessionController:
         self.bus.emit("chapter", {"key": key, "title": title, "caption": caption, "status": status})
 
     def _check(self, key: str, label: str, passed: bool, detail: str = "") -> None:
-        self.bus.emit("eval_check", {"key": key, "label": label, "passed": passed, "detail": detail})
+        self._check_results[key] = bool(passed)
+        self.bus.emit("eval_check", {"key": key, "label": label, "passed": bool(passed), "detail": detail})
+
+    def _emit_meta(self, **extra) -> None:
+        payload = {
+            "status": self.mode, "mode": self.mode, "backend": self.backend, "model": self.model,
+            "group_id": GID, "agent_did": self.agent_did, "sandbox_dir": str(self.sandbox_dir),
+            "sandbox_home": str(self.gents_home) if self.gents_home else str(self.sandbox_dir / "gents-home"),
+            "graphql_url": self.graphql_url,
+        }
+        payload.update(extra)
+        self.bus.emit("run_meta", payload)
 
     def status_payload(self) -> dict:
         with self._lock:
@@ -694,34 +491,21 @@ class SessionController:
         if self.bridge:
             self.bridge.stop()
             self.bridge = None
-        if self.server_proc:
-            self.server_proc.terminate()
-            try:
-                self.server_proc.wait(timeout=5)
-            except Exception:
-                self.server_proc.kill()
-            self.server_proc = None
-        if self.server_log:
-            try:
-                self.server_log.close()
-            except Exception:
-                pass
-            self.server_log = None
+        live_eval.stop_proc(self.server_proc, self.server_log)
+        self.server_proc = self.server_log = None
         for n in self.raft_slots:
             if n is not None:
                 n.stop()
-        self.raft_slots = []
-        self.node_dirs = []
+        self.raft_slots, self.node_dirs = [], []
         self.gents_data = None
-        self.agent_did = ""
-        self.graphql_url = ""
+        self.agent_did = self.graphql_url = ""
         self.last_fork_tokens = {}
 
     def stop(self) -> None:
         with self._lock:
             self._teardown_locked()
             self.mode = "idle"
-        self.bus.emit("run_meta", {"status": "idle", "mode": "idle"})
+        self._emit_meta(status="idle", mode="idle")
 
     def boot_session(self, backend: str | None = None, model: str | None = None, run_guided: bool = False) -> bool:
         with self._lock:
@@ -731,95 +515,58 @@ class SessionController:
             self.backend = backend or live_eval.BACKEND_PRESET
             self.model = model or live_eval.MODEL_NAME
             self.turn_counter = 0
-        threading.Thread(
-            target=self._boot_bg, args=(self.backend, self.model, run_guided), daemon=True
-        ).start()
+        threading.Thread(target=self._boot_bg, args=(self.backend, self.model, run_guided), daemon=True).start()
         return True
 
     def _boot_bg(self, backend: str, model: str, run_guided: bool) -> None:
         with self._lock:
             self._teardown_locked()
         self.bus.reset()
-        self.bus.emit(
-            "run_meta",
-            {
-                "status": "booting",
-                "mode": "booting",
-                "backend": backend,
-                "model": model,
-                "group_id": live_eval.GROUP_ID,
-            },
-        )
+        self._emit_meta(status="booting", mode="booting")
         try:
             if backend == "openai" and not os.environ.get("OPENAI_API_KEY"):
                 raise RuntimeError("OPENAI_API_KEY is not set in server environment")
             if backend == "openrouter" and not os.environ.get("OPENROUTER_API_KEY"):
                 raise RuntimeError("OPENROUTER_API_KEY is not set in server environment")
 
-            self._chapter("boot", "Boot Fleet & Gents", "Building CLI + WASM pack and spawning 3 uninitialized OS nodes (no Raft cluster yet)...")
+            self._chapter("boot", "Boot Fleet & Gents", "Building CLI + WASM pack and spawning 3 uninitialized OS nodes...")
             live_eval.run_cmd(["cargo", "build", "-p", "defra-raft-cli"], env=os.environ.copy())
             cli_bin = str(ROOT / "target/debug/defra-raft-cli")
             pack_out = "/tmp/gents.defra_raft-eval-ui.pack"
-            live_eval.run_cmd(
-                [live_eval.GENTS_BIN, "config", "pack", "build", str(ROOT / "pack"), "--out", pack_out]
-            )
+            live_eval.run_cmd([live_eval.GENTS_BIN, "config", "pack", "build", str(ROOT / "pack"), "--out", pack_out])
 
             if self.sandbox_dir.exists():
                 shutil.rmtree(self.sandbox_dir, ignore_errors=True)
-            self.sandbox_dir.mkdir(parents=True, exist_ok=True)
             logs_dir = self.sandbox_dir / "logs"
             logs_dir.mkdir(parents=True, exist_ok=True)
             self.bus.set_jsonl_path(self.sandbox_dir / "events.jsonl")
             gents_home = self.sandbox_dir / "gents-home"
 
-            # Spawn 3 UNINITIALIZED OS nodes with ZERO Raft protocol boot flags + real disk logs!
             node_dirs = [self.sandbox_dir / f"raft-n{i}" for i in range(3)]
             raft_slots: list[live_eval.RaftNodeProc | None] = [
-                live_eval.RaftNodeProc(cli_bin, f"n{i}", node_dirs[i], log_path=logs_dir / f"n{i}.log")
-                for i in range(3)
+                live_eval.RaftNodeProc(cli_bin, f"n{i}", node_dirs[i], log_path=logs_dir / f"n{i}.log") for i in range(3)
             ]
-
             server_proc, server_log, http_port, graphql_url, agent_did = live_eval.boot_gents_node(
                 gents_home, pack_out, backend, model, self.sandbox_dir / "gents-server.log"
             )
             gents_data = live_eval.GentsDataClient(gents_home, graphql_url, self.sandbox_dir / "schemas")
 
             with self._lock:
-                self.cli_bin = cli_bin
-                self.gents_home = gents_home
-                self.http_port = http_port
-                self.graphql_url = graphql_url
-                self.agent_did = agent_did
-                self.raft_slots = raft_slots
-                self.node_dirs = node_dirs
-                self.server_proc = server_proc
-                self.server_log = server_log
-                self.gents_data = gents_data
+                self.cli_bin, self.gents_home, self.http_port, self.graphql_url, self.agent_did = cli_bin, gents_home, http_port, graphql_url, agent_did
+                self.raft_slots, self.node_dirs, self.server_proc, self.server_log, self.gents_data = raft_slots, node_dirs, server_proc, server_log, gents_data
                 self.bridge = SessionBridge(self, gents_data, self.bus, agent_did)
                 self.mode = "guided" if run_guided else "ready"
 
             self.bridge.start()
             self._chapter("boot", "Boot Fleet & Gents", "3 uninitialized OS nodes (n0, n1, n2) + isolated Gents node wired with gents/defra_raft.", "done")
-            self.bus.emit(
-                "run_meta",
-                {
-                    "status": "guided" if run_guided else "ready",
-                    "mode": "guided" if run_guided else "ready",
-                    "backend": backend,
-                    "model": model,
-                    "group_id": live_eval.GROUP_ID,
-                    "agent_did": agent_did,
-                    "sandbox_dir": str(self.sandbox_dir),
-                    "sandbox_home": str(gents_home),
-                    "graphql_url": graphql_url,
-                    "files": {
-                        "events_jsonl": str(self.sandbox_dir / "events.jsonl"),
-                        "gents_server_log": str(self.sandbox_dir / "gents-server.log"),
-                        "node_logs": [str(logs_dir / f"n{i}.log") for i in range(3)],
-                        "raft_wal_dirs": [str(d) for d in node_dirs],
-                        "gents_home": str(gents_home),
-                    },
-                },
+            self._emit_meta(
+                files={
+                    "events_jsonl": str(self.sandbox_dir / "events.jsonl"),
+                    "gents_server_log": str(self.sandbox_dir / "gents-server.log"),
+                    "node_logs": [str(logs_dir / f"n{i}.log") for i in range(3)],
+                    "raft_wal_dirs": [str(d) for d in node_dirs],
+                    "gents_home": str(gents_home),
+                }
             )
             self._log(f"Persistent session ready! Terminal CLI: gents --home {gents_home}")
             if run_guided:
@@ -829,7 +576,7 @@ class SessionController:
             with self._lock:
                 self._teardown_locked()
                 self.mode = "idle"
-            self.bus.emit("run_meta", {"status": "error", "mode": "idle", "error": str(exc)})
+            self._emit_meta(status="error", mode="idle", error=str(exc))
 
     def run_agent_turn(self, prompt: str, label: str = "") -> str:
         assert self.gents_home is not None and self.bridge is not None
@@ -837,46 +584,43 @@ class SessionController:
             self.turn_counter += 1
             tid = self.turn_counter
         self.bridge.current_turn_id = tid
-        self.bus.emit(
-            "agent_turn",
-            {"turn": tid, "label": label or f"Prompt #{tid}", "status": "thinking", "prompt": prompt, "reply": ""},
-        )
-        res = live_eval.run_cmd([live_eval.GENTS_BIN, "--home", str(self.gents_home), "-p", prompt], timeout=180)
-        reply = res.stdout.strip()
-        self.bus.emit(
-            "agent_turn",
-            {"turn": tid, "label": label or f"Prompt #{tid}", "status": "done", "prompt": prompt, "reply": reply},
-        )
+        self.bus.emit("agent_turn", {"turn": tid, "label": label or f"Prompt #{tid}", "status": "thinking", "prompt": prompt, "reply": ""})
+        reply = live_eval.run_cmd([live_eval.GENTS_BIN, "--home", str(self.gents_home), "-p", prompt], timeout=180).stdout.strip()
+        self.bus.emit("agent_turn", {"turn": tid, "label": label or f"Prompt #{tid}", "status": "done", "prompt": prompt, "reply": reply})
         time.sleep(0.35)
         self.bridge.project_all()
         self.bridge.current_turn_id = None
         return reply
 
+    @staticmethod
+    def _drive_fork_branch(node: live_eval.RaftNodeProc, worker: str, release_val: str, job_id: str, extra_kv=None) -> tuple[dict, int, int, str | None]:
+        node.call_ok({"argv": ["kv", "put", GID, "release", release_val]})
+        if extra_kv:
+            node.call_ok({"argv": ["kv", "put", GID, extra_kv[0], extra_kv[1]]})
+        lk = node.call_ok({"argv": ["lock", "acquire", GID, "deploy-lock"], "options": {"holder_did": worker, "ttl_ticks": 60000}})
+        cl = node.call_ok({"argv": ["queue", "claim", GID, "amygdala"], "options": {"worker_did": worker, "ttl_ticks": 60000}})
+        node.call_ok({"argv": ["queue", "enqueue", GID, "amygdala", job_id], "options": {"payload": f"created-on-{release_val}"}})
+        cp = node.call_ok({"argv": ["recovery", "checkpoint", GID]})
+        return cp, lk["output"].get("fencing_token", 0), cl["output"].get("fencing_token", 0), cl["output"].get("task_id")
+
     def execute_real_dual_fork(self) -> dict:
-        """REAL catastrophic quorum loss + accidental dual force-recovery across n0 & n1!
-        Zero fake checkpoints — real SIGKILL, real `recovery force`, real diverging writes!"""
         assert self.bridge is not None
         ldr = self.bridge.primary_leader()
         if ldr is None:
             raise RuntimeError("No initialized Raft cluster yet; create `eval-swarm` first.")
-
-        # 1. Anchor baseline checkpoint on current leader and mirror to n0 & n1
-        cp_base = ldr.call_ok({"argv": ["recovery", "checkpoint", live_eval.GROUP_ID]})
+        cp_base = ldr.call_ok({"argv": ["recovery", "checkpoint", GID]})
         cp_base_id = cp_base["checkpoint_id"]
         for i in (0, 1):
-            n = self.raft_slots[i]
-            if n is not None:
-                n.call_ok({"argv": ["recovery", "import", live_eval.GROUP_ID], "options": {"checkpoints": [cp_base]}})
+            if self.raft_slots[i] is not None:
+                self.raft_slots[i].call_ok({"argv": ["recovery", "import", GID], "options": {"checkpoints": [cp_base]}})
         self.bridge.project_all()
 
-        # 2. SIGKILL n2!
         if self.raft_slots[2] is not None:
             self.raft_slots[2].proc.kill()
             self.raft_slots[2].proc.wait(timeout=5)
             self.raft_slots[2] = None
-        self._log("SIGKILL sent to n2! Simulating partition where operators on n0 and n1 BOTH force-recover independently...", level="warn")
+        self._log("SIGKILL sent to n2! Simulating split-brain dual force-recovery on n0 & n1...", level="warn")
 
-        # 3. Dual force-recovery on n0 (Branch A) & n1 (Branch B)
         n0, n1 = self.raft_slots[0], self.raft_slots[1]
         assert n0 is not None and n1 is not None
         self.bridge.partition_state = {
@@ -884,362 +628,202 @@ class SessionController:
             "label": "SPLIT-BRAIN DUAL FORCE-RECOVERY (Branch A: n0 vs Branch B: n1 · n2 KILLED)",
             "lca_id": cp_base_id,
         }
-        n0.call_ok({
-            "argv": ["recovery", "force", live_eval.GROUP_ID],
-            "options": {"voters": [[n0.did, n0.p2p_addr]], "from_checkpoint_id": cp_base_id},
-        })
-        n1.call_ok({
-            "argv": ["recovery", "force", live_eval.GROUP_ID],
-            "options": {"voters": [[n1.did, n1.p2p_addr]], "from_checkpoint_id": cp_base_id},
-        })
-        # Wait for both isolated 1-node branches to elect themselves leader!
-        deadline = time.time() + 10
-        while time.time() < deadline:
-            s0 = n0.call_ok({"argv": ["cluster", "status", live_eval.GROUP_ID]})
-            s1 = n1.call_ok({"argv": ["cluster", "status", live_eval.GROUP_ID]})
-            if s0.get("role") == "leader" and s0.get("committed_in_current_term") and s1.get("role") == "leader" and s1.get("committed_in_current_term"):
-                break
-            time.sleep(0.1)
+        for n in (n0, n1):
+            n.call_ok({"argv": ["recovery", "force", GID], "options": {"voters": [[n.did, n.p2p_addr]], "from_checkpoint_id": cp_base_id}})
+        live_eval.wait_until(
+            lambda: all(
+                (s := n.call_ok({"argv": ["cluster", "status", GID]})).get("role") == "leader" and s.get("committed_in_current_term")
+                for n in (n0, n1)
+            ),
+            timeout=10,
+            msg="split-brain branches failed to self-elect",
+        )
         self.bridge.emit_cluster_snapshot()
 
-        # 4. Real diverging writes on Branch A (n0)
-        n0.call_ok({"argv": ["kv", "put", live_eval.GROUP_ID, "release", "v2-branch-a"]})
-        la = n0.call_ok({
-            "argv": ["lock", "acquire", live_eval.GROUP_ID, "deploy-lock"],
-            "options": {"holder_did": "did:key:worker-a", "ttl_ticks": 60000},
-        })
-        tok_la = la["output"].get("fencing_token", 0)
-        ca = n0.call_ok({
-            "argv": ["queue", "claim", live_eval.GROUP_ID, "amygdala"],
-            "options": {"worker_did": "did:key:worker-a", "ttl_ticks": 60000},
-        })
-        tok_ca = ca["output"].get("fencing_token", 0)
-        n0.call_ok({
-            "argv": ["queue", "enqueue", live_eval.GROUP_ID, "amygdala", "job-only-a"],
-            "options": {"payload": "created-on-branch-a"},
-        })
-        cp_a = n0.call_ok({"argv": ["recovery", "checkpoint", live_eval.GROUP_ID]})
-
-        # 5. Real diverging writes on Branch B (n1)
-        n1.call_ok({"argv": ["kv", "put", live_eval.GROUP_ID, "release", "v2-branch-b"]})
-        n1.call_ok({"argv": ["kv", "put", live_eval.GROUP_ID, "shared", "clean-from-b"]})
-        lb = n1.call_ok({
-            "argv": ["lock", "acquire", live_eval.GROUP_ID, "deploy-lock"],
-            "options": {"holder_did": "did:key:worker-b", "ttl_ticks": 60000},
-        })
-        tok_lb = lb["output"].get("fencing_token", 0)
-        cb = n1.call_ok({
-            "argv": ["queue", "claim", live_eval.GROUP_ID, "amygdala"],
-            "options": {"worker_did": "did:key:worker-b", "ttl_ticks": 60000},
-        })
-        tok_cb = cb["output"].get("fencing_token", 0)
-        n1.call_ok({
-            "argv": ["queue", "enqueue", live_eval.GROUP_ID, "amygdala", "job-only-b"],
-            "options": {"payload": "created-on-branch-b"},
-        })
-        cp_b = n1.call_ok({"argv": ["recovery", "checkpoint", live_eval.GROUP_ID]})
-
-        # Import Branch B checkpoints into n0 (simulating DefraDB P2P DAG sync on heal)
-        b_insp = n1.call_ok({"argv": ["recovery", "inspect", live_eval.GROUP_ID]})
-        n0.call_ok({
-            "argv": ["recovery", "import", live_eval.GROUP_ID],
-            "options": {"checkpoints": b_insp["checkpoints"]},
-        })
+        cp_a, tok_la, tok_ca, _ = self._drive_fork_branch(n0, "did:key:worker-a", "v2-branch-a", "job-only-a")
+        cp_b, tok_lb, tok_cb, claimed_b = self._drive_fork_branch(n1, "did:key:worker-b", "v2-branch-b", "job-only-b", ("shared", "clean-from-b"))
+        b_insp = n1.call_ok({"argv": ["recovery", "inspect", GID]})
+        n0.call_ok({"argv": ["recovery", "import", GID], "options": {"checkpoints": b_insp["checkpoints"]}})
 
         self.last_fork_tokens = {
-            "cp_base": cp_base_id,
-            "cp_a": cp_a["checkpoint_id"],
-            "cp_b": cp_b["checkpoint_id"],
-            "tok_la": tok_la,
-            "tok_lb": tok_lb,
-            "tok_ca": tok_ca,
-            "tok_cb": tok_cb,
-            "claimed_task_b": cb["output"].get("task_id"),
+            "cp_base": cp_base_id, "cp_a": cp_a["checkpoint_id"], "cp_b": cp_b["checkpoint_id"],
+            "tok_la": tok_la, "tok_lb": tok_lb, "tok_ca": tok_ca, "tok_cb": tok_cb, "claimed_task_b": claimed_b,
         }
         self.bridge.project_all()
-        self._log(
-            f"REAL DUAL FORK ACTIVE! Branch A (n0: {cp_a['checkpoint_id']}, tok={max(tok_la, tok_ca)}) vs "
-            f"Branch B (n1: {cp_b['checkpoint_id']}, tok={max(tok_lb, tok_cb)}), exact LCA={cp_base_id}",
-            level="warn",
-        )
+        self._log(f"REAL DUAL FORK ACTIVE! n0 ({cp_a['checkpoint_id']}) vs n1 ({cp_b['checkpoint_id']}), exact LCA={cp_base_id}", level="warn")
         return self.last_fork_tokens
 
-    def execute_reconcile_and_rejoin(
-        self, head_a_id: str | None = None, head_b_id: str | None = None
-    ) -> dict:
-        """Runs Lean-verified `recovery reconcile` on n0 (producing a multi-parent
-        merge checkpoint restoring LINEAR lineage), demonstrates live zombie
-        token rejection, then rejoins n1 and revived n2 back into a unified 3/3 cluster!"""
+    def execute_reconcile_and_rejoin(self, head_a_id: str | None = None, head_b_id: str | None = None) -> dict:
         assert self.bridge is not None
         n0 = self.raft_slots[0]
         assert n0 is not None
-        # Ensure n0 has all checkpoints from n1 if still alive
         if self.raft_slots[1] is not None:
             try:
-                b_insp = self.raft_slots[1].call_ok({"argv": ["recovery", "inspect", live_eval.GROUP_ID]})
-                n0.call_ok({
-                    "argv": ["recovery", "import", live_eval.GROUP_ID],
-                    "options": {"checkpoints": b_insp["checkpoints"]},
-                })
+                b_insp = self.raft_slots[1].call_ok({"argv": ["recovery", "inspect", GID]})
+                n0.call_ok({"argv": ["recovery", "import", GID], "options": {"checkpoints": b_insp["checkpoints"]}})
             except Exception:
                 pass
-
         opts: dict = {"voters": [[n0.did, n0.p2p_addr]]}
         if head_a_id and head_b_id:
-            opts["head_a_id"] = head_a_id
-            opts["head_b_id"] = head_b_id
-        report = n0.call_ok({"argv": ["recovery", "reconcile", live_eval.GROUP_ID], "options": opts})
+            opts.update({"head_a_id": head_a_id, "head_b_id": head_b_id})
+        report = n0.call_ok({"argv": ["recovery", "reconcile", GID], "options": opts})
+        live_eval.wait_until(
+            lambda: (s := n0.call_ok({"argv": ["cluster", "status", GID]})).get("role") == "leader" and s.get("committed_in_current_term"),
+            timeout=10,
+            msg="n0 failed to lead reconciled epoch",
+        )
 
-        # Wait for n0 to lead the fresh reconciled epoch
-        deadline = time.time() + 10
-        while time.time() < deadline:
-            st = n0.call_ok({"argv": ["cluster", "status", live_eval.GROUP_ID]})
-            if st.get("role") == "leader" and st.get("committed_in_current_term"):
-                break
-            time.sleep(0.1)
-
-        # Observe REAL zombie token rejection on the reconciled cluster!
         zombie_proof = None
         stale_tok = self.last_fork_tokens.get("tok_cb") or self.last_fork_tokens.get("tok_lb")
         stale_tid = self.last_fork_tokens.get("claimed_task_b") or "job-2"
         if stale_tok:
             z_ack = n0.call_ok({
-                "argv": ["queue", "ack", live_eval.GROUP_ID, stale_tid],
-                "options": {
-                    "worker_did": "did:key:worker-b",
-                    "fencing_token": stale_tok,
-                    "result": "zombie-overwrite-attempt",
-                },
+                "argv": ["queue", "ack", GID, stale_tid],
+                "options": {"worker_did": "did:key:worker-b", "fencing_token": stale_tok, "result": "zombie-overwrite-attempt"},
             })
             zombie_proof = {
-                "worker": "did:key:worker-b",
-                "task_id": stale_tid,
-                "stale_token": stale_tok,
-                "outcome": z_ack["output"].get("outcome"),
-                "rejected": z_ack["output"].get("outcome") != "acked",
+                "worker": "did:key:worker-b", "task_id": stale_tid, "stale_token": stale_tok,
+                "outcome": z_ack["output"].get("outcome"), "rejected": z_ack["output"].get("outcome") != "acked",
             }
             self.bus.emit("zombie_test", zombie_proof)
-            self._log(
-                f"Zombie fencing verified: worker-b stale token #{stale_tok} on `{stale_tid}` -> {zombie_proof['outcome']}!"
-            )
+            self._log(f"Zombie fencing verified: worker-b stale token #{stale_tok} on `{stale_tid}` -> {zombie_proof['outcome']}!")
 
-        # Now REJOIN n1 and revive + REJOIN n2 back into ONE unified 3/3 cluster!
-        self._log("Rejoining n1 and reviving n2 via `cluster rejoin` + `member add/promote` (InstallSnapshot)...")
+        self._log("Rejoining n1 and reviving n2 via `cluster rejoin` + `member add/promote`...")
         if self.raft_slots[2] is None:
-            self.raft_slots[2] = live_eval.RaftNodeProc(
-                self.cli_bin, "n2", self.node_dirs[2], log_path=self.sandbox_dir / "logs" / "n2.log"
-            )
+            self.raft_slots[2] = live_eval.RaftNodeProc(self.cli_bin, "n2", self.node_dirs[2], log_path=self.sandbox_dir / "logs" / "n2.log")
         for idx in (1, 2):
             peer = self.raft_slots[idx]
             assert peer is not None
-            peer.call_ok({
-                "argv": ["cluster", "rejoin", live_eval.GROUP_ID],
-                "options": {"peers": [[n0.did, n0.p2p_addr]]},
-            })
-            n0.call_ok({
-                "argv": ["member", "add", live_eval.GROUP_ID, peer.did],
-                "options": {"addr": peer.p2p_addr},
-            })
-            # Wait for snapshot catch-up then promote to full voter
+            peer.call_ok({"argv": ["cluster", "rejoin", GID], "options": {"peers": [[n0.did, n0.p2p_addr]]}})
+            n0.call_ok({"argv": ["member", "add", GID, peer.did], "options": {"addr": peer.p2p_addr}})
             time.sleep(0.4)
-            n0.call_ok({"argv": ["member", "promote", live_eval.GROUP_ID, peer.did]})
-
-        # Wait until all 3 nodes report unified 3-voter membership!
-        deadline = time.time() + 12
-        while time.time() < deadline:
-            st0 = n0.call_ok({"argv": ["cluster", "status", live_eval.GROUP_ID]})
-            if len(st0.get("voters", [])) == 3:
-                break
-            time.sleep(0.15)
+            n0.call_ok({"argv": ["member", "promote", GID, peer.did]})
+        live_eval.wait_until(
+            lambda: len(n0.call_ok({"argv": ["cluster", "status", GID]}).get("voters", [])) == 3,
+            timeout=12,
+            interval=0.15,
+            msg="3-voter rejoin timed out",
+        )
 
         self.bridge.partition_state = {
             "kind": "rejoined",
             "label": f"RECONCILED & REJOINED 3/3 EPOCH (term {report['new_term']} · floor #{report['reconcile']['merged']['max_fencing_token']})",
             "reconciled_checkpoint": report["checkpoint"]["checkpoint_id"],
         }
-        self.bus.emit(
-            "reconcile_report",
-            {
-                "report": report,
-                "zombie_proof": zombie_proof,
-            },
-        )
+        self.bus.emit("reconcile_report", {"report": report, "zombie_proof": zombie_proof})
         self.bridge.project_all()
-        self._log(
-            f"Cluster REJOINED! 3/3 voters unified on linear head {report['checkpoint']['checkpoint_id']} "
-            f"(new fencing floor #{report['reconcile']['merged']['max_fencing_token']})."
-        )
+        self._log(f"Cluster REJOINED! 3/3 voters unified on linear head {report['checkpoint']['checkpoint_id']}.")
         return {
-            "checkpoint": report["checkpoint"],
-            "lca_id": report["lca_id"],
-            "new_term": report["new_term"],
-            "reconcile": report["reconcile"],
-            "zombie_proof": zombie_proof,
+            "checkpoint": report["checkpoint"], "lca_id": report["lca_id"],
+            "new_term": report["new_term"], "reconcile": report["reconcile"], "zombie_proof": zombie_proof,
         }
 
     def _run_guided_lifecycle(self) -> None:
         assert self.bridge is not None
+        self._check_results = {}
         try:
-            # CHAPTER 1: AGENT BOOTSTRAPS THE 3-NODE RAFT CLUSTER ITSELF!
-            self._chapter(
-                "bootstrap",
-                "1. Agent Creates Cluster",
-                "Live Gents agent discovers the 3 uninitialized OS nodes via `cluster peers` and calls `cluster create eval-swarm` itself.",
+            self._chapter("bootstrap", "1. Agent Creates Cluster", "Live Gents agent discovers 3 OS nodes via `cluster peers` and calls `cluster create eval-swarm`.")
+            self.run_agent_turn(
+                f"No Raft cluster exists yet. Call `cluster peers` using `raft` to discover nodes, then call `cluster create {GID}` "
+                "(with a unique `options.request_id` and `options.voters` containing all `[peer_did, p2p_addr]` pairs), then check `command status` and `cluster status`.",
+                "Agent Bootstraps 3-Node Cluster",
             )
-            prompt_boot = (
-                "No Raft cluster exists yet. First call `cluster peers` using the `raft` tool to discover the available nodes. "
-                f"Then call `cluster create {live_eval.GROUP_ID}` (with a unique `options.request_id` and `options.voters` containing all discovered `[peer_did, p2p_addr]` pairs). "
-                f"Finally check `command status` and `cluster status {live_eval.GROUP_ID}` to confirm the 3-node cluster elected a leader."
-            )
-            self.run_agent_turn(prompt_boot, "Agent Bootstraps 3-Node Cluster")
             ldr = self.bridge.primary_leader()
-            boot_ok = ldr is not None and len(ldr.call_ok({"argv": ["cluster", "status", live_eval.GROUP_ID]})["voters"]) == 3
+            boot_ok = ldr is not None and len(ldr.call_ok({"argv": ["cluster", "status", GID]})["voters"]) == 3
             self._check("bootstrap", "Agent discovered 3 peers & created 3/3 Raft cluster itself", boot_ok, f"leader={ldr.name if ldr else 'none'}")
             self._chapter("bootstrap", "1. Agent Creates Cluster", f"3/3 cluster created by agent; {ldr.name.upper() if ldr else '?'} elected leader.", "done")
             if not boot_ok:
                 raise RuntimeError("Agent did not bootstrap 3-node cluster")
 
-            # CHAPTER 2A: KV/CAS + FIRST-CLASS FENCED LOCK
-            self._chapter(
-                "primitives",
-                "2. Coordination Primitives",
-                "Agent drives KV/CAS, first-class Fenced Lock (Coordination.lean), Amygdala Durable Task Queue, and anchors baseline DAG checkpoint.",
+            self._chapter("primitives", "2. Coordination Primitives", "Agent drives KV/CAS, live replicated tuning, Fenced Lock, Amygdala Task Queue, and baseline DAG checkpoint.")
+            self.run_agent_turn(
+                f"On Raft group `{GID}`, run these 3 steps using `raft` (unique `options.request_id` per write, check `command status` to read `fencing_token`):\n"
+                "1. `kv cas eval-swarm release v1` with `{request_id: \"cas-release-1\", expected_version: 0}`.\n"
+                "2. `cluster tune eval-swarm` with `{request_id: \"tune-1\", tick_ms: 40, heartbeat_interval_ticks: 2, election_timeout_min_ticks: 6, election_timeout_max_ticks: 12}`.\n"
+                "3. `lock acquire eval-swarm deploy-lock` (omit `holder_did`), read its `fencing_token`, then `lock release eval-swarm deploy-lock` with that token.\n"
+                "Summarize the committed KV version, active tuning, and fencing token.",
+                "2a. KV CAS, Live Replicated Tuning & Fenced Lock",
             )
-            prompt_kv_lock = (
-                f"On Raft group `{live_eval.GROUP_ID}`, run these three steps using the `raft` tool "
-                "(use a unique `options.request_id` for each write, and check `command status <request_id> eval-swarm` to read the returned `fencing_token`):\n"
-                "1. Call `kv cas eval-swarm release v1` with `options: {request_id: \"cas-release-1\", expected_version: 0}`.\n"
-                "2. Hot-tune the cluster's replicated Raft parameters via `cluster tune eval-swarm` with `options: {request_id: \"tune-1\", tick_ms: 40, heartbeat_interval_ticks: 2, election_timeout_min_ticks: 6, election_timeout_max_ticks: 12}`.\n"
-                "3. Call `lock acquire eval-swarm deploy-lock` (omit `holder_did` so Gents stamps your DID), check `command status` to read its `fencing_token`, then call `lock release eval-swarm deploy-lock` with that `fencing_token`.\n"
-                "Summarize the committed KV version, active tuning, and fencing token."
-            )
-            self.run_agent_turn(prompt_kv_lock, "2a. KV CAS, Live Replicated Tuning & Fenced Lock")
-
-            # CHAPTER 2B: AMYGDALA DURABLE TASK QUEUE + BASELINE DAG CHECKPOINT
-            prompt_queue = (
-                f"On Raft group `{live_eval.GROUP_ID}`, drive the Amygdala durable task queue and anchor a baseline checkpoint using the `raft` tool "
-                "(use a unique `options.request_id` for every write):\n"
+            self.run_agent_turn(
+                f"On Raft group `{GID}`, drive the Amygdala task queue and anchor a checkpoint using `raft` (unique `options.request_id` per write):\n"
                 "1. Enqueue `job-1` (payload `summarize`) and `job-2` (payload `index-dag`) on queue `amygdala`.\n"
-                "2. Call `queue claim eval-swarm amygdala` (omit `worker_did`), check `command status` to read the claimed `task_id` and `fencing_token`, then call `queue ack eval-swarm <task_id>` with that `fencing_token` and `result: \"ok-1\"`.\n"
-                f"3. Anchor a baseline DAG checkpoint with `recovery checkpoint {live_eval.GROUP_ID}`.\n"
-                "Summarize the acked task and checkpoint ID."
+                "2. `queue claim eval-swarm amygdala` (omit `worker_did`), read `task_id` & `fencing_token`, then `queue ack` with `result: \"ok-1\"`.\n"
+                f"3. Anchor a baseline DAG checkpoint with `recovery checkpoint {GID}`.\n"
+                "Summarize the acked task and checkpoint ID.",
+                "2b. Amygdala Task Queue & Baseline Checkpoint",
             )
-            self.run_agent_turn(prompt_queue, "2b. Amygdala Task Queue & Baseline Checkpoint")
 
             ldr = self.bridge.primary_leader()
             assert ldr is not None
-            kv_r = ldr.call_ok({"argv": ["kv", "get", live_eval.GROUP_ID, "release"]})
-            kv_ok = bool(kv_r["entry"] and kv_r["entry"]["value"] == "v1")
-            self._check("kv_cas", "KV CAS `release=v1` committed across 3-node quorum", kv_ok, json.dumps(kv_r["entry"]))
+            kv_r = ldr.call_ok({"argv": ["kv", "get", GID, "release"]})
+            self._check("kv_cas", "KV CAS `release=v1` committed across 3-node quorum", bool(kv_r["entry"] and kv_r["entry"]["value"] == "v1"), json.dumps(kv_r["entry"]))
 
-            cfg_now = ldr.call_ok({"argv": ["cluster", "config", live_eval.GROUP_ID], "options": {"linearizable": False}})
-            tune_ok = cfg_now.get("tick_ms") == 40 and cfg_now.get("election_timeout_min_ticks") == 6
+            cfg_now = ldr.call_ok({"argv": ["cluster", "config", GID], "options": {"linearizable": False}})
             self._check(
-                "tuning",
-                "Replicated Raft tuning hot-applied via `cluster tune` (zero node-boot flags)",
-                tune_ok,
+                "tuning", "Replicated Raft tuning hot-applied via `cluster tune` (zero node-boot flags)",
+                cfg_now.get("tick_ms") == 40 and cfg_now.get("election_timeout_min_ticks") == 6,
                 f"tick={cfg_now.get('tick_ms')}ms elec={cfg_now.get('election_timeout_min_ticks')}..{cfg_now.get('election_timeout_max_ticks')}",
             )
 
-            lock_acquired = any(c["op"] == "lock_acquire" and c["status"] == "committed" for c in self.bridge.commands_processed)
-            lock_released = any(c["op"] == "lock_release" and c["status"] == "committed" for c in self.bridge.commands_processed)
-            self._check("lock", "First-class fenced lock acquired & released (Coordination.lean)", lock_acquired and lock_released, "verified acquire + release receipts")
-
-            tasks_now = ldr.call_ok({"argv": ["queue", "list", live_eval.GROUP_ID]}).get("tasks") or []
-            done_task = next(
-                (t for t in tasks_now if t.get("status") == "completed" and t.get("fencing_token", 0) >= 2),
-                None,
+            lock_ok = (
+                any(c["op"] == "lock_acquire" and c["status"] == "committed" for c in self.bridge.commands_processed)
+                and any(c["op"] == "lock_release" and c["status"] == "committed" for c in self.bridge.commands_processed)
             )
+            self._check("lock", "First-class fenced lock acquired & released (Coordination.lean)", lock_ok, "verified acquire + release receipts")
+
+            tasks_now = ldr.call_ok({"argv": ["queue", "list", GID]}).get("tasks") or []
+            done_task = next((t for t in tasks_now if t.get("status") == "completed" and t.get("fencing_token", 0) >= 2), None)
             self._check(
-                "task",
-                "Amygdala task enqueued → claimed → acked with fencing token",
+                "task", "Amygdala task enqueued → claimed → acked with fencing token",
                 done_task is not None,
                 f"task={done_task.get('task_id') if done_task else 'none'} token=#{done_task.get('fencing_token', 0) if done_task else 0}",
             )
+            self._chapter("primitives", "2. Coordination Primitives", "KV/CAS, Replicated Tuning, Fenced Lock, Amygdala Queue & baseline checkpoint committed.", "done")
 
-            self._chapter("primitives", "2. Coordination Primitives", "KV/CAS, Fenced Lock, Amygdala Queue, and baseline checkpoint committed.", "done")
-
-            # CHAPTER 3: REAL QUORUM LOSS + DUAL FORCE-RECOVERY FORK
-            self._chapter(
-                "fork",
-                "3. Real Dual-Leader Fork",
-                "SIGKILL n2, force-recover n0 (Branch A) & n1 (Branch B) independently with real diverging KV, locks & task claims.",
-            )
+            self._chapter("fork", "3. Real Dual-Leader Fork", "SIGKILL n2, force-recover n0 (Branch A) & n1 (Branch B) independently with real diverging writes.")
             fork_info = self.execute_real_dual_fork()
-            self._chapter(
-                "fork",
-                "3. Real Dual-Leader Fork",
-                f"Split-brain live: n0 ({fork_info['cp_a']}) vs n1 ({fork_info['cp_b']}) off LCA {fork_info['cp_base']}.",
-                "done",
-            )
+            self._chapter("fork", "3. Real Dual-Leader Fork", f"Split-brain live: n0 ({fork_info['cp_a']}) vs n1 ({fork_info['cp_b']}) off LCA {fork_info['cp_base']}.", "done")
 
-            # CHAPTER 4: AGENT DIAGNOSES FORK, RECONCILES BACK TO LINEAR, FENCES ZOMBIES & REJOINS 3/3!
-            self._chapter(
-                "rejoin",
-                "4. Agent Reconciles & Rejoins",
-                "Live agent runs `recovery inspect`, detects exact fork heads + LCA, calls `recovery reconcile`, fences zombies, and rejoins all 3 nodes!",
+            self._chapter("rejoin", "4. Agent Reconciles & Rejoins", "Live agent runs `recovery inspect`, detects exact fork heads + LCA, calls `recovery reconcile`, fences zombies & rejoins 3/3!")
+            reply_rec = self.run_agent_turn(
+                f"A network partition and dual force-recovery just occurred on `{GID}`.\n"
+                f"1. Run `recovery inspect {GID}` using `raft`.\n"
+                f"2. Report exact forked `head_ids` and `lca_id`, then call `recovery reconcile {GID}` (unique `options.request_id`, plus `head_a_id` / `head_b_id`).\n"
+                f"3. Check `command status`, then run `recovery inspect {GID}` again to confirm `linear` lineage.\n"
+                "Summarize conflicts, new fencing floor, exact LCA ID, and merged checkpoint ID.",
+                "Agent Diagnoses Fork & Reconciles Cluster Back Together",
             )
-            prompt_reconcile = (
-                f"A network partition and dual force-recovery just occurred on `{live_eval.GROUP_ID}`.\n"
-                f"1. Run `recovery inspect {live_eval.GROUP_ID}` using the `raft` tool to inspect the checkpoint DAG.\n"
-                f"2. Report the exact forked `head_ids` and `lca_id`, then call `recovery reconcile {live_eval.GROUP_ID}` "
-                "(with a unique `options.request_id` and the two `head_a_id` / `head_b_id` you observed) to merge both branches fence-safely.\n"
-                f"3. Check `command status` for your reconcile request, then run `recovery inspect {live_eval.GROUP_ID}` again to verify the DAG returned to `linear`.\n"
-                "Summarize the conflicts surfaced, the new fencing floor, and the merged checkpoint ID."
-            )
-            reply_rec = self.run_agent_turn(prompt_reconcile, "Agent Diagnoses Fork & Reconciles Cluster Back Together")
 
             ldr_after = self.bridge.primary_leader()
-            post_insp = ldr_after.call_ok({"argv": ["recovery", "inspect", live_eval.GROUP_ID]}) if ldr_after else {"lineage": {}}
-            post_voters = ldr_after.call_ok({"argv": ["cluster", "status", live_eval.GROUP_ID]})["voters"] if ldr_after else []
+            post_insp = ldr_after.call_ok({"argv": ["recovery", "inspect", GID]}) if ldr_after else {"lineage": {}}
+            post_voters = ldr_after.call_ok({"argv": ["cluster", "status", GID]})["voters"] if ldr_after else []
 
-            fork_diagnosed = fork_info["cp_base"] in reply_rec and fork_info["cp_a"] in reply_rec and fork_info["cp_b"] in reply_rec
-            self._check("fork_lca", "Agent diagnosed exact real fork heads & LCA", fork_diagnosed, f"lca={fork_info['cp_base']}")
+            rec_cmd = next((c for c in reversed(self.bridge.commands_processed) if c["op"] == "recovery_reconcile" and c["status"] == "committed"), None)
+            prose_lca = all(fork_info[k] in reply_rec for k in ("cp_base", "cp_a", "cp_b"))
+            receipt_lca = bool(
+                rec_cmd
+                and rec_cmd.get("result", {}).get("lca_id") == fork_info["cp_base"]
+                and {rec_cmd.get("command", {}).get("head_a_id"), rec_cmd.get("command", {}).get("head_b_id")} == {fork_info["cp_a"], fork_info["cp_b"]}
+            )
+            self._check("fork_lca", "Agent diagnosed exact real fork heads & LCA", prose_lca or receipt_lca, f"lca={fork_info['cp_base']}")
 
-            rejoined_ok = (
-                post_insp.get("lineage", {}).get("kind") == "linear"
-                and len(post_voters) == 3
-                and any(c["op"] == "recovery_reconcile" and c["status"] == "committed" for c in self.bridge.commands_processed)
-            )
-            self._check(
-                "reconcile_rejoin",
-                "Branches merged to LINEAR head, zombie fenced & 3/3 cluster rejoined",
-                rejoined_ok,
-                f"head={post_insp.get('lineage', {}).get('head_ids')} voters={len(post_voters)}/3",
-            )
+            rejoined_ok = post_insp.get("lineage", {}).get("kind") == "linear" and len(post_voters) == 3 and rec_cmd is not None
+            self._check("reconcile_rejoin", "Branches merged to LINEAR head, zombie fenced & 3/3 cluster rejoined", rejoined_ok, f"head={post_insp.get('lineage', {}).get('head_ids')} voters={len(post_voters)}/3")
 
-            did_ok = len(self.bridge.commands_processed) >= 7 and all(
-                c["principal_did"] == self.agent_did for c in self.bridge.commands_processed
-            )
+            did_ok = len(self.bridge.commands_processed) >= 7 and all(c["principal_did"] == self.agent_did for c in self.bridge.commands_processed)
             self._check("did_stamp", "Every RaftCommand principal_did matches Gents agent DID", did_ok, f"{len(self.bridge.commands_processed)} commands verified")
+            self._chapter("rejoin", "4. Agent Reconciles & Rejoins", "Fork converged into linear merge head, zombie rejected, 3/3 nodes rejoined!", "done")
 
-            self._chapter("rejoin", "4. Agent Reconciles & Rejoins", "Fork converged into linear merge head, zombie token rejected, 3/3 nodes rejoined!", "done")
-
-            # CHAPTER 5: HANDOFF LIVE TO HUMAN!
-            verdict = "PASS" if (boot_ok and kv_ok and lock_acquired and lock_released and task_ok and fork_diagnosed and rejoined_ok and did_ok) else "FAIL"
+            verdict = "PASS" if (len(self._check_results) >= 8 and all(self._check_results.values())) else "FAIL"
             with self._lock:
                 self.mode = "ready"
-            self.bus.emit(
-                "run_meta",
-                {
-                    "status": "ready",
-                    "mode": "ready",
-                    "verdict": verdict,
-                    "backend": self.backend,
-                    "model": self.model,
-                    "group_id": live_eval.GROUP_ID,
-                    "agent_did": self.agent_did,
-                    "sandbox_home": str(self.gents_home),
-                    "graphql_url": self.graphql_url,
-                    "commands_committed": len(self.bridge.commands_processed),
-                },
-            )
+            self._emit_meta(status="ready", mode="ready", verdict=verdict, commands_committed=len(self.bridge.commands_processed))
             self._log(f"Guided lifecycle {verdict}! Cluster stays LIVE — prompt the agent below or in your terminal.")
         except Exception as exc:
             self._log(f"Guided lifecycle failed: {exc}", level="error")
             with self._lock:
                 self.mode = "ready" if self.bridge else "idle"
-            self.bus.emit("run_meta", {"status": self.mode, "mode": self.mode, "verdict": "FAIL", "error": str(exc)})
+            self._emit_meta(verdict="FAIL", error=str(exc))
 
     def chat(self, prompt: str) -> dict:
         with self._lock:
@@ -1290,15 +874,13 @@ class SessionController:
             for i, n in enumerate(self.raft_slots):
                 if n is None:
                     name = f"n{i}"
-                    proc = live_eval.RaftNodeProc(
-                        self.cli_bin, name, self.node_dirs[i], log_path=self.sandbox_dir / "logs" / f"{name}.log"
-                    )
+                    proc = live_eval.RaftNodeProc(self.cli_bin, name, self.node_dirs[i], log_path=self.sandbox_dir / "logs" / f"{name}.log")
                     self.raft_slots[i] = proc
                     revived.append(name)
                     for other in self.raft_slots:
                         if other is not None and other is not proc:
                             try:
-                                other.call_ok({"argv": ["member", "move", live_eval.GROUP_ID, proc.did, proc.p2p_addr]})
+                                other.call_ok({"argv": ["member", "move", GID, proc.did, proc.p2p_addr]})
                             except Exception:
                                 pass
         if revived:
@@ -1317,15 +899,17 @@ def make_handler(bus: EventBus, ctrl: SessionController):
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
             self.send_header("Access-Control-Allow-Headers", "Content-Type")
 
-        def _send_json(self, code: int, payload: dict) -> None:
-            body = json.dumps(payload).encode("utf-8")
+        def _send_bytes(self, code: int, ctype: str, body: bytes) -> None:
             self.send_response(code)
             self._send_cors()
-            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(body)
+
+        def _send_json(self, code: int, payload: dict) -> None:
+            self._send_bytes(code, "application/json", json.dumps(payload).encode("utf-8"))
 
         def _read_json(self) -> dict:
             length = int(self.headers.get("Content-Length", "0") or 0)
@@ -1343,21 +927,10 @@ def make_handler(bus: EventBus, ctrl: SessionController):
         def do_GET(self) -> None:
             path = urlparse(self.path).path
             if path in ("/", "/index.html"):
-                body = UI_HTML.read_bytes()
-                self.send_response(HTTPStatus.OK)
-                self._send_cors()
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(body)))
-                self.send_header("Cache-Control", "no-store")
-                self.end_headers()
-                self.wfile.write(body)
-                return
-
-            if path == "/api/status":
+                self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", UI_HTML.read_bytes())
+            elif path == "/api/status":
                 self._send_json(HTTPStatus.OK, ctrl.status_payload())
-                return
-
-            if path == "/api/events":
+            elif path == "/api/events":
                 self.send_response(HTTPStatus.OK)
                 self._send_cors()
                 self.send_header("Content-Type", "text/event-stream")
@@ -1373,29 +946,22 @@ def make_handler(bus: EventBus, ctrl: SessionController):
                         try:
                             ev = q.get(timeout=15)
                             self.wfile.write(f"data: {json.dumps(ev)}\n\n".encode("utf-8"))
-                            self.wfile.flush()
                         except queue.Empty:
                             self.wfile.write(b": keepalive\n\n")
-                            self.wfile.flush()
+                        self.wfile.flush()
                 except (BrokenPipeError, ConnectionResetError):
                     pass
                 finally:
                     bus.unsubscribe(q)
-                return
-
-            self.send_error(HTTPStatus.NOT_FOUND)
+            else:
+                self.send_error(HTTPStatus.NOT_FOUND)
 
         def do_POST(self) -> None:
-            path = urlparse(self.path).path
-            req = self._read_json()
+            path, req = urlparse(self.path).path, self._read_json()
             print(f"[eval-ui] POST {path}", flush=True)
             try:
-                if path == "/api/run":
-                    # Fresh boot + full agent-driven guided lifecycle (keeps cluster alive at end!)
-                    started = ctrl.boot_session(req.get("backend"), req.get("model"), run_guided=True)
-                    self._send_json(HTTPStatus.ACCEPTED if started else HTTPStatus.CONFLICT, {"started": started})
-                elif path == "/api/sandbox/start":
-                    started = ctrl.boot_session(req.get("backend"), req.get("model"), run_guided=False)
+                if path in ("/api/run", "/api/sandbox/start"):
+                    started = ctrl.boot_session(req.get("backend"), req.get("model"), run_guided=(path == "/api/run"))
                     self._send_json(HTTPStatus.ACCEPTED if started else HTTPStatus.CONFLICT, {"started": started})
                 elif path == "/api/sandbox/stop":
                     ctrl.stop()
@@ -1403,8 +969,7 @@ def make_handler(bus: EventBus, ctrl: SessionController):
                 elif path == "/api/sandbox/chat":
                     prompt = (req.get("prompt") or "").strip()
                     if not prompt:
-                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "prompt is required"})
-                        return
+                        return self._send_json(HTTPStatus.BAD_REQUEST, {"error": "prompt is required"})
                     self._send_json(HTTPStatus.ACCEPTED, ctrl.chat(prompt))
                 elif path == "/api/sandbox/kill":
                     self._send_json(HTTPStatus.OK, ctrl.kill_node(req.get("node")))
@@ -1414,7 +979,7 @@ def make_handler(bus: EventBus, ctrl: SessionController):
                     ldr = ctrl.bridge.primary_leader() if ctrl.bridge else None
                     if not ldr:
                         raise RuntimeError("No active Raft leader yet.")
-                    cp = ldr.call_ok({"argv": ["recovery", "checkpoint", live_eval.GROUP_ID]})
+                    cp = ldr.call_ok({"argv": ["recovery", "checkpoint", GID]})
                     ctrl.bridge.project_all()
                     self._send_json(HTTPStatus.OK, cp)
                 elif path == "/api/sandbox/dual-fork":
@@ -1437,18 +1002,15 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=8787)
     parser.add_argument("--sandbox-dir", default=str(DEFAULT_SANDBOX_DIR))
     parser.add_argument("--sandbox", action="store_true", help="Boot uninitialized persistent sandbox on start")
-    parser.add_argument("--autostart", action="store_true", help="Boot & run full guided lifecycle on start (keeps cluster live after!)")
+    parser.add_argument("--autostart", action="store_true", help="Boot & run full guided lifecycle on start")
     args = parser.parse_args()
 
     bus = EventBus()
     ctrl = SessionController(bus, Path(args.sandbox_dir))
     server = ThreadingHTTPServer((args.host, args.port), make_handler(bus, ctrl))
-    url = f"http://{args.host}:{args.port}"
-    print(f"==> defra-raft Interactive Mission Control ready at {url}", flush=True)
-    if args.autostart:
-        ctrl.boot_session(run_guided=True)
-    elif args.sandbox:
-        ctrl.boot_session(run_guided=False)
+    print(f"==> defra-raft Interactive Mission Control ready at http://{args.host}:{args.port}", flush=True)
+    if args.autostart or args.sandbox:
+        ctrl.boot_session(run_guided=args.autostart)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

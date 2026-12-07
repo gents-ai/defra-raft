@@ -7,7 +7,7 @@ use clap::{Parser, Subcommand};
 use crypto::{generate_ed25519, Key};
 use defra_node::{Node, PincConfig, SigningKey};
 use defra_raft_core::{ConfChangeAction, CoordCommand};
-use defra_raft_node::{GroupTuningPatch, HostOptions, MultiRaftHost, RaftMount};
+use defra_raft_node::{HostOptions, MultiRaftHost, RaftMount};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -24,15 +24,12 @@ struct Cli {
 #[derive(Subcommand)]
 enum Cmd {
     /// Boot an embedded defra-node with Multi-Raft mounted on defra-pinc and
-    /// accept newline-delimited JSON commands on stdin (zero HTTP ports, zero
-    /// Raft protocol boot flags — all per-group tuning lives in document state).
+    /// accept newline-delimited JSON commands on stdin.
     Node {
         #[arg(long)]
         data_dir: PathBuf,
         #[arg(long, default_value = "127.0.0.1:0")]
         bind: SocketAddr,
-        /// Allow client-supplied logical `now_tick` values (for deterministic tests only;
-        /// disabled by default in production so leaders own monotonic wall-ms lease clocks).
         #[arg(long, default_value_t = false)]
         allow_client_ticks: bool,
     },
@@ -79,11 +76,9 @@ async fn main() -> Result<()> {
         .init();
 
     match Cli::parse().cmd {
-        Cmd::Node {
-            data_dir,
-            bind,
-            allow_client_ticks,
-        } => run_node(data_dir, bind, allow_client_ticks).await,
+        Cmd::Node { data_dir, bind, allow_client_ticks } => {
+            run_node(data_dir, bind, allow_client_ticks).await
+        }
     }
 }
 
@@ -101,7 +96,6 @@ async fn run_node(data_dir: PathBuf, bind: SocketAddr, allow_client_ticks: bool)
         .with_signing_key(SigningKey::Ed25519(key_bytes))
         .with_pinc(pinc);
     let node = Arc::new(mount.register_on(builder).build().await?);
-
     let host = MultiRaftHost::start(Arc::clone(&node), mount, HostOptions { allow_client_ticks }).await?;
     host.start_command_watcher().await?;
 
@@ -167,22 +161,21 @@ fn opt_bool(req: &Value, field: &str, default: bool) -> bool {
 }
 
 fn parse_peer_pairs(req: &Value, field: &str) -> Result<Vec<(String, String)>> {
-    let arr = req
-        .get(field)
+    req.get(field)
         .and_then(Value::as_array)
-        .with_context(|| format!("missing array field `{field}`"))?;
-    let mut out = Vec::with_capacity(arr.len());
-    for item in arr {
-        let pair = item
-            .as_array()
-            .filter(|a| a.len() == 2)
-            .context("each peer entry must be [did, p2p_addr]")?;
-        out.push((
-            pair[0].as_str().context("peer did must be string")?.to_owned(),
-            pair[1].as_str().context("peer addr must be string")?.to_owned(),
-        ));
-    }
-    Ok(out)
+        .with_context(|| format!("missing array field `{field}`"))?
+        .iter()
+        .map(|item| {
+            let pair = item
+                .as_array()
+                .filter(|a| a.len() == 2)
+                .context("each peer entry must be [did, p2p_addr]")?;
+            Ok((
+                pair[0].as_str().context("peer did must be string")?.to_owned(),
+                pair[1].as_str().context("peer addr must be string")?.to_owned(),
+            ))
+        })
+        .collect()
 }
 
 type Route = (&'static [(&'static str, &'static str)], &'static str, &'static [&'static str]);
@@ -226,7 +219,6 @@ const ARGV_ROUTES: &[Route] = &[
     (&[("recovery", "reconcile"), ("reconcile", "recovery")], "recovery_reconcile", &["group_id"]),
 ];
 
-/// Normalize an `etcdctl`-style `{argv, options}` request into the internal flat request format.
 fn normalize_argv_request(req: &Value) -> Result<Value> {
     let Some(argv_val) = req.get("argv").and_then(Value::as_array) else {
         return Ok(req.clone());
@@ -237,10 +229,11 @@ fn normalize_argv_request(req: &Value) -> Result<Value> {
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
-    let a0 = argv.first().copied().unwrap_or("help");
-    let a1 = argv.get(1).copied().unwrap_or("");
-    let args = argv.get(2..).unwrap_or(&[]);
-
+    let (a0, a1, args) = (
+        argv.first().copied().unwrap_or("help"),
+        argv.get(1).copied().unwrap_or(""),
+        argv.get(2..).unwrap_or(&[]),
+    );
     let Some(&(_, op, pos_fields)) = ARGV_ROUTES
         .iter()
         .find(|(aliases, _, _)| aliases.contains(&(a0, a1)))
@@ -265,22 +258,16 @@ fn normalize_argv_request(req: &Value) -> Result<Value> {
 
 fn decode_coord_command(host: &MultiRaftHost, op: &str, req: &Value) -> Result<CoordCommand> {
     let mut obj = req.as_object().cloned().unwrap_or_default();
-    let mapped_op = match op.strip_prefix("queue_") {
-        Some(rest) => format!("task_{rest}"),
-        None => op.to_owned(),
-    };
+    let mapped_op = op
+        .strip_prefix("queue_")
+        .map_or_else(|| op.to_owned(), |r| format!("task_{r}"));
     obj.insert("op".to_owned(), Value::String(mapped_op.clone()));
     if matches!(
         mapped_op.as_str(),
         "task_claim" | "task_heartbeat" | "task_ack" | "task_nack" | "task_fail"
-    ) {
-        let missing = obj
-            .get("worker_did")
-            .and_then(Value::as_str)
-            .is_none_or(str::is_empty);
-        if missing {
-            obj.insert("worker_did".to_owned(), Value::String(host.self_did().to_owned()));
-        }
+    ) && obj.get("worker_did").and_then(Value::as_str).is_none_or(str::is_empty)
+    {
+        obj.insert("worker_did".to_owned(), Value::String(host.self_did().to_owned()));
     }
     if matches!(mapped_op.as_str(), "task_claim" | "task_heartbeat") && !obj.contains_key("ttl_ticks") {
         obj.insert("ttl_ticks".to_owned(), json!(30_000u64));
@@ -300,69 +287,43 @@ fn decode_coord_command(host: &MultiRaftHost, op: &str, req: &Value) -> Result<C
 async fn dispatch(host: &Arc<MultiRaftHost>, req: &Value) -> Result<Value> {
     let normalized = normalize_argv_request(req)?;
     let req = &normalized;
-    let req_id = opt_str(req, "request_id");
-    let principal = opt_str(req, "principal_did");
-    let op = req_str(req, "op")?;
+    let (req_id, principal, op) = (
+        opt_str(req, "request_id"),
+        opt_str(req, "principal_did"),
+        req_str(req, "op")?,
+    );
     match op {
         "cluster_init" => {
             let group_id = req_str(req, "group_id")?;
             host.create_group(group_id, parse_peer_pairs(req, "voters")?).await?;
             Ok(json!({ "group_id": group_id, "created": true }))
         }
-        "cluster_join" => {
+        "cluster_join" | "cluster_rejoin" => {
             let group_id = req_str(req, "group_id")?;
-            host.join_group(group_id, parse_peer_pairs(req, "peers")?).await?;
-            Ok(json!({ "group_id": group_id, "joined": true }))
-        }
-        "cluster_rejoin" => {
-            let group_id = req_str(req, "group_id")?;
-            host.rejoin_group(group_id, parse_peer_pairs(req, "peers")?).await?;
-            Ok(json!({ "group_id": group_id, "rejoined": true }))
+            let peers = parse_peer_pairs(req, "peers")?;
+            if op == "cluster_join" {
+                host.join_group(group_id, peers).await?;
+                Ok(json!({ "group_id": group_id, "joined": true }))
+            } else {
+                host.rejoin_group(group_id, peers).await?;
+                Ok(json!({ "group_id": group_id, "rejoined": true }))
+            }
         }
         "status" => Ok(serde_json::to_value(host.status(req_str(req, "group_id")?).await?)?),
-        "cluster_config" => {
-            let cfg = host
-                .group_config(req_str(req, "group_id")?, opt_bool(req, "linearizable", true))
-                .await?;
-            Ok(serde_json::to_value(cfg)?)
-        }
         "group_tune" => {
-            let group_id = req_str(req, "group_id")?;
-            let patch: GroupTuningPatch =
-                serde_json::from_value(req.clone()).context("invalid group_tune fields")?;
-            let (idx, out) = host.tune_group(group_id, req_id, principal, patch).await?;
+            let (idx, out) = host
+                .tune_group(req_str(req, "group_id")?, req_id, principal, req)
+                .await?;
             Ok(json!({ "index": idx, "output": out }))
         }
-        "member_add_learner" => {
+        "member_add_learner" | "member_promote" | "member_remove" => {
+            let (action, addr) = match op {
+                "member_add_learner" => (ConfChangeAction::AddLearner, opt_str(req, "target_addr")),
+                "member_promote" => (ConfChangeAction::PromoteVoter, None),
+                _ => (ConfChangeAction::RemoveMember, None),
+            };
             let idx = host
-                .propose_conf_change(
-                    req_str(req, "group_id")?,
-                    ConfChangeAction::AddLearner,
-                    req_str(req, "target_did")?,
-                    opt_str(req, "target_addr"),
-                )
-                .await?;
-            Ok(json!({ "committed_index": idx }))
-        }
-        "member_promote" => {
-            let idx = host
-                .propose_conf_change(
-                    req_str(req, "group_id")?,
-                    ConfChangeAction::PromoteVoter,
-                    req_str(req, "target_did")?,
-                    None,
-                )
-                .await?;
-            Ok(json!({ "committed_index": idx }))
-        }
-        "member_remove" => {
-            let idx = host
-                .propose_conf_change(
-                    req_str(req, "group_id")?,
-                    ConfChangeAction::RemoveMember,
-                    req_str(req, "target_did")?,
-                    None,
-                )
+                .propose_conf_change(req_str(req, "group_id")?, action, req_str(req, "target_did")?, addr)
                 .await?;
             Ok(json!({ "committed_index": idx }))
         }
@@ -377,53 +338,41 @@ async fn dispatch(host: &Arc<MultiRaftHost>, req: &Value) -> Result<Value> {
             Ok(json!({ "transferred": true }))
         }
         "compact" => Ok(json!({ "snapshot_index": host.compact_now(req_str(req, "group_id")?).await? })),
-        "kv_get" => {
-            let entry = host
-                .kv_get(
-                    req_str(req, "group_id")?,
-                    req_str(req, "key")?,
-                    opt_bool(req, "linearizable", true),
-                )
+        "cluster_config" | "kv_get" | "lock_status" | "queue_inspect" | "queue_list" => {
+            let state = host
+                .coord_state(req_str(req, "group_id")?, opt_bool(req, "linearizable", true))
                 .await?;
-            Ok(json!({ "entry": entry }))
-        }
-        "lock_status" => {
-            let lease = host
-                .lease_get(
-                    req_str(req, "group_id")?,
-                    req_str(req, "name")?,
-                    opt_bool(req, "linearizable", true),
-                )
-                .await?;
-            Ok(json!({ "lease": lease }))
-        }
-        "queue_inspect" => {
-            let task = host
-                .task_get(
-                    req_str(req, "group_id")?,
-                    req_str(req, "task_id")?,
-                    opt_bool(req, "linearizable", true),
-                )
-                .await?;
-            Ok(json!({ "task": task }))
-        }
-        "queue_list" => {
-            let tasks = host
-                .task_list(
-                    req_str(req, "group_id")?,
-                    opt_str(req, "queue").as_deref(),
-                    opt_bool(req, "linearizable", true),
-                )
-                .await?;
-            Ok(json!({ "tasks": tasks }))
+            match op {
+                "cluster_config" => Ok(serde_json::to_value(state.tuning)?),
+                "kv_get" => {
+                    let key = req_str(req, "key")?;
+                    Ok(json!({ "entry": state.kv.into_iter().find(|e| e.key == key) }))
+                }
+                "lock_status" => {
+                    let name = req_str(req, "name")?;
+                    Ok(json!({ "lease": state.leases.into_iter().find(|l| l.name == name) }))
+                }
+                "queue_inspect" => {
+                    let tid = req_str(req, "task_id")?;
+                    Ok(json!({ "task": state.tasks.into_iter().find(|t| t.task_id == tid) }))
+                }
+                _ => {
+                    let queue = opt_str(req, "queue");
+                    let tasks: Vec<_> = state
+                        .tasks
+                        .into_iter()
+                        .filter(|t| queue.as_deref().is_none_or(|q| t.queue == q))
+                        .collect();
+                    Ok(json!({ "tasks": tasks }))
+                }
+            }
         }
         "kv_put" | "kv_cas" | "kv_delete" | "lock_acquire" | "lock_renew" | "lock_release"
         | "queue_enqueue" | "queue_claim" | "queue_heartbeat" | "queue_ack" | "queue_nack"
         | "queue_fail" | "barrier_arrive" | "vote_propose" | "vote_cast" => {
-            let group_id = req_str(req, "group_id")?;
             let cmd = decode_coord_command(host, op, req)?;
             let (idx, out) = host
-                .propose_idempotent(group_id, req_id, principal, cmd)
+                .propose_idempotent(req_str(req, "group_id")?, req_id, principal, cmd)
                 .await?;
             Ok(json!({ "index": idx, "output": out }))
         }
@@ -434,34 +383,28 @@ async fn dispatch(host: &Arc<MultiRaftHost>, req: &Value) -> Result<Value> {
             Ok(serde_json::to_value(host.inspect_recovery(req_str(req, "group_id")?).await?)?)
         }
         "recovery_import" => {
-            let cps_val = req
-                .get("checkpoints")
-                .context("missing array field `checkpoints`")?;
-            let cps: Vec<defra_raft_node::StoredCheckpoint> =
-                serde_json::from_value(cps_val.clone())?;
+            let cps: Vec<defra_raft_node::StoredCheckpoint> = serde_json::from_value(
+                req.get("checkpoints").context("missing array field `checkpoints`")?.clone(),
+            )?;
             Ok(json!({ "imported": host.import_checkpoints(&cps).await? }))
         }
-        "recovery_force" => {
-            let cp = host
-                .force_recover_group(
-                    req_str(req, "group_id")?,
-                    parse_peer_pairs(req, "voters")?,
-                    opt_str(req, "from_checkpoint_id"),
-                )
-                .await?;
-            Ok(serde_json::to_value(cp)?)
-        }
-        "recovery_reconcile" => {
-            let report = host
-                .reconcile_forked_recovery(
-                    req_str(req, "group_id")?,
-                    parse_peer_pairs(req, "voters")?,
-                    opt_str(req, "head_a_id"),
-                    opt_str(req, "head_b_id"),
-                )
-                .await?;
-            Ok(serde_json::to_value(report)?)
-        }
+        "recovery_force" => Ok(serde_json::to_value(
+            host.force_recover_group(
+                req_str(req, "group_id")?,
+                parse_peer_pairs(req, "voters")?,
+                opt_str(req, "from_checkpoint_id"),
+            )
+            .await?,
+        )?),
+        "recovery_reconcile" => Ok(serde_json::to_value(
+            host.reconcile_forked_recovery(
+                req_str(req, "group_id")?,
+                parse_peer_pairs(req, "voters")?,
+                opt_str(req, "head_a_id"),
+                opt_str(req, "head_b_id"),
+            )
+            .await?,
+        )?),
         "graphql" => {
             let resp = host.node().execute(req_str(req, "query")?).await;
             if resp.has_errors() {

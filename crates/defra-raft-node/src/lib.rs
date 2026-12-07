@@ -3,8 +3,8 @@
 //! - Transport: 2 multiplexed `defra-pinc` stream protocols (`/gents/raft-rpc/1`, `/gents/raft-snap/1`)
 //!   with cryptographic `PeerId <-> DID` verification via `STREAM_IDENTITY`.
 //! - Storage: Dedicated Regolith embedder prefix (`x/raft/`) with `Immediate` fsync durability.
-//! - Control plane: Local, non-`@branchable` DefraDB documents (`RaftGroupStatus`, `RaftKvView`,
-//!   `RaftLeaseView`, `RaftCommand`) — zero unbounded CRDT history.
+//! - Control plane: Local, non-`@branchable` DefraDB documents (`RaftGroupStatus`, `RaftGroupConfig`,
+//!   `RaftKvView`, `RaftLeaseView`, `RaftTaskView`, `RaftCommand`, `RaftCheckpoint`).
 
 pub mod docs;
 pub mod engine;
@@ -16,7 +16,7 @@ pub use docs::{
     StoredCheckpoint,
 };
 pub use engine::{
-    GroupStatus, GroupTuningPatch, HostOptions, MultiRaftHost, RecoveryInspection,
+    patch_tuning, GroupStatus, HostOptions, MultiRaftHost, RecoveryInspection,
     RecoveryReconcileReport,
 };
 pub use storage::{GroupMeta, LoadedGroup, RegolithRaftStore, StorageError};
