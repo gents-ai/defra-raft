@@ -6,5 +6,6 @@
 **/*.DS_Store
 .DS_Store
 *.pack
+/store/
 __pycache__/
 *.pyc

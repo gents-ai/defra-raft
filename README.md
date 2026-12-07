@@ -45,7 +45,8 @@ await tools.raft.queue.ack("amygdala-jobs", "job-001", {
 ## Verification
 
 ```bash
-make verify      # Lean zero-sorry + lake build + 20 TLA+ Green/Red TLC configs + 30 conformance & zero-tokio checks + core simulations + raft_actor multi-node tests + wasm32-wasip1 .afb build
+make verify      # Lean zero-sorry + lake build + 20 TLA+ Green/Red TLC configs + 30 conformance & zero-tokio checks + 100-seed WGL linearizability chaos fuzzer + core simulations + raft_actor tests + wasm32-wasip1 .afb build
+make maelstrom   # Runs Jepsen Maelstrom lin-kv + Knossos linearizability checker under 3-node and 5-node --nemesis partition chaos
 make actor-build # Compiles pack/plugins/raft_actor -> pack/plugins/raft_actor.afb (wasm32-wasip1, LTO-stripped)
 make pack-build  # Builds and checks the gents/defra_raft pack archive
 ```
