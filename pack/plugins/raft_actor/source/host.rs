@@ -3,6 +3,8 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
+pub type KvPair = (Vec<u8>, Vec<u8>);
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct NodeInfo {
     pub self_did: String,
@@ -90,7 +92,7 @@ pub trait HostClient {
         serde_json::from_value(ev).map_err(|e| format!("decode event: {e}"))
     }
 
-    fn kv_scan(&mut self, prefix: &[u8], limit: Option<usize>) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
+    fn kv_scan(&mut self, prefix: &[u8], limit: Option<usize>) -> Result<Vec<KvPair>, String> {
         let resp = self.raw_call(&json!({
             "op": "kv_scan",
             "prefix_b64": B64.encode(prefix),

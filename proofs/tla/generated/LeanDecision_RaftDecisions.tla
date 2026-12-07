@@ -360,116 +360,224 @@ termAction(msg_term_cmp, role) ==
 
 \* Lean `RaftDecisions.voteDecision`.
 voteDecision_table ==
-  (((((((<<"lt", "none", "behind", FALSE, FALSE>> :> "reject"
-         @@ <<"lt", "none", "behind", FALSE, TRUE>> :> "reject")
-        @@ (<<"lt", "none", "behind", TRUE, FALSE>> :> "reject"
-            @@ <<"lt", "none", "behind", TRUE, TRUE>> :> "reject"))
-       @@ ((<<"lt", "none", "equal", FALSE, FALSE>> :> "reject"
-            @@ <<"lt", "none", "equal", FALSE, TRUE>> :> "reject")
-           @@ <<"lt", "none", "equal", TRUE, FALSE>> :> "reject"))
-      @@ (((<<"lt", "none", "equal", TRUE, TRUE>> :> "reject"
-            @@ <<"lt", "none", "ahead", FALSE, FALSE>> :> "reject")
-           @@ (<<"lt", "none", "ahead", FALSE, TRUE>> :> "reject"
-               @@ <<"lt", "none", "ahead", TRUE, FALSE>> :> "reject"))
-          @@ ((<<"lt", "none", "ahead", TRUE, TRUE>> :> "reject"
-               @@ <<"lt", "same_candidate", "behind", FALSE, FALSE>> :> "reject")
-              @@ <<"lt", "same_candidate", "behind", FALSE, TRUE>> :> "reject")))
-     @@ ((((<<"lt", "same_candidate", "behind", TRUE, FALSE>> :> "reject"
-            @@ <<"lt", "same_candidate", "behind", TRUE, TRUE>> :> "reject")
-           @@ (<<"lt", "same_candidate", "equal", FALSE, FALSE>> :> "reject"
-               @@ <<"lt", "same_candidate", "equal", FALSE, TRUE>> :> "reject"))
-          @@ ((<<"lt", "same_candidate", "equal", TRUE, FALSE>> :> "reject"
-               @@ <<"lt", "same_candidate", "equal", TRUE, TRUE>> :> "reject")
-              @@ <<"lt", "same_candidate", "ahead", FALSE, FALSE>> :> "reject"))
-         @@ (((<<"lt", "same_candidate", "ahead", FALSE, TRUE>> :> "reject"
-               @@ <<"lt", "same_candidate", "ahead", TRUE, FALSE>> :> "reject")
-              @@ <<"lt", "same_candidate", "ahead", TRUE, TRUE>> :> "reject")
-             @@ ((<<"lt", "other_candidate", "behind", FALSE, FALSE>> :> "reject"
-                  @@ <<"lt", "other_candidate", "behind", FALSE, TRUE>> :> "reject")
-                 @@ <<"lt", "other_candidate", "behind", TRUE, FALSE>> :> "reject"))))
-    @@ (((((<<"lt", "other_candidate", "behind", TRUE, TRUE>> :> "reject"
-            @@ <<"lt", "other_candidate", "equal", FALSE, FALSE>> :> "reject")
-           @@ (<<"lt", "other_candidate", "equal", FALSE, TRUE>> :> "reject"
-               @@ <<"lt", "other_candidate", "equal", TRUE, FALSE>> :> "reject"))
-          @@ ((<<"lt", "other_candidate", "equal", TRUE, TRUE>> :> "reject"
-               @@ <<"lt", "other_candidate", "ahead", FALSE, FALSE>> :> "reject")
-              @@ <<"lt", "other_candidate", "ahead", FALSE, TRUE>> :> "reject"))
-         @@ (((<<"lt", "other_candidate", "ahead", TRUE, FALSE>> :> "reject"
-               @@ <<"lt", "other_candidate", "ahead", TRUE, TRUE>> :> "reject")
-              @@ (<<"eq", "none", "behind", FALSE, FALSE>> :> "reject"
-                  @@ <<"eq", "none", "behind", FALSE, TRUE>> :> "reject"))
-             @@ ((<<"eq", "none", "behind", TRUE, FALSE>> :> "reject"
-                  @@ <<"eq", "none", "behind", TRUE, TRUE>> :> "reject")
-                 @@ <<"eq", "none", "equal", FALSE, FALSE>> :> "grant")))
-        @@ ((((<<"eq", "none", "equal", FALSE, TRUE>> :> "grant"
-               @@ <<"eq", "none", "equal", TRUE, FALSE>> :> "grant_pre_vote")
-              @@ (<<"eq", "none", "equal", TRUE, TRUE>> :> "reject"
-                  @@ <<"eq", "none", "ahead", FALSE, FALSE>> :> "grant"))
-             @@ ((<<"eq", "none", "ahead", FALSE, TRUE>> :> "grant"
-                  @@ <<"eq", "none", "ahead", TRUE, FALSE>> :> "grant_pre_vote")
-                 @@ <<"eq", "none", "ahead", TRUE, TRUE>> :> "reject"))
-            @@ (((<<"eq", "same_candidate", "behind", FALSE, FALSE>> :> "reject"
-                  @@ <<"eq", "same_candidate", "behind", FALSE, TRUE>> :> "reject")
-                 @@ <<"eq", "same_candidate", "behind", TRUE, FALSE>> :> "reject")
-                @@ ((<<"eq", "same_candidate", "behind", TRUE, TRUE>> :> "reject"
-                     @@ <<"eq", "same_candidate", "equal", FALSE, FALSE>> :> "grant")
-                    @@ <<"eq", "same_candidate", "equal", FALSE, TRUE>> :> "grant")))))
-   @@ ((((((<<"eq", "same_candidate", "equal", TRUE, FALSE>> :> "grant_pre_vote"
-            @@ <<"eq", "same_candidate", "equal", TRUE, TRUE>> :> "reject")
-           @@ (<<"eq", "same_candidate", "ahead", FALSE, FALSE>> :> "grant"
-               @@ <<"eq", "same_candidate", "ahead", FALSE, TRUE>> :> "grant"))
-          @@ ((<<"eq", "same_candidate", "ahead", TRUE, FALSE>> :> "grant_pre_vote"
-               @@ <<"eq", "same_candidate", "ahead", TRUE, TRUE>> :> "reject")
-              @@ <<"eq", "other_candidate", "behind", FALSE, FALSE>> :> "reject"))
-         @@ (((<<"eq", "other_candidate", "behind", FALSE, TRUE>> :> "reject"
-               @@ <<"eq", "other_candidate", "behind", TRUE, FALSE>> :> "reject")
-              @@ (<<"eq", "other_candidate", "behind", TRUE, TRUE>> :> "reject"
-                  @@ <<"eq", "other_candidate", "equal", FALSE, FALSE>> :> "reject"))
-             @@ ((<<"eq", "other_candidate", "equal", FALSE, TRUE>> :> "reject"
-                  @@ <<"eq", "other_candidate", "equal", TRUE, FALSE>> :> "grant_pre_vote")
-                 @@ <<"eq", "other_candidate", "equal", TRUE, TRUE>> :> "reject")))
-        @@ ((((<<"eq", "other_candidate", "ahead", FALSE, FALSE>> :> "reject"
-               @@ <<"eq", "other_candidate", "ahead", FALSE, TRUE>> :> "reject")
-              @@ (<<"eq", "other_candidate", "ahead", TRUE, FALSE>> :> "grant_pre_vote"
-                  @@ <<"eq", "other_candidate", "ahead", TRUE, TRUE>> :> "reject"))
-             @@ ((<<"gt", "none", "behind", FALSE, FALSE>> :> "step_down_reject"
-                  @@ <<"gt", "none", "behind", FALSE, TRUE>> :> "step_down_reject")
-                 @@ <<"gt", "none", "behind", TRUE, FALSE>> :> "reject"))
-            @@ (((<<"gt", "none", "behind", TRUE, TRUE>> :> "reject"
-                  @@ <<"gt", "none", "equal", FALSE, FALSE>> :> "grant_and_step_down")
-                 @@ <<"gt", "none", "equal", FALSE, TRUE>> :> "grant_and_step_down")
-                @@ ((<<"gt", "none", "equal", TRUE, FALSE>> :> "grant_pre_vote"
-                     @@ <<"gt", "none", "equal", TRUE, TRUE>> :> "reject")
-                    @@ <<"gt", "none", "ahead", FALSE, FALSE>> :> "grant_and_step_down"))))
-       @@ (((((<<"gt", "none", "ahead", FALSE, TRUE>> :> "grant_and_step_down"
-               @@ <<"gt", "none", "ahead", TRUE, FALSE>> :> "grant_pre_vote")
-              @@ (<<"gt", "none", "ahead", TRUE, TRUE>> :> "reject"
-                  @@ <<"gt", "same_candidate", "behind", FALSE, FALSE>> :> "step_down_reject"))
-             @@ ((<<"gt", "same_candidate", "behind", FALSE, TRUE>> :> "step_down_reject"
-                  @@ <<"gt", "same_candidate", "behind", TRUE, FALSE>> :> "reject")
-                 @@ <<"gt", "same_candidate", "behind", TRUE, TRUE>> :> "reject"))
-            @@ (((<<"gt", "same_candidate", "equal", FALSE, FALSE>> :> "grant_and_step_down"
-                  @@ <<"gt", "same_candidate", "equal", FALSE, TRUE>> :> "grant_and_step_down")
-                 @@ (<<"gt", "same_candidate", "equal", TRUE, FALSE>> :> "grant_pre_vote"
-                     @@ <<"gt", "same_candidate", "equal", TRUE, TRUE>> :> "reject"))
-                @@ ((<<"gt", "same_candidate", "ahead", FALSE, FALSE>> :> "grant_and_step_down"
-                     @@ <<"gt", "same_candidate", "ahead", FALSE, TRUE>> :> "grant_and_step_down")
-                    @@ <<"gt", "same_candidate", "ahead", TRUE, FALSE>> :> "grant_pre_vote")))
-           @@ ((((<<"gt", "same_candidate", "ahead", TRUE, TRUE>> :> "reject"
-                  @@ <<"gt", "other_candidate", "behind", FALSE, FALSE>> :> "step_down_reject")
-                 @@ (<<"gt", "other_candidate", "behind", FALSE, TRUE>> :> "step_down_reject"
-                     @@ <<"gt", "other_candidate", "behind", TRUE, FALSE>> :> "reject"))
-                @@ ((<<"gt", "other_candidate", "behind", TRUE, TRUE>> :> "reject"
-                     @@ <<"gt", "other_candidate", "equal", FALSE, FALSE>> :> "grant_and_step_down")
-                    @@ <<"gt", "other_candidate", "equal", FALSE, TRUE>> :> "grant_and_step_down"))
-               @@ (((<<"gt", "other_candidate", "equal", TRUE, FALSE>> :> "grant_pre_vote"
-                     @@ <<"gt", "other_candidate", "equal", TRUE, TRUE>> :> "reject")
-                    @@ <<"gt", "other_candidate", "ahead", FALSE, FALSE>> :> "grant_and_step_down")
-                   @@ ((<<"gt", "other_candidate", "ahead", FALSE, TRUE>> :> "grant_and_step_down"
-                        @@ <<"gt", "other_candidate", "ahead", TRUE, FALSE>> :> "grant_pre_vote")
-                       @@ <<"gt", "other_candidate", "ahead", TRUE, TRUE>> :> "reject"))))))
+  ((((((((<<"lt", "none", "behind", FALSE, FALSE, FALSE>> :> "reject"
+          @@ <<"lt", "none", "behind", FALSE, FALSE, TRUE>> :> "reject")
+         @@ (<<"lt", "none", "behind", FALSE, TRUE, FALSE>> :> "reject"
+             @@ <<"lt", "none", "behind", FALSE, TRUE, TRUE>> :> "reject"))
+        @@ ((<<"lt", "none", "behind", TRUE, FALSE, FALSE>> :> "reject"
+             @@ <<"lt", "none", "behind", TRUE, FALSE, TRUE>> :> "reject")
+            @@ <<"lt", "none", "behind", TRUE, TRUE, FALSE>> :> "reject"))
+       @@ (((<<"lt", "none", "behind", TRUE, TRUE, TRUE>> :> "reject"
+             @@ <<"lt", "none", "equal", FALSE, FALSE, FALSE>> :> "reject")
+            @@ (<<"lt", "none", "equal", FALSE, FALSE, TRUE>> :> "reject"
+                @@ <<"lt", "none", "equal", FALSE, TRUE, FALSE>> :> "reject"))
+           @@ ((<<"lt", "none", "equal", FALSE, TRUE, TRUE>> :> "reject"
+                @@ <<"lt", "none", "equal", TRUE, FALSE, FALSE>> :> "reject")
+               @@ <<"lt", "none", "equal", TRUE, FALSE, TRUE>> :> "reject")))
+      @@ ((((<<"lt", "none", "equal", TRUE, TRUE, FALSE>> :> "reject"
+             @@ <<"lt", "none", "equal", TRUE, TRUE, TRUE>> :> "reject")
+            @@ (<<"lt", "none", "ahead", FALSE, FALSE, FALSE>> :> "reject"
+                @@ <<"lt", "none", "ahead", FALSE, FALSE, TRUE>> :> "reject"))
+           @@ ((<<"lt", "none", "ahead", FALSE, TRUE, FALSE>> :> "reject"
+                @@ <<"lt", "none", "ahead", FALSE, TRUE, TRUE>> :> "reject")
+               @@ <<"lt", "none", "ahead", TRUE, FALSE, FALSE>> :> "reject"))
+          @@ (((<<"lt", "none", "ahead", TRUE, FALSE, TRUE>> :> "reject"
+                @@ <<"lt", "none", "ahead", TRUE, TRUE, FALSE>> :> "reject")
+               @@ <<"lt", "none", "ahead", TRUE, TRUE, TRUE>> :> "reject")
+              @@ ((<<"lt", "same_candidate", "behind", FALSE, FALSE, FALSE>> :> "reject"
+                   @@ <<"lt", "same_candidate", "behind", FALSE, FALSE, TRUE>> :> "reject")
+                  @@ <<"lt", "same_candidate", "behind", FALSE, TRUE, FALSE>> :> "reject"))))
+     @@ (((((<<"lt", "same_candidate", "behind", FALSE, TRUE, TRUE>> :> "reject"
+             @@ <<"lt", "same_candidate", "behind", TRUE, FALSE, FALSE>> :> "reject")
+            @@ (<<"lt", "same_candidate", "behind", TRUE, FALSE, TRUE>> :> "reject"
+                @@ <<"lt", "same_candidate", "behind", TRUE, TRUE, FALSE>> :> "reject"))
+           @@ ((<<"lt", "same_candidate", "behind", TRUE, TRUE, TRUE>> :> "reject"
+                @@ <<"lt", "same_candidate", "equal", FALSE, FALSE, FALSE>> :> "reject")
+               @@ <<"lt", "same_candidate", "equal", FALSE, FALSE, TRUE>> :> "reject"))
+          @@ (((<<"lt", "same_candidate", "equal", FALSE, TRUE, FALSE>> :> "reject"
+                @@ <<"lt", "same_candidate", "equal", FALSE, TRUE, TRUE>> :> "reject")
+               @@ (<<"lt", "same_candidate", "equal", TRUE, FALSE, FALSE>> :> "reject"
+                   @@ <<"lt", "same_candidate", "equal", TRUE, FALSE, TRUE>> :> "reject"))
+              @@ ((<<"lt", "same_candidate", "equal", TRUE, TRUE, FALSE>> :> "reject"
+                   @@ <<"lt", "same_candidate", "equal", TRUE, TRUE, TRUE>> :> "reject")
+                  @@ <<"lt", "same_candidate", "ahead", FALSE, FALSE, FALSE>> :> "reject")))
+         @@ ((((<<"lt", "same_candidate", "ahead", FALSE, FALSE, TRUE>> :> "reject"
+                @@ <<"lt", "same_candidate", "ahead", FALSE, TRUE, FALSE>> :> "reject")
+               @@ (<<"lt", "same_candidate", "ahead", FALSE, TRUE, TRUE>> :> "reject"
+                   @@ <<"lt", "same_candidate", "ahead", TRUE, FALSE, FALSE>> :> "reject"))
+              @@ ((<<"lt", "same_candidate", "ahead", TRUE, FALSE, TRUE>> :> "reject"
+                   @@ <<"lt", "same_candidate", "ahead", TRUE, TRUE, FALSE>> :> "reject")
+                  @@ <<"lt", "same_candidate", "ahead", TRUE, TRUE, TRUE>> :> "reject"))
+             @@ (((<<"lt", "other_candidate", "behind", FALSE, FALSE, FALSE>> :> "reject"
+                   @@ <<"lt", "other_candidate", "behind", FALSE, FALSE, TRUE>> :> "reject")
+                  @@ <<"lt", "other_candidate", "behind", FALSE, TRUE, FALSE>> :> "reject")
+                 @@ ((<<"lt", "other_candidate", "behind", FALSE, TRUE, TRUE>> :> "reject"
+                      @@ <<"lt", "other_candidate", "behind", TRUE, FALSE, FALSE>> :> "reject")
+                     @@ <<"lt", "other_candidate", "behind", TRUE, FALSE, TRUE>> :> "reject")))))
+    @@ ((((((<<"lt", "other_candidate", "behind", TRUE, TRUE, FALSE>> :> "reject"
+             @@ <<"lt", "other_candidate", "behind", TRUE, TRUE, TRUE>> :> "reject")
+            @@ (<<"lt", "other_candidate", "equal", FALSE, FALSE, FALSE>> :> "reject"
+                @@ <<"lt", "other_candidate", "equal", FALSE, FALSE, TRUE>> :> "reject"))
+           @@ ((<<"lt", "other_candidate", "equal", FALSE, TRUE, FALSE>> :> "reject"
+                @@ <<"lt", "other_candidate", "equal", FALSE, TRUE, TRUE>> :> "reject")
+               @@ <<"lt", "other_candidate", "equal", TRUE, FALSE, FALSE>> :> "reject"))
+          @@ (((<<"lt", "other_candidate", "equal", TRUE, FALSE, TRUE>> :> "reject"
+                @@ <<"lt", "other_candidate", "equal", TRUE, TRUE, FALSE>> :> "reject")
+               @@ (<<"lt", "other_candidate", "equal", TRUE, TRUE, TRUE>> :> "reject"
+                   @@ <<"lt", "other_candidate", "ahead", FALSE, FALSE, FALSE>> :> "reject"))
+              @@ ((<<"lt", "other_candidate", "ahead", FALSE, FALSE, TRUE>> :> "reject"
+                   @@ <<"lt", "other_candidate", "ahead", FALSE, TRUE, FALSE>> :> "reject")
+                  @@ <<"lt", "other_candidate", "ahead", FALSE, TRUE, TRUE>> :> "reject")))
+         @@ ((((<<"lt", "other_candidate", "ahead", TRUE, FALSE, FALSE>> :> "reject"
+                @@ <<"lt", "other_candidate", "ahead", TRUE, FALSE, TRUE>> :> "reject")
+               @@ (<<"lt", "other_candidate", "ahead", TRUE, TRUE, FALSE>> :> "reject"
+                   @@ <<"lt", "other_candidate", "ahead", TRUE, TRUE, TRUE>> :> "reject"))
+              @@ ((<<"eq", "none", "behind", FALSE, FALSE, FALSE>> :> "reject"
+                   @@ <<"eq", "none", "behind", FALSE, FALSE, TRUE>> :> "reject")
+                  @@ <<"eq", "none", "behind", FALSE, TRUE, FALSE>> :> "reject"))
+             @@ (((<<"eq", "none", "behind", FALSE, TRUE, TRUE>> :> "reject"
+                   @@ <<"eq", "none", "behind", TRUE, FALSE, FALSE>> :> "reject")
+                  @@ <<"eq", "none", "behind", TRUE, FALSE, TRUE>> :> "reject")
+                 @@ ((<<"eq", "none", "behind", TRUE, TRUE, FALSE>> :> "reject"
+                      @@ <<"eq", "none", "behind", TRUE, TRUE, TRUE>> :> "reject")
+                     @@ <<"eq", "none", "equal", FALSE, FALSE, FALSE>> :> "grant"))))
+        @@ (((((<<"eq", "none", "equal", FALSE, FALSE, TRUE>> :> "grant"
+                @@ <<"eq", "none", "equal", FALSE, TRUE, FALSE>> :> "reject")
+               @@ (<<"eq", "none", "equal", FALSE, TRUE, TRUE>> :> "grant"
+                   @@ <<"eq", "none", "equal", TRUE, FALSE, FALSE>> :> "grant_pre_vote"))
+              @@ ((<<"eq", "none", "equal", TRUE, FALSE, TRUE>> :> "grant_pre_vote"
+                   @@ <<"eq", "none", "equal", TRUE, TRUE, FALSE>> :> "reject")
+                  @@ <<"eq", "none", "equal", TRUE, TRUE, TRUE>> :> "grant_pre_vote"))
+             @@ (((<<"eq", "none", "ahead", FALSE, FALSE, FALSE>> :> "grant"
+                   @@ <<"eq", "none", "ahead", FALSE, FALSE, TRUE>> :> "grant")
+                  @@ (<<"eq", "none", "ahead", FALSE, TRUE, FALSE>> :> "reject"
+                      @@ <<"eq", "none", "ahead", FALSE, TRUE, TRUE>> :> "grant"))
+                 @@ ((<<"eq", "none", "ahead", TRUE, FALSE, FALSE>> :> "grant_pre_vote"
+                      @@ <<"eq", "none", "ahead", TRUE, FALSE, TRUE>> :> "grant_pre_vote")
+                     @@ <<"eq", "none", "ahead", TRUE, TRUE, FALSE>> :> "reject")))
+            @@ ((((<<"eq", "none", "ahead", TRUE, TRUE, TRUE>> :> "grant_pre_vote"
+                   @@ <<"eq", "same_candidate", "behind", FALSE, FALSE, FALSE>> :> "reject")
+                  @@ (<<"eq", "same_candidate", "behind", FALSE, FALSE, TRUE>> :> "reject"
+                      @@ <<"eq", "same_candidate", "behind", FALSE, TRUE, FALSE>> :> "reject"))
+                 @@ ((<<"eq", "same_candidate", "behind", FALSE, TRUE, TRUE>> :> "reject"
+                      @@ <<"eq", "same_candidate", "behind", TRUE, FALSE, FALSE>> :> "reject")
+                     @@ <<"eq", "same_candidate", "behind", TRUE, FALSE, TRUE>> :> "reject"))
+                @@ (((<<"eq", "same_candidate", "behind", TRUE, TRUE, FALSE>> :> "reject"
+                      @@ <<"eq", "same_candidate", "behind", TRUE, TRUE, TRUE>> :> "reject")
+                     @@ <<"eq", "same_candidate", "equal", FALSE, FALSE, FALSE>> :> "grant")
+                    @@ ((<<"eq", "same_candidate", "equal", FALSE, FALSE, TRUE>> :> "grant"
+                         @@ <<"eq", "same_candidate", "equal", FALSE, TRUE, FALSE>> :> "reject")
+                        @@ <<"eq", "same_candidate", "equal", FALSE, TRUE, TRUE>> :> "grant"))))))
+   @@ (((((((<<"eq", "same_candidate", "equal", TRUE, FALSE, FALSE>> :> "grant_pre_vote"
+             @@ <<"eq", "same_candidate", "equal", TRUE, FALSE, TRUE>> :> "grant_pre_vote")
+            @@ (<<"eq", "same_candidate", "equal", TRUE, TRUE, FALSE>> :> "reject"
+                @@ <<"eq", "same_candidate", "equal", TRUE, TRUE, TRUE>> :> "grant_pre_vote"))
+           @@ ((<<"eq", "same_candidate", "ahead", FALSE, FALSE, FALSE>> :> "grant"
+                @@ <<"eq", "same_candidate", "ahead", FALSE, FALSE, TRUE>> :> "grant")
+               @@ <<"eq", "same_candidate", "ahead", FALSE, TRUE, FALSE>> :> "reject"))
+          @@ (((<<"eq", "same_candidate", "ahead", FALSE, TRUE, TRUE>> :> "grant"
+                @@ <<"eq", "same_candidate", "ahead", TRUE, FALSE, FALSE>> :> "grant_pre_vote")
+               @@ (<<"eq", "same_candidate", "ahead", TRUE, FALSE, TRUE>> :> "grant_pre_vote"
+                   @@ <<"eq", "same_candidate", "ahead", TRUE, TRUE, FALSE>> :> "reject"))
+              @@ ((<<"eq", "same_candidate", "ahead", TRUE, TRUE, TRUE>> :> "grant_pre_vote"
+                   @@ <<"eq", "other_candidate", "behind", FALSE, FALSE, FALSE>> :> "reject")
+                  @@ <<"eq", "other_candidate", "behind", FALSE, FALSE, TRUE>> :> "reject")))
+         @@ ((((<<"eq", "other_candidate", "behind", FALSE, TRUE, FALSE>> :> "reject"
+                @@ <<"eq", "other_candidate", "behind", FALSE, TRUE, TRUE>> :> "reject")
+               @@ (<<"eq", "other_candidate", "behind", TRUE, FALSE, FALSE>> :> "reject"
+                   @@ <<"eq", "other_candidate", "behind", TRUE, FALSE, TRUE>> :> "reject"))
+              @@ ((<<"eq", "other_candidate", "behind", TRUE, TRUE, FALSE>> :> "reject"
+                   @@ <<"eq", "other_candidate", "behind", TRUE, TRUE, TRUE>> :> "reject")
+                  @@ <<"eq", "other_candidate", "equal", FALSE, FALSE, FALSE>> :> "reject"))
+             @@ (((<<"eq", "other_candidate", "equal", FALSE, FALSE, TRUE>> :> "reject"
+                   @@ <<"eq", "other_candidate", "equal", FALSE, TRUE, FALSE>> :> "reject")
+                  @@ <<"eq", "other_candidate", "equal", FALSE, TRUE, TRUE>> :> "reject")
+                 @@ ((<<"eq", "other_candidate", "equal", TRUE, FALSE, FALSE>> :> "grant_pre_vote"
+                      @@ <<"eq", "other_candidate", "equal", TRUE, FALSE, TRUE>> :> "grant_pre_vote")
+                     @@ <<"eq", "other_candidate", "equal", TRUE, TRUE, FALSE>> :> "reject"))))
+        @@ (((((<<"eq", "other_candidate", "equal", TRUE, TRUE, TRUE>> :> "grant_pre_vote"
+                @@ <<"eq", "other_candidate", "ahead", FALSE, FALSE, FALSE>> :> "reject")
+               @@ (<<"eq", "other_candidate", "ahead", FALSE, FALSE, TRUE>> :> "reject"
+                   @@ <<"eq", "other_candidate", "ahead", FALSE, TRUE, FALSE>> :> "reject"))
+              @@ ((<<"eq", "other_candidate", "ahead", FALSE, TRUE, TRUE>> :> "reject"
+                   @@ <<"eq", "other_candidate", "ahead", TRUE, FALSE, FALSE>> :> "grant_pre_vote")
+                  @@ <<"eq", "other_candidate", "ahead", TRUE, FALSE, TRUE>> :> "grant_pre_vote"))
+             @@ (((<<"eq", "other_candidate", "ahead", TRUE, TRUE, FALSE>> :> "reject"
+                   @@ <<"eq", "other_candidate", "ahead", TRUE, TRUE, TRUE>> :> "grant_pre_vote")
+                  @@ (<<"gt", "none", "behind", FALSE, FALSE, FALSE>> :> "step_down_reject"
+                      @@ <<"gt", "none", "behind", FALSE, FALSE, TRUE>> :> "step_down_reject"))
+                 @@ ((<<"gt", "none", "behind", FALSE, TRUE, FALSE>> :> "reject"
+                      @@ <<"gt", "none", "behind", FALSE, TRUE, TRUE>> :> "step_down_reject")
+                     @@ <<"gt", "none", "behind", TRUE, FALSE, FALSE>> :> "reject")))
+            @@ ((((<<"gt", "none", "behind", TRUE, FALSE, TRUE>> :> "reject"
+                   @@ <<"gt", "none", "behind", TRUE, TRUE, FALSE>> :> "reject")
+                  @@ (<<"gt", "none", "behind", TRUE, TRUE, TRUE>> :> "reject"
+                      @@ <<"gt", "none", "equal", FALSE, FALSE, FALSE>> :> "grant_and_step_down"))
+                 @@ ((<<"gt", "none", "equal", FALSE, FALSE, TRUE>> :> "grant_and_step_down"
+                      @@ <<"gt", "none", "equal", FALSE, TRUE, FALSE>> :> "reject")
+                     @@ <<"gt", "none", "equal", FALSE, TRUE, TRUE>> :> "grant_and_step_down"))
+                @@ (((<<"gt", "none", "equal", TRUE, FALSE, FALSE>> :> "grant_pre_vote"
+                      @@ <<"gt", "none", "equal", TRUE, FALSE, TRUE>> :> "grant_pre_vote")
+                     @@ <<"gt", "none", "equal", TRUE, TRUE, FALSE>> :> "reject")
+                    @@ ((<<"gt", "none", "equal", TRUE, TRUE, TRUE>> :> "grant_pre_vote"
+                         @@ <<"gt", "none", "ahead", FALSE, FALSE, FALSE>> :> "grant_and_step_down")
+                        @@ <<"gt", "none", "ahead", FALSE, FALSE, TRUE>> :> "grant_and_step_down")))))
+       @@ ((((((<<"gt", "none", "ahead", FALSE, TRUE, FALSE>> :> "reject"
+                @@ <<"gt", "none", "ahead", FALSE, TRUE, TRUE>> :> "grant_and_step_down")
+               @@ (<<"gt", "none", "ahead", TRUE, FALSE, FALSE>> :> "grant_pre_vote"
+                   @@ <<"gt", "none", "ahead", TRUE, FALSE, TRUE>> :> "grant_pre_vote"))
+              @@ ((<<"gt", "none", "ahead", TRUE, TRUE, FALSE>> :> "reject"
+                   @@ <<"gt", "none", "ahead", TRUE, TRUE, TRUE>> :> "grant_pre_vote")
+                  @@ <<"gt", "same_candidate", "behind", FALSE, FALSE, FALSE>> :> "step_down_reject"))
+             @@ (((<<"gt", "same_candidate", "behind", FALSE, FALSE, TRUE>> :> "step_down_reject"
+                   @@ <<"gt", "same_candidate", "behind", FALSE, TRUE, FALSE>> :> "reject")
+                  @@ (<<"gt", "same_candidate", "behind", FALSE, TRUE, TRUE>> :> "step_down_reject"
+                      @@ <<"gt", "same_candidate", "behind", TRUE, FALSE, FALSE>> :> "reject"))
+                 @@ ((<<"gt", "same_candidate", "behind", TRUE, FALSE, TRUE>> :> "reject"
+                      @@ <<"gt", "same_candidate", "behind", TRUE, TRUE, FALSE>> :> "reject")
+                     @@ <<"gt", "same_candidate", "behind", TRUE, TRUE, TRUE>> :> "reject")))
+            @@ ((((<<"gt", "same_candidate", "equal", FALSE, FALSE, FALSE>> :> "grant_and_step_down"
+                   @@ <<"gt", "same_candidate", "equal", FALSE, FALSE, TRUE>> :> "grant_and_step_down")
+                  @@ (<<"gt", "same_candidate", "equal", FALSE, TRUE, FALSE>> :> "reject"
+                      @@ <<"gt", "same_candidate", "equal", FALSE, TRUE, TRUE>> :> "grant_and_step_down"))
+                 @@ ((<<"gt", "same_candidate", "equal", TRUE, FALSE, FALSE>> :> "grant_pre_vote"
+                      @@ <<"gt", "same_candidate", "equal", TRUE, FALSE, TRUE>> :> "grant_pre_vote")
+                     @@ <<"gt", "same_candidate", "equal", TRUE, TRUE, FALSE>> :> "reject"))
+                @@ (((<<"gt", "same_candidate", "equal", TRUE, TRUE, TRUE>> :> "grant_pre_vote"
+                      @@ <<"gt", "same_candidate", "ahead", FALSE, FALSE, FALSE>> :> "grant_and_step_down")
+                     @@ <<"gt", "same_candidate", "ahead", FALSE, FALSE, TRUE>> :> "grant_and_step_down")
+                    @@ ((<<"gt", "same_candidate", "ahead", FALSE, TRUE, FALSE>> :> "reject"
+                         @@ <<"gt", "same_candidate", "ahead", FALSE, TRUE, TRUE>> :> "grant_and_step_down")
+                        @@ <<"gt", "same_candidate", "ahead", TRUE, FALSE, FALSE>> :> "grant_pre_vote"))))
+           @@ (((((<<"gt", "same_candidate", "ahead", TRUE, FALSE, TRUE>> :> "grant_pre_vote"
+                   @@ <<"gt", "same_candidate", "ahead", TRUE, TRUE, FALSE>> :> "reject")
+                  @@ (<<"gt", "same_candidate", "ahead", TRUE, TRUE, TRUE>> :> "grant_pre_vote"
+                      @@ <<"gt", "other_candidate", "behind", FALSE, FALSE, FALSE>> :> "step_down_reject"))
+                 @@ ((<<"gt", "other_candidate", "behind", FALSE, FALSE, TRUE>> :> "step_down_reject"
+                      @@ <<"gt", "other_candidate", "behind", FALSE, TRUE, FALSE>> :> "reject")
+                     @@ <<"gt", "other_candidate", "behind", FALSE, TRUE, TRUE>> :> "step_down_reject"))
+                @@ (((<<"gt", "other_candidate", "behind", TRUE, FALSE, FALSE>> :> "reject"
+                      @@ <<"gt", "other_candidate", "behind", TRUE, FALSE, TRUE>> :> "reject")
+                     @@ (<<"gt", "other_candidate", "behind", TRUE, TRUE, FALSE>> :> "reject"
+                         @@ <<"gt", "other_candidate", "behind", TRUE, TRUE, TRUE>> :> "reject"))
+                    @@ ((<<"gt", "other_candidate", "equal", FALSE, FALSE, FALSE>> :> "grant_and_step_down"
+                         @@ <<"gt", "other_candidate", "equal", FALSE, FALSE, TRUE>> :> "grant_and_step_down")
+                        @@ <<"gt", "other_candidate", "equal", FALSE, TRUE, FALSE>> :> "reject")))
+               @@ ((((<<"gt", "other_candidate", "equal", FALSE, TRUE, TRUE>> :> "grant_and_step_down"
+                      @@ <<"gt", "other_candidate", "equal", TRUE, FALSE, FALSE>> :> "grant_pre_vote")
+                     @@ (<<"gt", "other_candidate", "equal", TRUE, FALSE, TRUE>> :> "grant_pre_vote"
+                         @@ <<"gt", "other_candidate", "equal", TRUE, TRUE, FALSE>> :> "reject"))
+                    @@ ((<<"gt", "other_candidate", "equal", TRUE, TRUE, TRUE>> :> "grant_pre_vote"
+                         @@ <<"gt", "other_candidate", "ahead", FALSE, FALSE, FALSE>> :> "grant_and_step_down")
+                        @@ <<"gt", "other_candidate", "ahead", FALSE, FALSE, TRUE>> :> "grant_and_step_down"))
+                   @@ (((<<"gt", "other_candidate", "ahead", FALSE, TRUE, FALSE>> :> "reject"
+                         @@ <<"gt", "other_candidate", "ahead", FALSE, TRUE, TRUE>> :> "grant_and_step_down")
+                        @@ <<"gt", "other_candidate", "ahead", TRUE, FALSE, FALSE>> :> "grant_pre_vote")
+                       @@ ((<<"gt", "other_candidate", "ahead", TRUE, FALSE, TRUE>> :> "grant_pre_vote"
+                            @@ <<"gt", "other_candidate", "ahead", TRUE, TRUE, FALSE>> :> "reject")
+                           @@ <<"gt", "other_candidate", "ahead", TRUE, TRUE, TRUE>> :> "grant_pre_vote")))))))
 
-voteDecision(msg_term_cmp, vote_state, log_cmp, is_pre_vote, leader_fresh) ==
-  voteDecision_table[<<msg_term_cmp, vote_state, log_cmp, is_pre_vote, leader_fresh>>]
+voteDecision(msg_term_cmp, vote_state, log_cmp, is_pre_vote, leader_fresh, is_forced) ==
+  voteDecision_table[<<msg_term_cmp, vote_state, log_cmp, is_pre_vote, leader_fresh, is_forced>>]
 
 ====

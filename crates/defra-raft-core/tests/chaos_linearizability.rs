@@ -812,8 +812,8 @@ fn live_membership_rotation_under_chaos_preserves_linearizability() {
     let all_dids: Vec<String> = (0..6).map(|i| format!("did:key:n{i}")).collect();
     let init_voters = all_dids[0..3].to_vec();
     let mut cluster = ChaosCluster::new(6, 9001);
-    for i in 0..6 {
-        let mut cfg = RaftConfig::new(&all_dids[i]);
+    for (i, did) in all_dids.iter().enumerate() {
+        let mut cfg = RaftConfig::new(did);
         cfg.election_timeout_ticks = rng.gen_range(5, 11);
         cfg.heartbeat_interval_ticks = 2;
         cfg.snapshot_chunk_bytes = 64;

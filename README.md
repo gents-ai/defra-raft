@@ -7,14 +7,14 @@ Install the `gents/defra_raft` pack on any P2P-enabled Gents nodes and Gents's `
 - **Crash-durable local WAL (`x/pack/gents/raft_actor/`)**: HardState, log entries, and snapshots commit atomically in a single `RegolithStore` `Immediate` transaction (`kv_batch`) before any network RPC leaves the node.
 - **DID-verified P2P RPC streams**: rides DefraDB's multiplexed `defra-pinc` protocols (`/gents/pack-stream/1` Control and `/gents/pack-stream-bulk/1` Bulk) via Gents's `PackStreamRouter` (`resolve_peer_identity`) with strict anti-spoofing verification (`verified_from_did == envelope.from_did == msg.sender_did()`).
 - **Native DefraDB views & DAG-anchored checkpoints**: projects `RaftPeer`, `RaftGroupStatus`, `RaftGroupConfig`, `RaftKvView`, `RaftLeaseView`, `RaftTaskView`, and `RaftCheckpoint`, and processes `caller_did`-stamped `RaftCommand` documents.
-- **Model-first verification**: Lean 4 (`v4.18.0`, zero Mathlib, zero `sorry`), TLA+ (**20** non-vacuous Green/Red TLC configs), **30** Rust Lean conformance & structural rules (enforcing zero `tokio` and zero native runtime dependencies), and native Gents `eval_definitions` (`pack/cases/*.json`).
+- **Model-first verification**: Lean 4 (`v4.18.0`, zero Mathlib, zero `sorry`), TLA+ (**22** non-vacuous Green/Red TLC configs), **30** Rust Lean conformance & structural rules (enforcing zero `tokio` and zero native runtime dependencies), `etcd-io/raft` edge-case & 121-seed WGL linearizability chaos suites, Jepsen Maelstrom `lin-kv` + Knossos, and native Gents `eval_definitions` (`pack/cases/*.json`).
 
 ## Workspace Layout
 
 | Path | Role |
 | --- | --- |
 | `proofs/lean/DefraRaft/` | Lean 4 proofs (`Decisions`, `Raft`, `Coordination`, `Recovery/Checkpoints`) & `@[conformance_family]` contract emitter |
-| `proofs/tla/` | `RaftSafety.tla`, `RaftReconfig.tla` (incl. Ongaro 2015 split-brain check), `CoordinationSafety.tla`, `RecoverySafety.tla` + 20 Green/Red TLC configs |
+| `proofs/tla/` | `RaftSafety.tla`, `RaftReconfig.tla` (incl. Ongaro 2015 split-brain check), `CoordinationSafety.tla`, `RecoverySafety.tla` + 22 Green/Red TLC configs |
 | `crates/defra-raft-core` | Pure, zero-IO, `wasm32-wasip1`-ready Multi-Raft state machine, chunked SHA-256 snapshot transfer, bounded `AppendEntries` batching, `request_id` dedup, monotonic leader clocks, coordination SM (`KV/CAS`, fenced leases, durable task queue, barriers, quorum votes), and DAG checkpoint recovery |
 | `crates/defra-raft-conformance` | 1:1 Lean -> Rust conformance harness + schema/TLA freshness + zero-`tokio` dependency checks |
 | `pack/plugins/raft/` | Stateless `etcdctl`-style agent CLI/tool WASM plugin (`raft.afb`, `{argv, options}` / `tools.raft.*`) + 6 pack tests (`tests/*.json`) |
@@ -45,7 +45,7 @@ await tools.raft.queue.ack("amygdala-jobs", "job-001", {
 ## Verification
 
 ```bash
-make verify      # Lean zero-sorry + lake build + 20 TLA+ Green/Red TLC configs + 30 conformance & zero-tokio checks + 100-seed WGL linearizability chaos fuzzer + core simulations + raft_actor tests + wasm32-wasip1 .afb build
+make verify      # Lean zero-sorry + lake build + 22 TLA+ Green/Red TLC configs + 30 conformance & zero-tokio checks + 121-seed WGL linearizability chaos fuzzer + etcd-io/raft edge cases + core simulations + raft_actor tests + wasm32-wasip1 .afb build
 make maelstrom   # Runs Jepsen Maelstrom lin-kv + Knossos linearizability checker under 3-node and 5-node --nemesis partition chaos
 make actor-build # Compiles pack/plugins/raft_actor -> pack/plugins/raft_actor.afb (wasm32-wasip1, LTO-stripped)
 make pack-build  # Builds and checks the gents/defra_raft pack archive

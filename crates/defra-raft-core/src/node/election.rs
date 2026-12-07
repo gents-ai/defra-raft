@@ -11,7 +11,12 @@ use super::{
 };
 
 impl RaftNode {
-    pub(super) fn start_campaign(&mut self, pre_vote: bool, actions: &mut Vec<RaftAction>) {
+    pub(super) fn start_campaign(
+        &mut self,
+        pre_vote: bool,
+        force: bool,
+        actions: &mut Vec<RaftAction>,
+    ) {
         if pre_vote {
             self.role = Role::PreCandidate;
             self.pre_votes_granted.clear();
@@ -31,7 +36,7 @@ impl RaftNode {
         let tally = if pre_vote { self.pre_votes_granted.len() } else { self.votes_granted.len() };
         if is_quorum(tally, self.conf.voters.len()) {
             if pre_vote {
-                self.start_campaign(false, actions);
+                self.start_campaign(false, false, actions);
             } else {
                 self.become_leader(actions);
             }
@@ -43,6 +48,7 @@ impl RaftNode {
             candidate_did: self.cfg.self_did.clone(),
             last_log_index: self.last_index(),
             last_log_term: self.last_term(),
+            force: !pre_vote && force,
         };
         for peer in self.conf.voters.clone() {
             if peer == self.cfg.self_did {
@@ -72,6 +78,7 @@ impl RaftNode {
         self.match_index.clear();
         self.snap_progress.clear();
         self.lead_transferee = None;
+        self.lead_transferee_elapsed = 0;
         self.incoming_snap = None;
         for peer in self.conf.all_peers() {
             self.next_index.insert(peer.to_owned(), next_idx);
@@ -97,6 +104,7 @@ impl RaftNode {
         }
         let mut actions = Vec::new();
         self.lead_transferee = Some(target_did.to_owned());
+        self.lead_transferee_elapsed = 0;
         if self.match_index(target_did) >= self.last_index() {
             self.send_timeout_now(target_did.to_owned(), &mut actions);
         } else {
@@ -127,14 +135,15 @@ impl RaftNode {
         };
 
         let (granted, resp_term) = if pre_vote {
-            let verdict = vote_decision(t_cmp, v_state, l_cmp, true, self.leader_fresh);
+            let verdict = vote_decision(t_cmp, v_state, l_cmp, true, self.leader_fresh, false);
             let ok = is_voter && verdict == VoteGrant::GrantPreVote;
             let term = if ok { req.term } else { self.hard_state.current_term.max(req.term) };
             (ok, term)
         } else if !is_voter {
             (false, self.hard_state.current_term)
         } else {
-            let ok = match vote_decision(t_cmp, v_state, l_cmp, false, false) {
+            let ok = match vote_decision(t_cmp, v_state, l_cmp, false, self.leader_fresh, req.force)
+            {
                 VoteGrant::GrantAndStepDown => {
                     self.step_down(req.term, Some(req.candidate_did.clone()), None, actions);
                     self.leader_fresh = false;
@@ -183,7 +192,7 @@ impl RaftNode {
         if resp.term == self.hard_state.current_term + 1 && resp.granted && is_voter {
             self.pre_votes_granted.insert(resp.from_did);
             if is_quorum(self.pre_votes_granted.len(), self.conf.voters.len()) {
-                self.start_campaign(false, actions);
+                self.start_campaign(false, false, actions);
             }
         }
     }

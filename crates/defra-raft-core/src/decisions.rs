@@ -93,11 +93,12 @@ pub fn vote_decision(
     log_cmp: LogOrder,
     is_pre_vote: bool,
     leader_fresh: bool,
+    is_forced: bool,
 ) -> VoteGrant {
+    if leader_fresh && !is_forced {
+        return VoteGrant::Reject;
+    }
     if is_pre_vote {
-        if leader_fresh {
-            return VoteGrant::Reject;
-        }
         return match (msg_term_cmp, log_cmp) {
             (Ord::Lt, _) | (_, LogOrder::Behind) => VoteGrant::Reject,
             _ => VoteGrant::GrantPreVote,

@@ -292,9 +292,9 @@ where
     fields.insert("election_timeout_max_ticks".into(), json!(gql_i64(t.election_timeout_max_ticks)));
     fields.insert("heartbeat_interval_ticks".into(), json!(gql_i64(t.heartbeat_interval_ticks)));
     fields.insert("snapshot_threshold_entries".into(), json!(gql_i64(t.snapshot_threshold_entries)));
-    fields.insert("max_entries_per_append".into(), json!(gql_i64(t.max_entries_per_append as u64)));
-    fields.insert("max_append_bytes".into(), json!(gql_i64(t.max_append_bytes as u64)));
-    fields.insert("snapshot_chunk_bytes".into(), json!(gql_i64(t.snapshot_chunk_bytes as u64)));
+    fields.insert("max_entries_per_append".into(), json!(gql_i64(t.max_entries_per_append)));
+    fields.insert("max_append_bytes".into(), json!(gql_i64(t.max_append_bytes)));
+    fields.insert("snapshot_chunk_bytes".into(), json!(gql_i64(t.snapshot_chunk_bytes)));
     upsert_group_singleton(host, "RaftGroupConfig", group_id, fields);
 }
 

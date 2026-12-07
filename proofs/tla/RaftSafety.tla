@@ -13,7 +13,8 @@ CONSTANTS
   BugCommitPrevTerm,
   BugVoteTwice,
   BugSkipLogCheck,
-  BugLoseVoteOnCrash
+  BugLoseVoteOnCrash,
+  BugIgnoreLeaderFresh
 
 VARIABLES
   \* Durable state (persisted to Regolith WAL before replying)
@@ -96,7 +97,7 @@ HandlePreVoteReq(m) ==
          tCmp == CmpNat(m.term, currentTerm[n])
          lCmp == IF BugSkipLogCheck THEN "equal"
                  ELSE CompareLog(m.lastTerm, m.lastIndex, LastTerm(log[n]), LastIndex(log[n]))
-         verdict == voteDecision(tCmp, VoteStateOf(votedFor[n], m.from), lCmp, TRUE, leaderFresh[n])
+         verdict == voteDecision(tCmp, VoteStateOf(votedFor[n], m.from), lCmp, TRUE, leaderFresh[n], FALSE)
          granted == (verdict = "grant_pre_vote")
          respTerm == IF granted THEN m.term
                      ELSE IF currentTerm[n] > m.term THEN currentTerm[n] ELSE m.term
@@ -154,7 +155,8 @@ HandleRequestVoteReq(m) ==
          vState == IF BugVoteTwice THEN "none" ELSE VoteStateOf(votedFor[n], m.from)
          lCmp == IF BugSkipLogCheck THEN "equal"
                  ELSE CompareLog(m.lastTerm, m.lastIndex, LastTerm(log[n]), LastIndex(log[n]))
-         verdict == voteDecision(tCmp, vState, lCmp, FALSE, FALSE)
+         effFresh == IF BugIgnoreLeaderFresh THEN FALSE ELSE leaderFresh[n]
+         verdict == voteDecision(tCmp, vState, lCmp, FALSE, effFresh, FALSE)
      IN
      /\ CASE verdict = "grant_and_step_down" ->
              /\ currentTerm' = [currentTerm EXCEPT ![n] = m.term]
@@ -393,6 +395,34 @@ InitFig8 ==
   /\ committedHistory = {}
 
 SpecFig8 == InitFig8 /\ [][Next]_vars
+
+\* Disruptive removed/partitioned server scenario (Ongaro §4.2.3 & §6.2):
+\* n1 is a healthy Leader in term 1 with majority {"n1", "n2"} holding leaderFresh = TRUE,
+\* while partitioned n3 repeatedly campaigns with higher terms (unforced RequestVoteReq).
+InitDisruptive ==
+  /\ currentTerm = [n \in Nodes |-> 1]
+  /\ votedFor = [n \in Nodes |-> IF n \in {"n1", "n2"} THEN "n1" ELSE Nil]
+  /\ log = [n \in Nodes |-> <<[term |-> 1, val |-> "v1"]>>]
+  /\ role = [n \in Nodes |-> IF n = "n1" THEN "leader" ELSE "follower"]
+  /\ commitIndex = [n \in Nodes |-> 1]
+  /\ votesGranted = [n \in Nodes |-> IF n = "n1" THEN {"n1", "n2"} ELSE {}]
+  /\ preVotesGranted = [n \in Nodes |-> {}]
+  /\ matchIndex = [n \in Nodes |-> [p \in Nodes |-> IF n = "n1" /\ p \in {"n1", "n2"} THEN 1 ELSE 0]]
+  /\ leaderFresh = [n \in Nodes |-> n \in {"n1", "n2"}]
+  /\ messages = {}
+  /\ leadersInTerm = {<<"n1", 1>>}
+  /\ committedHistory = {<<1, 1, "v1", 1>>}
+
+NextDisruptive ==
+  \/ StartElectionDirect("n3")
+  \/ \E m \in messages :
+       \/ HandleRequestVoteReq(m)
+       \/ HandleRequestVoteResp(m)
+
+SpecDisruptive == InitDisruptive /\ [][NextDisruptive]_vars
+
+HealthyLeaderNotDisrupted ==
+  role["n1"] = "leader" /\ currentTerm["n1"] = 1
 
 Symmetry == Permutations(Nodes)
 StateConstraint == Cardinality(messages) <= MaxMsgs

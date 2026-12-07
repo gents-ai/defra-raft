@@ -84,29 +84,27 @@ def termAction (msgTermCmp : Ord) (role : Role) : TermAction :=
     | .candidate => .keepRole
     | .leader => .keepRole
 
-/-- Unified `PreVote` and `RequestVote` grant decision (Ongaro Fig. 2 & §9.6).
-- `PreVote` (`isPreVote = true`): never mutates `currentTerm` or `votedFor` and
-  is rejected while the local node considers its current leader fresh.
-- `RequestVote` (`isPreVote = false`): when `msgTermCmp = .gt`, the node steps
-  down and clears `votedFor`, so it grants iff candidate's log is at least as
-  up-to-date (`logCmp != .behind`). When `msgTermCmp = .eq`, it grants only if
-  it has not voted for a different candidate and the candidate's log is at
-  least as up-to-date. -/
+/-- Unified `PreVote` and `RequestVote` grant decision (Ongaro Fig. 2, §4.2.3, §6.2 & §9.6).
+- While `leaderFresh = true` and `isForced = false`, BOTH `PreVote` and unforced
+  `RequestVote` are rejected without bumping `currentTerm` or stepping down
+  (protecting a healthy cluster from disruptive removed/partitioned servers).
+- `isForced = true` (triggered only by `TimeoutNow` leadership transfer) bypasses
+  `leaderFresh`, while still enforcing term, single-vote, and log up-to-date checks. -/
 @[conformance_function]
 def voteDecision
     (msgTermCmp : Ord)
     (voteState : VoteState)
     (logCmp : LogOrder)
     (isPreVote : Bool)
-    (leaderFresh : Bool) : VoteGrant :=
-  if isPreVote then
-    if leaderFresh then
-      .reject
-    else
-      match msgTermCmp, logCmp with
-      | .lt, _ => .reject
-      | _, .behind => .reject
-      | _, _ => .grantPreVote
+    (leaderFresh : Bool)
+    (isForced : Bool) : VoteGrant :=
+  if leaderFresh && !isForced then
+    .reject
+  else if isPreVote then
+    match msgTermCmp, logCmp with
+    | .lt, _ => .reject
+    | _, .behind => .reject
+    | _, _ => .grantPreVote
   else
     match msgTermCmp with
     | .lt => .reject
@@ -200,17 +198,17 @@ def mayServeReadIndex
 
 /-- A node can never grant a real vote to a second candidate in the same term. -/
 theorem no_double_vote_same_term
-    (logCmp : LogOrder) (leaderFresh : Bool) :
-    voteDecision .eq .otherCandidate logCmp false leaderFresh = .reject := by
-  cases logCmp <;> rfl
+    (logCmp : LogOrder) (leaderFresh isForced : Bool) :
+    voteDecision .eq .otherCandidate logCmp false leaderFresh isForced = .reject := by
+  cases leaderFresh <;> cases isForced <;> cases logCmp <;> rfl
 
 /-- `PreVote` never mutates term, never steps down the receiver, and never grants a real vote. -/
 theorem prevote_never_steps_down
-    (msgTermCmp : Ord) (voteState : VoteState) (logCmp : LogOrder) (leaderFresh : Bool) :
-    voteDecision msgTermCmp voteState logCmp true leaderFresh ≠ .grantAndStepDown ∧
-    voteDecision msgTermCmp voteState logCmp true leaderFresh ≠ .stepDownReject ∧
-    voteDecision msgTermCmp voteState logCmp true leaderFresh ≠ .grant := by
-  cases leaderFresh <;> cases msgTermCmp <;> cases voteState <;> cases logCmp <;> decide
+    (msgTermCmp : Ord) (voteState : VoteState) (logCmp : LogOrder) (leaderFresh isForced : Bool) :
+    voteDecision msgTermCmp voteState logCmp true leaderFresh isForced ≠ .grantAndStepDown ∧
+    voteDecision msgTermCmp voteState logCmp true leaderFresh isForced ≠ .stepDownReject ∧
+    voteDecision msgTermCmp voteState logCmp true leaderFresh isForced ≠ .grant := by
+  cases leaderFresh <;> cases isForced <;> cases msgTermCmp <;> cases voteState <;> cases logCmp <;> decide
 
 /-- Stale-term `AppendEntries` is always rejected. -/
 theorem append_stale_term_always_rejects (role : Role) (prevLogMatches : Bool) :
@@ -230,19 +228,26 @@ theorem read_index_requires_leader_term_quorum
     role = .leader ∧ committedInCurrentTerm = true ∧ heartbeatQuorumConfirmed = true := by
   cases role <;> cases committedInCurrentTerm <;> cases heartbeatQuorumConfirmed <;> simp_all [mayServeReadIndex]
 
-/-- A fresh leader blocks disruptive `PreVote` requests from partitioned nodes. -/
-theorem leader_fresh_blocks_prevote
-    (msgTermCmp : Ord) (voteState : VoteState) (logCmp : LogOrder) :
-    voteDecision msgTermCmp voteState logCmp true true = .reject := by
-  rfl
+/-- A fresh leader blocks BOTH disruptive `PreVote` and unforced `RequestVote` requests
+(Ongaro §4.2.3 & §6.2), without bumping `currentTerm` or stepping down. -/
+theorem leader_fresh_blocks_unforced_vote
+    (msgTermCmp : Ord) (voteState : VoteState) (logCmp : LogOrder) (isPreVote : Bool) :
+    voteDecision msgTermCmp voteState logCmp isPreVote true false = .reject := by
+  cases isPreVote <;> rfl
+
+/-- A `TimeoutNow`-forced higher-term `RequestVote` with an up-to-date log bypasses `leaderFresh`. -/
+theorem forced_vote_bypasses_leader_fresh (voteState : VoteState) :
+    voteDecision .gt voteState .equal false true true = .grantAndStepDown ∧
+    voteDecision .gt voteState .ahead false true true = .grantAndStepDown := by
+  cases voteState <;> decide
 
 /-- A candidate whose log is behind the voter's log is never granted a vote. -/
 theorem stale_log_never_granted
-    (msgTermCmp : Ord) (voteState : VoteState) (isPreVote leaderFresh : Bool) :
-    voteDecision msgTermCmp voteState .behind isPreVote leaderFresh ≠ .grant ∧
-    voteDecision msgTermCmp voteState .behind isPreVote leaderFresh ≠ .grantAndStepDown ∧
-    voteDecision msgTermCmp voteState .behind isPreVote leaderFresh ≠ .grantPreVote := by
-  cases isPreVote <;> cases leaderFresh <;> cases msgTermCmp <;> cases voteState <;> decide
+    (msgTermCmp : Ord) (voteState : VoteState) (isPreVote leaderFresh isForced : Bool) :
+    voteDecision msgTermCmp voteState .behind isPreVote leaderFresh isForced ≠ .grant ∧
+    voteDecision msgTermCmp voteState .behind isPreVote leaderFresh isForced ≠ .grantAndStepDown ∧
+    voteDecision msgTermCmp voteState .behind isPreVote leaderFresh isForced ≠ .grantPreVote := by
+  cases isPreVote <;> cases leaderFresh <;> cases isForced <;> cases msgTermCmp <;> cases voteState <;> decide
 
 /-- Leaders never commit entries from previous terms directly (Ongaro §5.4.2). -/
 theorem commit_requires_current_term (hasQuorum indexGreater : Bool) :

@@ -231,7 +231,14 @@ fn raft_decisions_term_action_conforms_to_lean() {
 #[test]
 fn raft_decisions_vote_decision_conforms_to_lean() {
     families::raft_decisions_vote_decision::replay::<LogOrder, Ord, VoteGrant, VoteState>(|i| {
-        vote_decision(i.msg_term_cmp, i.vote_state, i.log_cmp, i.is_pre_vote, i.leader_fresh)
+        vote_decision(
+            i.msg_term_cmp,
+            i.vote_state,
+            i.log_cmp,
+            i.is_pre_vote,
+            i.leader_fresh,
+            i.is_forced,
+        )
     });
 }
 

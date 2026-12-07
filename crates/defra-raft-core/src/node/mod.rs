@@ -83,6 +83,8 @@ pub struct VoteReq {
     pub candidate_did: String,
     pub last_log_index: u64,
     pub last_log_term: u64,
+    #[serde(default)]
+    pub force: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -189,6 +191,8 @@ pub enum ProposeError {
     InvalidConfChange { reason: String },
     #[error("target voter {target_did} is not in current voter set")]
     UnknownTransferTarget { target_did: String },
+    #[error("leadership transfer to {target_did} is in progress")]
+    TransferInProgress { target_did: String },
     #[error("command size {size} exceeds max {max} bytes")]
     EntryTooLarge { size: usize, max: usize },
     #[error("proposal outcome is unknown (appended at index {index} term {term} before step-down); retry with the same request_id")]
@@ -273,6 +277,7 @@ pub struct RaftNode {
     pub(super) match_index: BTreeMap<String, u64>,
     pub(super) snap_progress: BTreeMap<String, SnapTransfer>,
     pub(super) lead_transferee: Option<String>,
+    pub(super) lead_transferee_elapsed: u64,
     pub(super) check_quorum_elapsed: u64,
     pub(super) quorum_acked: BTreeSet<String>,
     pub(super) pending_reads: Vec<PendingRead>,
@@ -315,6 +320,7 @@ impl RaftNode {
             match_index: BTreeMap::new(),
             snap_progress: BTreeMap::new(),
             lead_transferee: None,
+            lead_transferee_elapsed: 0,
             check_quorum_elapsed: 0,
             quorum_acked: BTreeSet::new(),
             pending_reads: Vec::new(),
@@ -463,6 +469,7 @@ impl RaftNode {
         self.pre_votes_granted.clear();
         self.snap_progress.clear();
         self.lead_transferee = None;
+        self.lead_transferee_elapsed = 0;
         if new_leader.is_none() {
             self.leader_fresh = false;
         }
@@ -507,6 +514,13 @@ impl RaftNode {
                 for st in self.snap_progress.values_mut() {
                     st.wait_ticks = st.wait_ticks.saturating_sub(1);
                 }
+                if self.lead_transferee.is_some() {
+                    self.lead_transferee_elapsed += 1;
+                    if self.lead_transferee_elapsed >= self.cfg.election_timeout_ticks {
+                        self.lead_transferee = None;
+                        self.lead_transferee_elapsed = 0;
+                    }
+                }
                 // CheckQuorum (Ongaro §6.2)
                 self.check_quorum_elapsed += 1;
                 if self.check_quorum_elapsed >= self.cfg.election_timeout_ticks {
@@ -535,7 +549,7 @@ impl RaftNode {
                 if self.election_elapsed >= self.cfg.election_timeout_ticks {
                     self.election_elapsed = 0;
                     self.leader_fresh = false;
-                    self.start_campaign(self.cfg.pre_vote, &mut actions);
+                    self.start_campaign(self.cfg.pre_vote, false, &mut actions);
                 }
             }
         }
@@ -545,6 +559,9 @@ impl RaftNode {
     /// Propose an opaque state-machine command on the leader.
     pub fn propose_command(&mut self, data: Vec<u8>) -> Result<(u64, Vec<RaftAction>), ProposeError> {
         self.require_leader()?;
+        if let Some(target_did) = &self.lead_transferee {
+            return Err(ProposeError::TransferInProgress { target_did: target_did.clone() });
+        }
         if data.len() > MAX_COMMAND_BYTES {
             return Err(ProposeError::EntryTooLarge { size: data.len(), max: MAX_COMMAND_BYTES });
         }
@@ -571,6 +588,9 @@ impl RaftNode {
         target_addr: Option<String>,
     ) -> Result<(u64, Vec<RaftAction>), ProposeError> {
         self.require_leader()?;
+        if let Some(transferee) = &self.lead_transferee {
+            return Err(ProposeError::TransferInProgress { target_did: transferee.clone() });
+        }
         let committed_in_term = self.term_at(self.commit_index) == Some(self.hard_state.current_term);
         let target_kind = self.conf.member_kind(&target_did);
         let sole = self.conf.is_sole_voter(&target_did);
@@ -618,6 +638,7 @@ impl RaftNode {
             self.match_index.remove(&target_did);
             if self.lead_transferee.as_deref() == Some(target_did.as_str()) {
                 self.lead_transferee = None;
+                self.lead_transferee_elapsed = 0;
             }
         }
         self.maybe_advance_commit(&mut actions);
@@ -656,7 +677,7 @@ impl RaftNode {
                     && self.leader_did.as_deref() == Some(from_did.as_str())
                     && self.conf.member_kind(&self.cfg.self_did) == MemberKind::Voter
                 {
-                    self.start_campaign(false, &mut actions);
+                    self.start_campaign(false, true, &mut actions);
                 }
             }
         }
