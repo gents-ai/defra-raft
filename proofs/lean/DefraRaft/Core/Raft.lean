@@ -1,0 +1,394 @@
+import Lean
+import DefraRaft.Core.Decisions
+import DefraRaft.Conformance.Family
+
+/-! Pure Raft quorum arithmetic, log matching, suffix truncation, commit index
+advancement, and single-server DID membership configuration transitions, with
+machine-checked proofs (zero Mathlib, zero `sorry`). -/
+
+namespace RaftCore
+
+open Lean
+open RaftDecisions
+
+/-- Majority quorum predicate: `2 * votes > total`. -/
+def isQuorum (votes total : Nat) : Bool :=
+  total > 0 && 2 * votes > total
+
+/-- Count distinct elements of `voters` that appear in `votes`. -/
+def countVotes {α : Type} [BEq α] (voters votes : List α) : Nat :=
+  (voters.filter (fun v => votes.contains v)).length
+
+private theorem disjoint_filter_length_le {α : Type} (p q : α → Bool) :
+    ∀ (xs : List α),
+      (∀ x ∈ xs, !(p x && q x)) →
+      (xs.filter p).length + (xs.filter q).length ≤ xs.length
+  | [], _ => by simp
+  | x :: xs, h => by
+    have hx := h x (by simp)
+    have hxs : ∀ y ∈ xs, !(p y && q y) := fun y hy => h y (by simp [hy])
+    have ih := disjoint_filter_length_le p q xs hxs
+    cases hp : p x <;> cases hq : q x
+    · simp [List.filter, hp, hq]; omega
+    · simp [List.filter, hp, hq]; omega
+    · simp [List.filter, hp, hq]; omega
+    · simp [hp, hq] at hx
+
+/-- **Quorum Intersection Theorem (zero `sorry`)**:
+Any two majorities of `voters` share at least one common voter. -/
+theorem quorum_intersection {α : Type} [BEq α]
+    (voters votes1 votes2 : List α)
+    (h1 : 2 * countVotes voters votes1 > voters.length)
+    (h2 : 2 * countVotes voters votes2 > voters.length) :
+    ∃ v ∈ voters, votes1.contains v = true ∧ votes2.contains v = true := by
+  apply Classical.byContradiction
+  intro hnone
+  have hdisj : ∀ x ∈ voters, !(votes1.contains x && votes2.contains x) := by
+    intro x hx
+    cases h1x : votes1.contains x <;> cases h2x : votes2.contains x <;> simp
+    exact hnone ⟨x, hx, h1x, h2x⟩
+  have hle := disjoint_filter_length_le
+    (fun v => votes1.contains v) (fun v => votes2.contains v) voters hdisj
+  unfold countVotes at h1 h2
+  omega
+
+/-- Compare two `Nat`s into `RaftDecisions.Ord`. -/
+def cmpNat (a b : Nat) : Ord :=
+  if a < b then .lt else if a == b then .eq else .gt
+
+/-- Compare candidate's `(lastTerm, lastIndex)` against voter's `(lastTerm, lastIndex)`
+per Ongaro §5.4.1. -/
+def compareLog (candTerm candIdx voterTerm voterIdx : Nat) : LogOrder :=
+  if candTerm < voterTerm then
+    .behind
+  else if candTerm > voterTerm then
+    .ahead
+  else if candIdx < voterIdx then
+    .behind
+  else if candIdx == voterIdx then
+    .equal
+  else
+    .ahead
+
+/-- Minimal log entry representation for conformance verification. -/
+structure LogEntry where
+  index : Nat
+  term : Nat
+  command : String
+  deriving Repr, DecidableEq, BEq, ToJson
+
+/-- Snapshot + suffix log representation.
+`snapshotIndex` and `snapshotTerm` represent the compacted prefix;
+`entries` holds contiguous entries with indices `snapshotIndex + 1 ..`. -/
+structure LogState where
+  snapshotIndex : Nat
+  snapshotTerm : Nat
+  entries : List LogEntry
+  deriving Repr, DecidableEq, BEq, ToJson
+
+def LogState.lastIndex (log : LogState) : Nat :=
+  match log.entries.getLast? with
+  | some e => e.index
+  | none => log.snapshotIndex
+
+def LogState.lastTerm (log : LogState) : Nat :=
+  match log.entries.getLast? with
+  | some e => e.term
+  | none => log.snapshotTerm
+
+def LogState.termAt (log : LogState) (idx : Nat) : Option Nat :=
+  if idx == 0 then
+    some 0
+  else if idx == log.snapshotIndex then
+    some log.snapshotTerm
+  else if idx < log.snapshotIndex then
+    none
+  else
+    (log.entries.find? (fun e => e.index == idx)).map (·.term)
+
+/-- Whether local log contains an entry at `prevIndex` with term `prevTerm`. -/
+def LogState.prevLogMatches (log : LogState) (prevIndex prevTerm : Nat) : Bool :=
+  if prevIndex == 0 then
+    prevTerm == 0
+  else
+    match log.termAt prevIndex with
+    | some t => t == prevTerm
+    | none => false
+
+/-- Append leader entries after verifying `prevLogMatches`, truncating only when
+an existing entry at the same index has a *different* term (Ongaro Fig. 2,
+AppendEntries rules 3 & 4 — never truncate matching entries on a stale/reordered
+RPC). -/
+def LogState.applyAppend (log : LogState) (incoming : List LogEntry) : LogState :=
+  let rec go (entries : List LogEntry) : List LogEntry → List LogEntry
+    | [] => entries
+    | inc :: rest =>
+      if inc.index <= log.snapshotIndex then
+        go entries rest
+      else
+        match entries.find? (fun e => e.index == inc.index) with
+        | some existing =>
+          if existing.term == inc.term then
+            go entries rest
+          else
+            let kept := entries.filter (fun e => e.index < inc.index)
+            kept ++ (inc :: rest)
+        | none =>
+          let kept := entries.filter (fun e => e.index < inc.index)
+          kept ++ (inc :: rest)
+  { log with entries := go log.entries incoming }
+
+/-- Compact log prefix up to `(snapIdx, snapTerm)`.
+Retains any suffix entries strictly above `snapIdx` if our log already matched
+`snapTerm` at `snapIdx`; otherwise discards the log and resets to the snapshot. -/
+def LogState.installSnapshot (log : LogState) (snapIdx snapTerm : Nat) : LogState :=
+  if snapIdx <= log.snapshotIndex then
+    log
+  else
+    let retained :=
+      match log.termAt snapIdx with
+      | some t =>
+        if t == snapTerm then
+          log.entries.filter (fun e => e.index > snapIdx)
+        else
+          []
+      | none => []
+    { snapshotIndex := snapIdx, snapshotTerm := snapTerm, entries := retained }
+
+private def commitStep (voterMatchIndices : List Nat) (total : Nat) (best : Nat) (e : LogEntry) : Nat :=
+  let count := (voterMatchIndices.filter (fun m => m >= e.index)).length
+  if isQuorum count total && e.index > best then e.index else best
+
+/-- Compute the highest index `N > commitIndex` replicated on a majority of
+voters whose entry term equals `currentTerm`. -/
+def computeCommitIndex
+    (currentTerm commitIndex : Nat)
+    (log : LogState)
+    (voterMatchIndices : List Nat) : Nat :=
+  let total := voterMatchIndices.length
+  let candidates := log.entries.filter (fun e => e.index > commitIndex && e.term == currentTerm)
+  candidates.foldl (commitStep voterMatchIndices total) commitIndex
+
+private theorem commitStep_ge (voterMatchIndices : List Nat) (total best : Nat) (e : LogEntry) :
+    commitStep voterMatchIndices total best e ≥ best := by
+  unfold commitStep
+  dsimp only
+  split
+  · rename_i h
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+    omega
+  · exact Nat.le_refl best
+
+private theorem foldl_commitStep_ge (voterMatchIndices : List Nat) (total : Nat) :
+    ∀ (entries : List LogEntry) (acc : Nat),
+      entries.foldl (commitStep voterMatchIndices total) acc ≥ acc
+  | [], acc => Nat.le_refl acc
+  | e :: rest, acc =>
+    Nat.le_trans (commitStep_ge voterMatchIndices total acc e)
+      (foldl_commitStep_ge voterMatchIndices total rest (commitStep voterMatchIndices total acc e))
+
+/-- **Commit Monotonicity Theorem (zero `sorry`)**:
+`computeCommitIndex` never decreases `commitIndex`. -/
+theorem commit_index_monotone
+    (currentTerm commitIndex : Nat) (log : LogState) (voterMatchIndices : List Nat) :
+    computeCommitIndex currentTerm commitIndex log voterMatchIndices ≥ commitIndex :=
+  foldl_commitStep_ge voterMatchIndices voterMatchIndices.length _ commitIndex
+
+/-- DID-based cluster membership configuration. -/
+structure ConfState where
+  voters : List String
+  learners : List String
+  deriving Repr, DecidableEq, BEq, ToJson
+
+def ConfState.memberKind (conf : ConfState) (did : String) : MemberKind :=
+  if conf.voters.contains did then .voter
+  else if conf.learners.contains did then .learner
+  else .absent
+
+/-- True iff removing `did` would leave the voter set empty. -/
+def ConfState.isSoleVoter (conf : ConfState) (did : String) : Bool :=
+  conf.voters.contains did && (conf.voters.filter (· != did)).isEmpty
+
+/-- Apply a single-server membership transition to `ConfState`. -/
+def ConfState.applyChange (conf : ConfState) (action : ConfChangeAction) (did : String) : ConfState :=
+  match action with
+  | .addLearner =>
+    if conf.memberKind did == .absent then
+      { conf with learners := conf.learners ++ [did] }
+    else conf
+  | .promoteVoter =>
+    if conf.memberKind did == .learner then
+      { voters := conf.voters ++ [did]
+      , learners := conf.learners.filter (· != did) }
+    else conf
+  | .removeMember =>
+    let remaining := conf.voters.filter (· != did)
+    if remaining.isEmpty then
+      conf
+    else
+      { voters := remaining
+      , learners := conf.learners.filter (· != did) }
+
+/-- **Non-Empty Voter Preservation Theorem (zero `sorry`)**:
+Applying any single-server `ConfChange` to a cluster with at least one voter
+always leaves at least one voter (preventing accidental cluster bricking during
+rolling DID migrations `{A,B,C} -> {D,E,F}`). -/
+theorem conf_change_preserves_nonempty_voters
+    (conf : ConfState) (action : ConfChangeAction) (did : String)
+    (hne : conf.voters.length > 0) :
+    (conf.applyChange action did).voters.length > 0 := by
+  cases action
+  · simp only [ConfState.applyChange]
+    split <;> exact hne
+  · simp only [ConfState.applyChange]
+    split
+    · simp
+    · exact hne
+  · simp only [ConfState.applyChange]
+    split
+    · exact hne
+    · rename_i hneRem
+      cases h : conf.voters.filter (· != did) with
+      | nil => simp [h] at hneRem
+      | cons _ _ => simp [h]
+
+-- ============================================================================
+-- Conformance Families (replayed 1:1 against `defra-raft-core`)
+-- ============================================================================
+
+structure AppendLogInput where
+  log : LogState
+  prevIndex : Nat
+  prevTerm : Nat
+  incoming : List LogEntry
+  deriving Repr, ToJson
+
+structure AppendLogOutput where
+  matched : Bool
+  resultingLog : LogState
+  deriving Repr, ToJson
+
+@[conformance_family]
+def appendLogFamily : Conformance.Family AppendLogInput AppendLogOutput :=
+  let e (i t : Nat) (c : String) : LogEntry := { index := i, term := t, command := c }
+  { inputs :=
+      [ -- Empty log, valid genesis append
+        { log := { snapshotIndex := 0, snapshotTerm := 0, entries := [] }
+        , prevIndex := 0, prevTerm := 0
+        , incoming := [e 1 1 "put:a=1", e 2 1 "put:b=2"] }
+      , -- Non-matching prevIndex on empty log
+        { log := { snapshotIndex := 0, snapshotTerm := 0, entries := [] }
+        , prevIndex := 1, prevTerm := 1
+        , incoming := [e 2 1 "put:b=2"] }
+      , -- Conflicting uncommitted suffix truncated and replaced
+        { log := { snapshotIndex := 0, snapshotTerm := 0, entries := [e 1 1 "a", e 2 1 "stale1", e 3 1 "stale2"] }
+        , prevIndex := 1, prevTerm := 1
+        , incoming := [e 2 2 "new2"] }
+      , -- Duplicate / stale shorter AppendEntries with MATCHING term MUST NOT truncate tail (Ongaro Fig 2!)
+        { log := { snapshotIndex := 0, snapshotTerm := 0, entries := [e 1 1 "a", e 2 1 "b", e 3 2 "c"] }
+        , prevIndex := 1, prevTerm := 1
+        , incoming := [e 2 1 "b"] }
+      , -- Append strictly after snapshot boundary
+        { log := { snapshotIndex := 5, snapshotTerm := 2, entries := [e 6 2 "x"] }
+        , prevIndex := 5, prevTerm := 2
+        , incoming := [e 6 2 "x", e 7 3 "y"] }
+      , -- Overlapping snapshot entries skipped cleanly
+        { log := { snapshotIndex := 5, snapshotTerm := 2, entries := [e 6 2 "x"] }
+        , prevIndex := 5, prevTerm := 2
+        , incoming := [e 4 1 "old", e 5 2 "snap", e 6 2 "x", e 7 2 "z"] }
+      , -- Mismatched prevTerm at snapshot boundary rejected
+        { log := { snapshotIndex := 5, snapshotTerm := 2, entries := [] }
+        , prevIndex := 5, prevTerm := 1
+        , incoming := [e 6 2 "x"] }
+      ]
+  , model := fun input =>
+      let matched := input.log.prevLogMatches input.prevIndex input.prevTerm
+      let resulting := if matched then input.log.applyAppend input.incoming else input.log
+      { matched, resultingLog := resulting }
+  }
+
+structure CommitInput where
+  currentTerm : Nat
+  commitIndex : Nat
+  log : LogState
+  voterMatchIndices : List Nat
+  deriving Repr, ToJson
+
+@[conformance_family]
+def commitIndexFamily : Conformance.Family CommitInput Nat :=
+  let e (i t : Nat) : LogEntry := { index := i, term := t, command := "op" }
+  { inputs :=
+      [ -- Majority on current term advances commit
+        { currentTerm := 2, commitIndex := 0
+        , log := { snapshotIndex := 0, snapshotTerm := 0, entries := [e 1 1, e 2 2, e 3 2] }
+        , voterMatchIndices := [3, 2, 1] }
+      , -- Majority ONLY on previous term entry MUST NOT advance commit (Ongaro §5.4.2!)
+        { currentTerm := 2, commitIndex := 0
+        , log := { snapshotIndex := 0, snapshotTerm := 0, entries := [e 1 1, e 2 1] }
+        , voterMatchIndices := [2, 2, 0] }
+      , -- Current term entry committed indirectly commits prior-term prefix
+        { currentTerm := 3, commitIndex := 0
+        , log := { snapshotIndex := 0, snapshotTerm := 0, entries := [e 1 1, e 2 2, e 3 3] }
+        , voterMatchIndices := [3, 3, 1] }
+      , -- 1-node cluster commits immediately
+        { currentTerm := 1, commitIndex := 0
+        , log := { snapshotIndex := 0, snapshotTerm := 0, entries := [e 1 1] }
+        , voterMatchIndices := [1] }
+      , -- No majority (1 of 3) stays at commitIndex
+        { currentTerm := 1, commitIndex := 1
+        , log := { snapshotIndex := 0, snapshotTerm := 0, entries := [e 1 1, e 2 1] }
+        , voterMatchIndices := [2, 1, 1] }
+      ]
+  , model := fun i => computeCommitIndex i.currentTerm i.commitIndex i.log i.voterMatchIndices
+  }
+
+structure ConfChangeInput where
+  conf : ConfState
+  action : ConfChangeAction
+  did : String
+  deriving Repr, ToJson
+
+@[conformance_family]
+def confChangeFamily : Conformance.Family ConfChangeInput ConfState :=
+  { inputs :=
+      [ -- Add learner to 1-node cluster
+        { conf := { voters := ["did:key:A"], learners := [] }, action := .addLearner, did := "did:key:B" }
+      , -- Promote learner to voter
+        { conf := { voters := ["did:key:A"], learners := ["did:key:B"] }, action := .promoteVoter, did := "did:key:B" }
+      , -- Remove old voter during rolling migration
+        { conf := { voters := ["did:key:A", "did:key:B", "did:key:C", "did:key:D"], learners := [] }, action := .removeMember, did := "did:key:A" }
+      , -- Refusing to remove sole remaining voter
+        { conf := { voters := ["did:key:A"], learners := ["did:key:B"] }, action := .removeMember, did := "did:key:A" }
+      , -- Removing a learner leaves voters intact
+        { conf := { voters := ["did:key:A"], learners := ["did:key:B"] }, action := .removeMember, did := "did:key:B" }
+      ]
+  , model := fun i => i.conf.applyChange i.action i.did
+  }
+
+structure InstallSnapshotInput where
+  log : LogState
+  snapIndex : Nat
+  snapTerm : Nat
+  deriving Repr, ToJson
+
+@[conformance_family]
+def installSnapshotFamily : Conformance.Family InstallSnapshotInput LogState :=
+  let e (i t : Nat) : LogEntry := { index := i, term := t, command := "op" }
+  { inputs :=
+      [ -- Matching snapshot index retains higher suffix
+        { log := { snapshotIndex := 0, snapshotTerm := 0, entries := [e 1 1, e 2 1, e 3 2, e 4 2] }
+        , snapIndex := 2, snapTerm := 1 }
+      , -- Conflicting snapshot term discards divergent suffix
+        { log := { snapshotIndex := 0, snapshotTerm := 0, entries := [e 1 1, e 2 1, e 3 1] }
+        , snapIndex := 2, snapTerm := 2 }
+      , -- Stale snapshot below current snapshotIndex is a no-op
+        { log := { snapshotIndex := 5, snapshotTerm := 2, entries := [e 6 2] }
+        , snapIndex := 3, snapTerm := 1 }
+      , -- Snapshot strictly past lastIndex resets log cleanly
+        { log := { snapshotIndex := 0, snapshotTerm := 0, entries := [e 1 1] }
+        , snapIndex := 10, snapTerm := 3 }
+      ]
+  , model := fun i => i.log.installSnapshot i.snapIndex i.snapTerm
+  }
+
+end RaftCore

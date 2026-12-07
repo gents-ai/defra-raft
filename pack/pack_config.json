@@ -1,0 +1,14 @@
+{
+  "node": {},
+  "tools": [
+    {
+      "tools_id": "raft-coordination",
+      "display_name": "Multi-Raft coordination",
+      "integrations": {
+        "plugins": [
+          { "plugin": "gents/defra_raft:raft" }
+        ]
+      }
+    }
+  ]
+}

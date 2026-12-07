@@ -1,0 +1,34 @@
+type RaftGroupStatus {
+  group_id: String
+  self_did: String
+  role: String
+  term: Int
+  leader_did: String
+  commit_index: Int
+  applied_index: Int
+  voters_json: String
+  learners_json: String
+}
+
+type RaftKvView {
+  group_id: String
+  key: String
+  value: String
+  version: Int
+}
+
+type RaftLeaseView {
+  group_id: String
+  name: String
+  holder_did: String
+  fencing_token: Int
+  expires_at_tick: Int
+}
+
+type RaftCommand {
+  group_id: String
+  request_id: String
+  command_json: String
+  status: String
+  result_json: String
+}

@@ -1,0 +1,43 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/defra-raft-core",
+    "crates/defra-raft-conformance",
+    "crates/defra-raft-node",
+    "crates/defra-raft-cli",
+]
+exclude = ["pack"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/gents-ai/defra-raft"
+
+[workspace.dependencies]
+anyhow = "1"
+async-trait = "0.1"
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
+rand = "0.9"
+rapidhash = "4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+defra-node = { git = "https://github.com/sourcenetwork/defradb.rs.git", rev = "c4f312c3e1a40a57e5207cec9e686c94c63bafb7", default-features = false, features = ["p2p"] }
+defra-p2p-adapter = { git = "https://github.com/sourcenetwork/defradb.rs.git", rev = "c4f312c3e1a40a57e5207cec9e686c94c63bafb7", default-features = false, features = ["pinc", "native"] }
+storage = { git = "https://github.com/sourcenetwork/defradb.rs.git", rev = "c4f312c3e1a40a57e5207cec9e686c94c63bafb7" }
+workers = { git = "https://github.com/sourcenetwork/defradb.rs.git", rev = "c4f312c3e1a40a57e5207cec9e686c94c63bafb7" }
+events = { git = "https://github.com/sourcenetwork/defradb.rs.git", rev = "c4f312c3e1a40a57e5207cec9e686c94c63bafb7" }
+identity = { git = "https://github.com/sourcenetwork/defradb.rs.git", rev = "c4f312c3e1a40a57e5207cec9e686c94c63bafb7" }
+crypto = { git = "https://github.com/sourcenetwork/defradb.rs.git", rev = "c4f312c3e1a40a57e5207cec9e686c94c63bafb7" }
+defra-raft-core = { path = "crates/defra-raft-core" }
+defra-raft-conformance = { path = "crates/defra-raft-conformance" }
+defra-raft-node = { path = "crates/defra-raft-node" }
+
+[profile.dev.package."*"]
+opt-level = 1

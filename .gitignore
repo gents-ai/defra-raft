@@ -1,0 +1,7 @@
+/target/
+**/target/
+/proofs/lean/.lake/
+/proofs/tla/states/
+**/*.dot
+**/*.DS_Store
+.DS_Store

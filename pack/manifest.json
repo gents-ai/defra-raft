@@ -1,0 +1,61 @@
+{
+  "manifest_version": 1,
+  "namespace": "gents",
+  "name": "defra_raft",
+  "version": "0.1.0",
+  "kind": "documents",
+  "description": "Ad hoc Multi-Raft consensus clusters and linearizable coordination primitives (KV/CAS, fenced leases, swarm barriers, quorum votes) over native DefraDB documents and defra-pinc.",
+  "authors": ["gents-ai contributors"],
+  "dependencies": [],
+  "schemas": [
+    "schemas/raft.graphql"
+  ],
+  "config": "pack_config.json",
+  "plugins": [
+    {
+      "name": "raft",
+      "description": "etcdctl-style Raft cluster and coordination CLI/tool (`{argv, options}`, chained JS API via `tools.raft.<noun>.<verb>(...)` or `tools.raft.<verb>.<noun>(...)`).",
+      "artifact": "plugins/raft.afb",
+      "language": "rust",
+      "source": "plugins/raft",
+      "instructions": "plugins/raft/TOOL.md",
+      "limits": {
+        "memory_mib": 64,
+        "wall_clock_secs": 60,
+        "max_output_mib": 1
+      },
+      "data": {
+        "read": [
+          "RaftGroupStatus",
+          "RaftKvView",
+          "RaftLeaseView",
+          "RaftCommand"
+        ],
+        "write": [
+          "RaftCommand"
+        ]
+      },
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "argv": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Command path and positional args, e.g. [\"kv\", \"put\", \"swarm-a\", \"k\", \"v\"] or [\"lock\", \"acquire\", \"swarm-a\", \"deploy\"]."
+          },
+          "options": {
+            "type": "object",
+            "description": "Named options for the command (e.g. expected_version, holder_did, ttl_ticks, now_tick, fencing_token, request_id, required_count, threshold, approve, payload)."
+          }
+        }
+      }
+    }
+  ],
+  "assets": [
+    "pack_config.json",
+    "schemas/raft.graphql",
+    "plugins/raft.afb",
+    "plugins/raft/TOOL.md"
+  ]
+}

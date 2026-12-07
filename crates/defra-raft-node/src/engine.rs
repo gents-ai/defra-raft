@@ -1,0 +1,1000 @@
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{anyhow, bail, Context, Result};
+use defra_raft_core::{
+    ConfChangeAction, ConfState, CoordCommand, CoordOutput, CoordState, CoordinationStateMachine,
+    EntryPayload, HardState, KvEntry, LeaseEntry, MemberKind, ProposeError, RaftAction, RaftConfig,
+    RaftMessage, RaftNode, Role, StateMachine,
+};
+use rand::Rng;
+use serde::{Deserialize, Serialize};
+use tokio::sync::{mpsc, oneshot, RwLock};
+use tracing::{debug, info, warn};
+
+use crate::docs::{ensure_raft_schemas, escape_gql, project_coord_state, project_group_status};
+use crate::storage::{GroupMeta, RegolithRaftStore};
+use crate::transport::{send_envelope, RaftEnvelope, RaftMount, VerifiedInbound};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GroupStatus {
+    pub group_id: String,
+    pub self_did: String,
+    pub role: Role,
+    pub term: u64,
+    pub leader_did: Option<String>,
+    pub commit_index: u64,
+    pub applied_index: u64,
+    pub snapshot_index: u64,
+    pub voters: Vec<String>,
+    pub learners: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HostTiming {
+    pub tick_interval: Duration,
+    pub election_timeout_min_ticks: u64,
+    pub election_timeout_max_ticks: u64,
+    pub heartbeat_interval_ticks: u64,
+    pub snapshot_threshold_entries: u64,
+}
+
+impl Default for HostTiming {
+    fn default() -> Self {
+        Self {
+            tick_interval: Duration::from_millis(50),
+            election_timeout_min_ticks: 8,
+            election_timeout_max_ticks: 16,
+            heartbeat_interval_ticks: 2,
+            snapshot_threshold_entries: 64,
+        }
+    }
+}
+
+enum GroupReq {
+    Inbound(VerifiedInbound),
+    Propose {
+        cmd: CoordCommand,
+        reply: oneshot::Sender<Result<(u64, CoordOutput), String>>,
+    },
+    ProposeConf {
+        action: ConfChangeAction,
+        target_did: String,
+        target_addr: Option<String>,
+        reply: oneshot::Sender<Result<u64, String>>,
+    },
+    ReadIndex {
+        reply: oneshot::Sender<Result<u64, String>>,
+    },
+    TransferLeader {
+        target_did: String,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    UpdatePeerAddr {
+        did: String,
+        addr: String,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    CompactNow {
+        reply: oneshot::Sender<Result<u64, String>>,
+    },
+    Status {
+        reply: oneshot::Sender<GroupStatus>,
+    },
+    SnapshotCoord {
+        reply: oneshot::Sender<CoordState>,
+    },
+    Shutdown,
+}
+
+struct GroupHandle {
+    tx: mpsc::UnboundedSender<GroupReq>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+/// Multi-Raft host mounted directly onto an embedded `defra_node::Node`.
+/// Zero sidecars, zero extra ports — rides DefraDB's own `defra-pinc` transport
+/// and `RegolithStore` WAL.
+pub struct MultiRaftHost {
+    node: Arc<defra_node::Node>,
+    self_did: String,
+    store: RegolithRaftStore,
+    timing: HostTiming,
+    groups: Arc<RwLock<BTreeMap<String, GroupHandle>>>,
+    create_lock: tokio::sync::Mutex<()>,
+    router_task: tokio::task::JoinHandle<()>,
+    watcher_task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl MultiRaftHost {
+    /// Attach a `RaftMount` (already registered on `NodeBuilder`) to a built `defra_node::Node`.
+    pub async fn start(
+        node: Arc<defra_node::Node>,
+        mount: Arc<RaftMount>,
+        timing: HostTiming,
+    ) -> Result<Arc<Self>> {
+        let self_did = node
+            .node_identity_did()
+            .context("defra-node must be built with a signing identity DID for MultiRaftHost")?
+            .to_owned();
+        ensure_raft_schemas(&node).await?;
+        let store = RegolithRaftStore::from_node(&node);
+        let groups: Arc<RwLock<BTreeMap<String, GroupHandle>>> =
+            Arc::new(RwLock::new(BTreeMap::new()));
+
+        let (inbound_tx, mut inbound_rx) = mpsc::unbounded_channel::<VerifiedInbound>();
+        mount.attach(&node, self_did.clone(), inbound_tx)?;
+
+        let router_groups = Arc::clone(&groups);
+        let router_task = tokio::spawn(async move {
+            while let Some(msg) = inbound_rx.recv().await {
+                let tx = {
+                    let guard = router_groups.read().await;
+                    guard.get(&msg.envelope.group_id).map(|h| h.tx.clone())
+                };
+                if let Some(tx) = tx {
+                    let _ = tx.send(GroupReq::Inbound(msg));
+                } else {
+                    debug!(
+                        group = %msg.envelope.group_id,
+                        from = %msg.verified_did,
+                        "ignoring raft message for unknown/unjoined group"
+                    );
+                }
+            }
+        });
+
+        let host = Arc::new(Self {
+            node,
+            self_did,
+            store,
+            timing,
+            groups,
+            create_lock: tokio::sync::Mutex::new(()),
+            router_task,
+            watcher_task: tokio::sync::Mutex::new(None),
+        });
+
+        host.resume_persisted_groups().await?;
+        Ok(host)
+    }
+
+    pub fn self_did(&self) -> &str {
+        &self.self_did
+    }
+
+    pub fn node(&self) -> &Arc<defra_node::Node> {
+        &self.node
+    }
+
+    pub async fn listen_addr(&self) -> Result<String> {
+        let p2p = self
+            .node
+            .p2p()
+            .ok_or_else(|| anyhow!("P2P is disabled on defra-node"))?;
+        let addrs = p2p.listen_addresses().await?;
+        addrs
+            .into_iter()
+            .next()
+            .ok_or_else(|| anyhow!("defra-node has no P2P listen address"))
+    }
+
+    /// Start watching local non-`@branchable` `RaftCommand` documents in DefraDB so
+    /// agents/packs/CLI writing a pending `RaftCommand` automatically drive consensus.
+    /// Subscribes first, then immediately scans preexisting pending docs (crash recovery).
+    pub async fn start_command_watcher(self: &Arc<Self>) -> Result<()> {
+        let col_id = self
+            .node
+            .get_collection("RaftCommand")?
+            .context("RaftCommand schema missing")?
+            .collection_id;
+        let mut sub = self.node.subscribe_collection_changes(vec![col_id]);
+        let host = Arc::clone(self);
+        let handle = tokio::spawn(async move {
+            if let Err(err) = host.process_pending_command_docs().await {
+                warn!(%err, "failed initial scan of pending RaftCommand docs");
+            }
+            while let Some(_batch) = sub.recv().await {
+                if let Err(err) = host.process_pending_command_docs().await {
+                    warn!(%err, "failed processing pending RaftCommand docs");
+                }
+            }
+        });
+        let mut guard = self.watcher_task.lock().await;
+        if let Some(prev) = guard.replace(handle) {
+            prev.abort();
+        }
+        Ok(())
+    }
+
+    async fn process_pending_command_docs(&self) -> Result<()> {
+        let q = r#"query { RaftCommand(filter: { status: { _eq: "pending" } }) { _docID group_id request_id command_json } }"#;
+        let resp = self.node.execute(q).await;
+        if resp.has_errors() {
+            bail!("query RaftCommand failed: {:?}", resp.errors);
+        }
+        let Some(rows) = resp
+            .data
+            .as_ref()
+            .and_then(|d| d.get("RaftCommand"))
+            .and_then(|v| v.as_array())
+        else {
+            return Ok(());
+        };
+        for row in rows {
+            let Some(doc_id) = row.get("_docID").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let Some(group_id) = row.get("group_id").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let Some(cmd_json) = row.get("command_json").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let (status, result_json) = match serde_json::from_str::<CoordCommand>(cmd_json) {
+                Ok(cmd) => match self.propose(group_id, cmd).await {
+                    Ok((index, output)) => (
+                        "committed",
+                        serde_json::json!({ "index": index, "output": output }).to_string(),
+                    ),
+                    Err(err) => (
+                        "error",
+                        serde_json::json!({ "error": err.to_string() }).to_string(),
+                    ),
+                },
+                Err(err) => (
+                    "error",
+                    serde_json::json!({ "error": format!("invalid command_json: {err}") })
+                        .to_string(),
+                ),
+            };
+            let escaped = escape_gql(&result_json);
+            let m = format!(
+                r#"mutation {{ update_RaftCommand(docID: "{doc_id}", input: {{ status: "{status}", result_json: "{escaped}" }}) {{ _docID }} }}"#
+            );
+            let _ = self.node.execute(&m).await;
+        }
+        Ok(())
+    }
+
+    async fn resume_persisted_groups(&self) -> Result<()> {
+        let ids = self.store.list_group_ids().await?;
+        for gid in ids {
+            if let Some(loaded) = self.store.load_group(&gid).await? {
+                info!(group = %gid, term = loaded.hard_state.current_term, entries = loaded.entries.len(), "resuming persisted raft group");
+                self.spawn_group_actor(
+                    loaded.meta,
+                    loaded.hard_state,
+                    loaded.snapshot,
+                    loaded.entries,
+                )
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Bootstrap a new ad hoc Raft group on this node with initial voters `(did, peer_addr)`.
+    pub async fn create_group(
+        &self,
+        group_id: impl Into<String>,
+        voters: Vec<(String, String)>,
+    ) -> Result<()> {
+        let group_id = group_id.into();
+        if voters.is_empty() {
+            bail!("raft group {group_id:?} requires at least one initial voter");
+        }
+        let _guard = self.create_lock.lock().await;
+        if self.groups.read().await.contains_key(&group_id) {
+            bail!("raft group {group_id:?} already exists on this node");
+        }
+        let voter_dids: Vec<String> = voters.iter().map(|(d, _)| d.clone()).collect();
+        let peer_addrs: BTreeMap<String, String> = voters.into_iter().collect();
+        let meta = GroupMeta {
+            group_id: group_id.clone(),
+            initial_conf: ConfState::with_voters(voter_dids),
+            peer_addrs,
+        };
+        self.store.create_group_meta_if_absent(meta.clone()).await?;
+        self.spawn_group_actor(meta, HardState::default(), None, Vec::new())
+            .await
+    }
+
+    /// Join an existing Raft group as a blank node (awaiting `AddLearner` + snapshot/log catch-up
+    /// from the cluster's leader).
+    pub async fn join_group(
+        &self,
+        group_id: impl Into<String>,
+        known_peers: Vec<(String, String)>,
+    ) -> Result<()> {
+        let group_id = group_id.into();
+        let _guard = self.create_lock.lock().await;
+        if self.groups.read().await.contains_key(&group_id) {
+            bail!("raft group {group_id:?} already exists on this node");
+        }
+        let peer_addrs: BTreeMap<String, String> = known_peers.into_iter().collect();
+        let meta = GroupMeta {
+            group_id: group_id.clone(),
+            initial_conf: ConfState::default(),
+            peer_addrs,
+        };
+        self.store.create_group_meta_if_absent(meta.clone()).await?;
+        self.spawn_group_actor(meta, HardState::default(), None, Vec::new())
+            .await
+    }
+
+    async fn spawn_group_actor(
+        &self,
+        meta: GroupMeta,
+        hard_state: HardState,
+        snapshot: Option<defra_raft_core::SnapshotData>,
+        entries: Vec<defra_raft_core::RaftEntry>,
+    ) -> Result<()> {
+        let group_id = meta.group_id.clone();
+        let mut cfg = RaftConfig::new(self.self_did.clone());
+        let timeout_ticks = rand::rng()
+            .random_range(self.timing.election_timeout_min_ticks..=self.timing.election_timeout_max_ticks);
+        cfg.election_timeout_ticks = timeout_ticks;
+        cfg.heartbeat_interval_ticks = self.timing.heartbeat_interval_ticks;
+
+        let mut sm = CoordinationStateMachine::new();
+        if let Some(ref snap) = snapshot {
+            let coord_snap: CoordState = serde_json::from_slice(&snap.bytes)
+                .context("corrupt persisted Raft snapshot state")?;
+            if coord_snap.last_applied_index != snap.meta.index {
+                bail!(
+                    "persisted snapshot applied index {} != snapshot index {}",
+                    coord_snap.last_applied_index,
+                    snap.meta.index
+                );
+            }
+            sm.restore(coord_snap);
+        }
+        let raft = RaftNode::new(cfg, hard_state, snapshot, entries, meta.initial_conf.clone());
+
+        let (tx, rx) = mpsc::unbounded_channel();
+        let actor = GroupActor {
+            group_id: group_id.clone(),
+            node: Arc::clone(&self.node),
+            store: self.store.clone(),
+            timing: self.timing.clone(),
+            meta,
+            raft,
+            sm,
+            rx,
+            pending_proposals: BTreeMap::new(),
+            pending_conf: BTreeMap::new(),
+            pending_reads: BTreeMap::new(),
+            next_read_req_id: 1,
+            uncompacted_applied: 0,
+        };
+        let task = tokio::spawn(actor.run());
+        self.groups
+            .write()
+            .await
+            .insert(group_id, GroupHandle { tx, task });
+        Ok(())
+    }
+
+    async fn group_tx(&self, group_id: &str) -> Result<mpsc::UnboundedSender<GroupReq>> {
+        self.groups
+            .read()
+            .await
+            .get(group_id)
+            .map(|h| h.tx.clone())
+            .ok_or_else(|| anyhow!("unknown raft group {group_id:?}"))
+    }
+
+    pub async fn status(&self, group_id: &str) -> Result<GroupStatus> {
+        let tx = self.group_tx(group_id).await?;
+        let (reply_tx, rx) = oneshot::channel();
+        tx.send(GroupReq::Status { reply: reply_tx })
+            .map_err(|_| anyhow!("group actor stopped"))?;
+        rx.await.map_err(|_| anyhow!("group actor dropped reply"))
+    }
+
+    pub async fn propose(&self, group_id: &str, cmd: CoordCommand) -> Result<(u64, CoordOutput)> {
+        let tx = self.group_tx(group_id).await?;
+        let (reply_tx, rx) = oneshot::channel();
+        tx.send(GroupReq::Propose { cmd, reply: reply_tx })
+            .map_err(|_| anyhow!("group actor stopped"))?;
+        rx.await
+            .map_err(|_| anyhow!("group actor dropped reply"))?
+            .map_err(|e| anyhow!(e))
+    }
+
+    pub async fn propose_conf_change(
+        &self,
+        group_id: &str,
+        action: ConfChangeAction,
+        target_did: impl Into<String>,
+        target_addr: Option<String>,
+    ) -> Result<u64> {
+        let tx = self.group_tx(group_id).await?;
+        let (reply_tx, rx) = oneshot::channel();
+        tx.send(GroupReq::ProposeConf {
+            action,
+            target_did: target_did.into(),
+            target_addr,
+            reply: reply_tx,
+        })
+        .map_err(|_| anyhow!("group actor stopped"))?;
+        rx.await
+            .map_err(|_| anyhow!("group actor dropped reply"))?
+            .map_err(|e| anyhow!(e))
+    }
+
+    pub async fn update_peer_addr(
+        &self,
+        group_id: &str,
+        did: impl Into<String>,
+        addr: impl Into<String>,
+    ) -> Result<()> {
+        let tx = self.group_tx(group_id).await?;
+        let (reply_tx, rx) = oneshot::channel();
+        tx.send(GroupReq::UpdatePeerAddr {
+            did: did.into(),
+            addr: addr.into(),
+            reply: reply_tx,
+        })
+        .map_err(|_| anyhow!("group actor stopped"))?;
+        rx.await
+            .map_err(|_| anyhow!("group actor dropped reply"))?
+            .map_err(|e| anyhow!(e))
+    }
+
+    pub async fn read_index(&self, group_id: &str) -> Result<u64> {
+        let tx = self.group_tx(group_id).await?;
+        let (reply_tx, rx) = oneshot::channel();
+        tx.send(GroupReq::ReadIndex { reply: reply_tx })
+            .map_err(|_| anyhow!("group actor stopped"))?;
+        rx.await
+            .map_err(|_| anyhow!("group actor dropped reply"))?
+            .map_err(|e| anyhow!(e))
+    }
+
+    pub async fn transfer_leader(&self, group_id: &str, target_did: impl Into<String>) -> Result<()> {
+        let tx = self.group_tx(group_id).await?;
+        let (reply_tx, rx) = oneshot::channel();
+        tx.send(GroupReq::TransferLeader {
+            target_did: target_did.into(),
+            reply: reply_tx,
+        })
+        .map_err(|_| anyhow!("group actor stopped"))?;
+        rx.await
+            .map_err(|_| anyhow!("group actor dropped reply"))?
+            .map_err(|e| anyhow!(e))
+    }
+
+    pub async fn compact_now(&self, group_id: &str) -> Result<u64> {
+        let tx = self.group_tx(group_id).await?;
+        let (reply_tx, rx) = oneshot::channel();
+        tx.send(GroupReq::CompactNow { reply: reply_tx })
+            .map_err(|_| anyhow!("group actor stopped"))?;
+        rx.await
+            .map_err(|_| anyhow!("group actor dropped reply"))?
+            .map_err(|e| anyhow!(e))
+    }
+
+    pub async fn coord_state(&self, group_id: &str, linearizable: bool) -> Result<CoordState> {
+        if linearizable {
+            self.read_index(group_id).await?;
+        }
+        let tx = self.group_tx(group_id).await?;
+        let (reply_tx, rx) = oneshot::channel();
+        tx.send(GroupReq::SnapshotCoord { reply: reply_tx })
+            .map_err(|_| anyhow!("group actor stopped"))?;
+        rx.await.map_err(|_| anyhow!("group actor dropped reply"))
+    }
+
+    pub async fn kv_get(&self, group_id: &str, key: &str, linearizable: bool) -> Result<Option<KvEntry>> {
+        let state = self.coord_state(group_id, linearizable).await?;
+        Ok(state.kv.into_iter().find(|e| e.key == key))
+    }
+
+    pub async fn lease_get(
+        &self,
+        group_id: &str,
+        name: &str,
+        linearizable: bool,
+    ) -> Result<Option<LeaseEntry>> {
+        let state = self.coord_state(group_id, linearizable).await?;
+        Ok(state.leases.into_iter().find(|l| l.name == name))
+    }
+
+    pub async fn shutdown(&self) {
+        if let Some(w) = self.watcher_task.lock().await.take() {
+            w.abort();
+        }
+        self.router_task.abort();
+        let handles: Vec<GroupHandle> = std::mem::take(&mut *self.groups.write().await)
+            .into_values()
+            .collect();
+        for h in &handles {
+            let _ = h.tx.send(GroupReq::Shutdown);
+        }
+        for h in handles {
+            let _ = h.task.await;
+        }
+    }
+}
+
+struct GroupActor {
+    group_id: String,
+    node: Arc<defra_node::Node>,
+    store: RegolithRaftStore,
+    timing: HostTiming,
+    meta: GroupMeta,
+    raft: RaftNode,
+    sm: CoordinationStateMachine,
+    rx: mpsc::UnboundedReceiver<GroupReq>,
+    pending_proposals: BTreeMap<(u64, u64), oneshot::Sender<Result<(u64, CoordOutput), String>>>,
+    pending_conf: BTreeMap<(u64, u64), oneshot::Sender<Result<u64, String>>>,
+    pending_reads: BTreeMap<u64, oneshot::Sender<Result<u64, String>>>,
+    next_read_req_id: u64,
+    uncompacted_applied: u64,
+}
+
+impl GroupActor {
+    fn is_authorized_rpc(&self, did: &str, msg: &RaftMessage) -> bool {
+        let kind = self.raft.conf().member_kind(did);
+        let leader_only = matches!(
+            msg,
+            RaftMessage::AppendEntriesReq { .. }
+                | RaftMessage::InstallSnapshotReq { .. }
+                | RaftMessage::TimeoutNow { .. }
+        );
+        match kind {
+            MemberKind::Voter => true,
+            MemberKind::Learner => !leader_only,
+            MemberKind::Absent => {
+                // Allow explicitly trusted bootstrap/configured peers (e.g. while this node is
+                // catching up through an older snapshot whose conf predates the current leader).
+                self.meta.peer_addrs.contains_key(did)
+            }
+        }
+    }
+
+    async fn run(mut self) {
+        let _ = project_group_status(&self.node, &self.current_status()).await;
+        let mut ticker = tokio::time::interval(self.timing.tick_interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        loop {
+            tokio::select! {
+                _ = ticker.tick() => {
+                    let actions = self.raft.tick();
+                    if !self.execute_actions(actions).await {
+                        break;
+                    }
+                }
+                maybe_req = self.rx.recv() => {
+                    let Some(req) = maybe_req else { break; };
+                    match req {
+                        GroupReq::Shutdown => break,
+                        GroupReq::Inbound(inbound) => {
+                            if !self.is_authorized_rpc(&inbound.verified_did, &inbound.envelope.msg)
+                            {
+                                warn!(
+                                    group = %self.group_id,
+                                    did = %inbound.verified_did,
+                                    "dropping raft RPC from unauthorized peer DID or role"
+                                );
+                                continue;
+                            }
+                            // Validate incoming snapshot payload (exact applied_index == meta.index)
+                            // BEFORE letting Raft install or acknowledge it.
+                            if let RaftMessage::InstallSnapshotReq { ref snapshot, .. } = inbound.envelope.msg {
+                                match serde_json::from_slice::<CoordState>(&snapshot.bytes) {
+                                    Ok(coord) if coord.last_applied_index == snapshot.meta.index => {}
+                                    Ok(coord) => {
+                                        warn!(
+                                            group = %self.group_id,
+                                            applied = coord.last_applied_index,
+                                            snap_idx = snapshot.meta.index,
+                                            "dropping snapshot with applied_index != meta.index"
+                                        );
+                                        continue;
+                                    }
+                                    Err(err) => {
+                                        warn!(group = %self.group_id, %err, "dropping corrupt snapshot payload");
+                                        continue;
+                                    }
+                                }
+                            }
+                            self.meta
+                                .peer_addrs
+                                .entry(inbound.verified_did.clone())
+                                .or_insert(inbound.peer_id);
+                            let actions = self.raft.step_message(inbound.envelope.msg);
+                            if !self.execute_actions(actions).await {
+                                break;
+                            }
+                        }
+                        GroupReq::Propose { cmd, reply } => {
+                            match serde_json::to_vec(&cmd) {
+                                Ok(bytes) => {
+                                    let term = self.raft.current_term();
+                                    match self.raft.propose_command(bytes) {
+                                        Ok((idx, actions)) => {
+                                            self.pending_proposals.insert((term, idx), reply);
+                                            if !self.execute_actions(actions).await {
+                                                break;
+                                            }
+                                        }
+                                        Err(err) => {
+                                            let _ = reply.send(Err(err.to_string()));
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    let _ = reply.send(Err(err.to_string()));
+                                }
+                            }
+                        }
+                        GroupReq::ProposeConf { action, target_did, target_addr, reply } => {
+                            if let Some(ref addr) = target_addr {
+                                self.meta.peer_addrs.insert(target_did.clone(), addr.clone());
+                                if let Err(err) = self.store.save_group_meta(self.meta.clone()).await {
+                                    let _ = reply.send(Err(err.to_string()));
+                                    continue;
+                                }
+                            }
+                            let term = self.raft.current_term();
+                            match self
+                                .raft
+                                .propose_conf_change_with_addr(action, target_did, target_addr)
+                            {
+                                Ok((idx, actions)) => {
+                                    self.pending_conf.insert((term, idx), reply);
+                                    if !self.execute_actions(actions).await {
+                                        break;
+                                    }
+                                }
+                                Err(err) => {
+                                    let _ = reply.send(Err(err.to_string()));
+                                }
+                            }
+                        }
+                        GroupReq::ReadIndex { reply } => {
+                            let req_id = self.next_read_req_id;
+                            self.next_read_req_id += 1;
+                            match self.raft.request_read_index(req_id) {
+                                Ok(actions) => {
+                                    self.pending_reads.insert(req_id, reply);
+                                    if !self.execute_actions(actions).await {
+                                        break;
+                                    }
+                                }
+                                Err(err) => {
+                                    let _ = reply.send(Err(err.to_string()));
+                                }
+                            }
+                        }
+                        GroupReq::TransferLeader { target_did, reply } => {
+                            match self.raft.transfer_leader(&target_did) {
+                                Ok(actions) => {
+                                    let ok = self.execute_actions(actions).await;
+                                    let _ = reply.send(Ok(()));
+                                    if !ok {
+                                        break;
+                                    }
+                                }
+                                Err(err) => {
+                                    let _ = reply.send(Err(err.to_string()));
+                                }
+                            }
+                        }
+                        GroupReq::UpdatePeerAddr { did, addr, reply } => {
+                            self.meta.peer_addrs.insert(did, addr);
+                            let res = self
+                                .store
+                                .save_group_meta(self.meta.clone())
+                                .await
+                                .map_err(|e| e.to_string());
+                            let _ = reply.send(res);
+                        }
+                        GroupReq::CompactNow { reply } => {
+                            let res = self.perform_compaction().await;
+                            let _ = reply.send(res);
+                        }
+                        GroupReq::Status { reply } => {
+                            let _ = reply.send(self.current_status());
+                        }
+                        GroupReq::SnapshotCoord { reply } => {
+                            let _ = reply.send(self.sm.state().clone());
+                        }
+                    }
+                }
+            }
+        }
+        self.fail_all_pending("raft group actor halted");
+    }
+
+    fn current_status(&self) -> GroupStatus {
+        GroupStatus {
+            group_id: self.group_id.clone(),
+            self_did: self.raft.self_did().to_owned(),
+            role: self.raft.role(),
+            term: self.raft.current_term(),
+            leader_did: self.raft.leader_did().map(str::to_owned),
+            commit_index: self.raft.commit_index(),
+            applied_index: self.sm.last_applied(),
+            snapshot_index: self.raft.snapshot_index(),
+            voters: self.raft.conf().voters.clone(),
+            learners: self.raft.conf().learners.clone(),
+        }
+    }
+
+    fn fail_all_pending(&mut self, err: &str) {
+        for (_, tx) in std::mem::take(&mut self.pending_proposals) {
+            let _ = tx.send(Err(err.to_owned()));
+        }
+        for (_, tx) in std::mem::take(&mut self.pending_conf) {
+            let _ = tx.send(Err(err.to_owned()));
+        }
+        for (_, tx) in std::mem::take(&mut self.pending_reads) {
+            let _ = tx.send(Err(err.to_owned()));
+        }
+    }
+
+    fn fail_pending_not_leader(&mut self) {
+        let err = ProposeError::NotLeader {
+            leader: self.raft.leader_did().map(str::to_owned),
+        }
+        .to_string();
+        self.fail_all_pending(&err);
+    }
+
+    async fn perform_compaction(&mut self) -> Result<u64, String> {
+        let snap_idx = self.sm.last_applied().min(self.raft.commit_index());
+        if snap_idx <= self.raft.snapshot_index() {
+            return Ok(self.raft.snapshot_index());
+        }
+        let bytes = serde_json::to_vec(self.sm.state()).map_err(|e| e.to_string())?;
+        // Persist snapshot BEFORE dropping in-memory log prefix.
+        let Some(snap) = self.raft.prepare_snapshot(snap_idx, bytes) else {
+            return Ok(self.raft.snapshot_index());
+        };
+        self.store
+            .save_snapshot_and_compact(&self.group_id, snap.clone(), false)
+            .await
+            .map_err(|e| e.to_string())?;
+        self.raft.commit_compaction(snap);
+        self.uncompacted_applied = 0;
+        Ok(snap_idx)
+    }
+
+    /// Execute actions emitted by `RaftNode`. Returns `false` if durable persistence
+    /// failed (fail-closed: the caller MUST halt the group actor immediately!).
+    async fn execute_actions(&mut self, actions: Vec<RaftAction>) -> bool {
+        // Phase 1: Durable persistence FIRST (fsync before any network Send!).
+        let mut outbound: VecDeque<(String, defra_raft_core::RaftMessage)> = VecDeque::new();
+        let mut commit_target: Option<u64> = None;
+        let mut ready_reads: Vec<(u64, u64)> = Vec::new();
+        let mut failed_reads: Vec<(u64, String)> = Vec::new();
+        let mut status_dirty = false;
+
+        for action in actions {
+            match action {
+                RaftAction::PersistHardState(hs) => {
+                    if let Err(err) = self.store.save_hard_state(&self.group_id, hs).await {
+                        warn!(group = %self.group_id, %err, "FATAL: failed to persist HardState; halting group fail-closed");
+                        self.fail_all_pending("durable HardState persistence failed");
+                        return false;
+                    }
+                    status_dirty = true;
+                }
+                RaftAction::PersistEntries {
+                    truncate_from,
+                    entries,
+                } => {
+                    if let Some(from_idx) = truncate_from {
+                        // Fail any displaced proposal/conf waiters at or above truncation boundary.
+                        let displaced_p: Vec<(u64, u64)> = self
+                            .pending_proposals
+                            .keys()
+                            .copied()
+                            .filter(|&(_, idx)| idx >= from_idx)
+                            .collect();
+                        for key in displaced_p {
+                            if let Some(tx) = self.pending_proposals.remove(&key) {
+                                let _ = tx.send(Err("uncommitted entry truncated by new leader".to_owned()));
+                            }
+                        }
+                        let displaced_c: Vec<(u64, u64)> = self
+                            .pending_conf
+                            .keys()
+                            .copied()
+                            .filter(|&(_, idx)| idx >= from_idx)
+                            .collect();
+                        for key in displaced_c {
+                            if let Some(tx) = self.pending_conf.remove(&key) {
+                                let _ = tx.send(Err("uncommitted conf change truncated by new leader".to_owned()));
+                            }
+                        }
+                    }
+                    if let Err(err) = self
+                        .store
+                        .persist_entries(&self.group_id, truncate_from, entries)
+                        .await
+                    {
+                        warn!(group = %self.group_id, %err, "FATAL: failed to persist Raft entries; halting group fail-closed");
+                        self.fail_all_pending("durable log persistence failed");
+                        return false;
+                    }
+                }
+                RaftAction::PersistSnapshot {
+                    snapshot,
+                    clear_all_entries,
+                } => {
+                    let coord_snap: CoordState = match serde_json::from_slice(&snapshot.bytes) {
+                        Ok(c) => c,
+                        Err(err) => {
+                            warn!(group = %self.group_id, %err, "FATAL: invalid snapshot bytes during persist; halting group");
+                            self.fail_all_pending("invalid snapshot bytes");
+                            return false;
+                        }
+                    };
+                    if let Err(err) = self
+                        .store
+                        .save_snapshot_and_compact(&self.group_id, snapshot, clear_all_entries)
+                        .await
+                    {
+                        warn!(group = %self.group_id, %err, "FATAL: failed to persist snapshot; halting group fail-closed");
+                        self.fail_all_pending("durable snapshot persistence failed");
+                        return false;
+                    }
+                    self.sm.restore(coord_snap);
+                    let _ = project_coord_state(&self.node, &self.group_id, self.sm.state()).await;
+                    status_dirty = true;
+                }
+                RaftAction::Send { to_did, msg } => {
+                    outbound.push_back((to_did, msg));
+                }
+                RaftAction::CommitUpTo(idx) => {
+                    commit_target = Some(commit_target.map_or(idx, |c| c.max(idx)));
+                    status_dirty = true;
+                }
+                RaftAction::ReadIndexReady {
+                    request_id,
+                    read_index,
+                } => {
+                    ready_reads.push((request_id, read_index));
+                }
+                RaftAction::ReadIndexFailed { request_id, reason } => {
+                    failed_reads.push((request_id, reason));
+                }
+                RaftAction::RedrawElectionTimeout | RaftAction::LeaderChanged(_) => {
+                    status_dirty = true;
+                    let next_timeout = rand::rng().random_range(
+                        self.timing.election_timeout_min_ticks
+                            ..=self.timing.election_timeout_max_ticks,
+                    );
+                    self.raft.set_election_timeout_ticks(next_timeout);
+                }
+            }
+        }
+
+        // Phase 2: Emit network RPCs concurrently over defra-pinc (non-blocking).
+        while let Some((to_did, msg)) = outbound.pop_front() {
+            let Some(peer_addr) = self.meta.peer_addrs.get(&to_did).cloned() else {
+                debug!(group = %self.group_id, to_did, "no peer address for DID yet");
+                continue;
+            };
+            let envelope = RaftEnvelope {
+                group_id: self.group_id.clone(),
+                from_did: self.raft.self_did().to_owned(),
+                to_did,
+                msg,
+            };
+            let node = Arc::clone(&self.node);
+            tokio::spawn(async move {
+                if let Err(err) = send_envelope(&node, &peer_addr, &envelope).await {
+                    debug!(to = %peer_addr, %err, "raft send failed (will retry on heartbeat)");
+                }
+            });
+        }
+
+        // Phase 3: Apply newly committed entries deterministically into CoordinationStateMachine.
+        if let Some(target) = commit_target {
+            let mut applied_any = false;
+            let mut meta_dirty = false;
+            let mut idx = self.sm.last_applied() + 1;
+            while idx <= target {
+                let Some(entry) = self.raft.entry_at(idx).cloned() else {
+                    warn!(group = %self.group_id, idx, target, "FATAL: missing committed entry; halting group");
+                    self.fail_all_pending("missing committed log entry");
+                    return false;
+                };
+                match entry.payload {
+                    EntryPayload::Noop => {
+                        self.sm.advance_applied(entry.index);
+                        applied_any = true;
+                    }
+                    EntryPayload::ConfChange {
+                        action,
+                        target_did,
+                        target_addr,
+                        ..
+                    } => {
+                        if let Some(addr) = target_addr {
+                            self.meta.peer_addrs.insert(target_did.clone(), addr);
+                            meta_dirty = true;
+                        }
+                        if action == ConfChangeAction::RemoveMember
+                            && self.raft.conf().member_kind(&target_did) == MemberKind::Absent
+                        {
+                            self.meta.peer_addrs.remove(&target_did);
+                            meta_dirty = true;
+                        }
+                        self.sm.advance_applied(entry.index);
+                        if let Some(reply) = self.pending_conf.remove(&(entry.term, entry.index)) {
+                            let _ = reply.send(Ok(entry.index));
+                        }
+                        applied_any = true;
+                        status_dirty = true;
+                    }
+                    EntryPayload::Command { data } => {
+                        let cmd: CoordCommand = match serde_json::from_slice(&data) {
+                            Ok(c) => c,
+                            Err(err) => {
+                                warn!(group = %self.group_id, idx = entry.index, %err, "FATAL: undecodable committed command; halting group");
+                                self.fail_all_pending("undecodable committed command");
+                                return false;
+                            }
+                        };
+                        let out = self.sm.apply(entry.index, entry.term, cmd);
+                        if let Some(reply) =
+                            self.pending_proposals.remove(&(entry.term, entry.index))
+                        {
+                            let _ = reply.send(Ok((entry.index, out)));
+                        }
+                        applied_any = true;
+                        self.uncompacted_applied += 1;
+                    }
+                }
+                idx += 1;
+            }
+            if meta_dirty {
+                if let Err(err) = self.store.save_group_meta(self.meta.clone()).await {
+                    warn!(group = %self.group_id, %err, "failed persisting replicated peer_addrs");
+                }
+            }
+            if applied_any {
+                let _ = project_coord_state(&self.node, &self.group_id, self.sm.state()).await;
+            }
+            if self.uncompacted_applied >= self.timing.snapshot_threshold_entries {
+                if let Err(err) = self.perform_compaction().await {
+                    warn!(group = %self.group_id, %err, "automatic log compaction failed");
+                }
+            }
+        }
+
+        // Fail any remaining proposal/conf/read waiters immediately if we stepped down.
+        if self.raft.role() != Role::Leader
+            && (!self.pending_proposals.is_empty()
+                || !self.pending_conf.is_empty()
+                || !self.pending_reads.is_empty())
+        {
+            self.fail_pending_not_leader();
+        }
+
+        for (req_id, reason) in failed_reads {
+            if let Some(reply) = self.pending_reads.remove(&req_id) {
+                let _ = reply.send(Err(reason));
+            }
+        }
+        for (req_id, read_index) in ready_reads {
+            if let Some(reply) = self.pending_reads.remove(&req_id) {
+                let _ = reply.send(Ok(read_index));
+            }
+        }
+
+        if status_dirty {
+            let _ = project_group_status(&self.node, &self.current_status()).await;
+        }
+        true
+    }
+}
