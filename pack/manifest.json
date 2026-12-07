@@ -26,6 +26,7 @@
       },
       "data": {
         "collections": [
+          "RaftPeer",
           "RaftGroupStatus",
           "RaftKvView",
           "RaftLeaseView",

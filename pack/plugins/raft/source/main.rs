@@ -10,7 +10,7 @@
 //! - Submits commands via Gents deferred `writes` (`op: "insert"`, `fields: {...}`), with
 //!   `principal_did` cryptographically stamped to `caller_did` by the Gents host.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{self, Read};
 
 use serde_json::{json, Map, Value};
@@ -30,6 +30,8 @@ fn canonical_action(argv: &[String]) -> (&'static str, &[String]) {
     let a1 = argv.get(1).map(String::as_str).unwrap_or("");
     match (a0, a1) {
         ("help", _) => ("help", &[]),
+        ("cluster", "peers") | ("list", "peers") | ("peers", "list") => ("cluster_peers", &argv[2..]),
+        ("cluster", "create") | ("create", "cluster") => ("cluster_create", &argv[2..]),
         ("cluster", "status") | ("cluster", "inspect") | ("inspect", "cluster") | ("status", _) => {
             if a0 == "status" {
                 ("cluster_status", &argv[1..])
@@ -67,6 +69,7 @@ fn canonical_action(argv: &[String]) -> (&'static str, &[String]) {
         ("recovery", "checkpoint") | ("checkpoint", "recovery") | ("anchor", "checkpoint") => {
             ("recovery_checkpoint", &argv[2..])
         }
+        ("recovery", "reconcile") | ("reconcile", "recovery") => ("recovery_reconcile", &argv[2..]),
         _ => ("unknown", argv),
     }
 }
@@ -154,9 +157,33 @@ fn handle(input: &Value) -> Value {
     let (action, args) = canonical_action(&argv);
     match action {
         "help" => json!({
-            "answer": "etcdctl-style Raft commands (`{argv, options}`): cluster status, recovery inspect|checkpoint, kv get|put|cas|del, lock status|acquire|renew|release, queue enqueue|claim|heartbeat|ack|nack|fail|inspect|list, barrier arrive, vote propose|cast, command status. Verb-first aliases also accepted; actor DID options default to caller_did when omitted.",
-            "next_call": { "argv": ["cluster", "status", "<group_id>"] }
+            "answer": "etcdctl-style Raft commands (`{argv, options}`): cluster peers|create|status, recovery inspect|checkpoint|reconcile, kv get|put|cas|del, lock status|acquire|renew|release, queue enqueue|claim|heartbeat|ack|nack|fail|inspect|list, barrier arrive, vote propose|cast, command status. Actor DID options default to caller_did when omitted.",
+            "next_call": { "argv": ["cluster", "peers"] }
         }),
+        "cluster_peers" => {
+            if let Some(res) = query_rows_result(input, |rows| {
+                let mut by_did: BTreeMap<String, Value> = BTreeMap::new();
+                for r in rows {
+                    if let Some(did) = r.get("peer_did").and_then(Value::as_str) {
+                        by_did.insert(did.to_owned(), r.clone());
+                    }
+                }
+                let peers: Vec<Value> = by_did.into_values().collect();
+                json!({ "peers": peers })
+            }) {
+                return res;
+            }
+            data_query("RaftPeer", json!({}), 64, &["name", "peer_did", "p2p_addr", "status"])
+        }
+        "cluster_create" => {
+            let group_id = pos_or_opt(args, 0, &opts, "group_id");
+            let voters = opts.get("voters").cloned().unwrap_or(Value::Null);
+            submit_command(
+                &group_id,
+                &opts,
+                json!({ "op": "cluster_create", "voters": voters }),
+            )
+        }
         "cluster_status" => {
             let group_id = pos_or_opt(args, 0, &opts, "group_id");
             if let Err(err) = require_nonempty(&group_id, "group_id") {
@@ -657,6 +684,20 @@ fn handle(input: &Value) -> Value {
             let group_id = pos_or_opt(args, 0, &opts, "group_id");
             submit_command(&group_id, &opts, json!({ "op": "recovery_checkpoint" }))
         }
+        "recovery_reconcile" => {
+            let group_id = pos_or_opt(args, 0, &opts, "group_id");
+            let head_a = opts.get("head_a_id").and_then(Value::as_str).map(str::to_owned);
+            let head_b = opts.get("head_b_id").and_then(Value::as_str).map(str::to_owned);
+            submit_command(
+                &group_id,
+                &opts,
+                json!({
+                    "op": "recovery_reconcile",
+                    "head_a_id": head_a,
+                    "head_b_id": head_b
+                }),
+            )
+        }
         _ => json!({
             "error": format!("unknown raft command `{}`", argv.join(" ")),
             "next_call": { "argv": ["help"] }
@@ -712,7 +753,7 @@ fn opt_str(opts: &Map<String, Value>, field: &str) -> String {
 }
 
 fn analyze_checkpoint_rows(group_id: &str, rows: &[Value]) -> Value {
-    let mut parents: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let mut parents: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut checkpoints: Vec<Value> = Vec::new();
     for row in rows {
         let Some(cid) = row.get("checkpoint_id").and_then(Value::as_str) else {
@@ -721,15 +762,22 @@ fn analyze_checkpoint_rows(group_id: &str, rows: &[Value]) -> Value {
         if parents.contains_key(cid) {
             continue;
         }
-        let parent = row
+        let parent_list: Vec<String> = row
             .get("parent_checkpoint_id")
             .and_then(Value::as_str)
+            .unwrap_or("")
+            .split(',')
+            .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        parents.insert(cid.to_owned(), parent);
+            .map(str::to_owned)
+            .collect();
+        parents.insert(cid.to_owned(), parent_list);
         checkpoints.push(row.clone());
     }
-    let referenced: BTreeSet<String> = parents.values().filter_map(Clone::clone).collect();
+    let referenced: BTreeSet<String> = parents
+        .values()
+        .flat_map(|ps| ps.iter().cloned())
+        .collect();
     let heads: Vec<String> = parents
         .keys()
         .filter(|id| !referenced.contains(*id))
@@ -739,17 +787,22 @@ fn analyze_checkpoint_rows(group_id: &str, rows: &[Value]) -> Value {
     let ancestors_of = |start: &str| -> Vec<String> {
         let mut out = Vec::new();
         let mut visited = BTreeSet::new();
-        let mut cur = start.to_owned();
-        let mut fuel = parents.len() + 1;
+        let mut q = VecDeque::new();
+        q.push_back(start.to_owned());
+        let mut fuel = parents.len() * 4 + 4;
         while fuel > 0 {
+            let Some(cur) = q.pop_front() else {
+                break;
+            };
             fuel -= 1;
             if !visited.insert(cur.clone()) {
-                break;
+                continue;
             }
             out.push(cur.clone());
-            match parents.get(&cur).and_then(Clone::clone) {
-                Some(p) => cur = p,
-                None => break,
+            if let Some(ps) = parents.get(&cur) {
+                for p in ps {
+                    q.push_back(p.clone());
+                }
             }
         }
         out

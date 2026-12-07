@@ -455,7 +455,7 @@ pub async fn project_coord_state(
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredCheckpoint {
     pub checkpoint_id: String,
-    pub parent_id: Option<String>,
+    pub parent_ids: Vec<String>,
     pub group_id: String,
     pub term: u64,
     pub last_index: u64,
@@ -468,7 +468,7 @@ impl StoredCheckpoint {
     pub fn to_node(&self) -> CheckpointNode {
         CheckpointNode {
             checkpoint_id: self.checkpoint_id.clone(),
-            parent_id: self.parent_id.clone(),
+            parent_ids: self.parent_ids.clone(),
             term: self.term,
             last_index: self.last_index,
             state_sha256: self.state_sha256.clone(),
@@ -492,18 +492,20 @@ impl StoredCheckpoint {
 
 pub fn compute_checkpoint_id(
     group_id: &str,
-    parent_id: Option<&str>,
+    parent_ids: &[String],
     term: u64,
     last_index: u64,
     voters: &[String],
     state_sha256: &str,
 ) -> String {
+    let mut sorted_parents = parent_ids.to_vec();
+    sorted_parents.sort();
     let mut sorted_voters = voters.to_vec();
     sorted_voters.sort();
     let preimage = format!(
         "{}|{}|{}|{}|{}|{}",
         group_id,
-        parent_id.unwrap_or(""),
+        sorted_parents.join(","),
         term,
         last_index,
         sorted_voters.join(","),
@@ -532,7 +534,7 @@ pub async fn anchor_checkpoint(node: &defra_node::Node, cp: &StoredCheckpoint) -
             return Ok(());
         }
     }
-    let parent = escape_gql(cp.parent_id.as_deref().unwrap_or(""));
+    let parent = escape_gql(&cp.parent_ids.join(","));
     let voters_json = escape_gql(&serde_json::to_string(&cp.voters)?);
     let sha = escape_gql(&cp.state_sha256);
     let state_json = escape_gql(&cp.state_json);
@@ -587,11 +589,12 @@ pub async fn list_checkpoints(
                 .get("parent_checkpoint_id")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            let parent_id = if parent_raw.is_empty() {
-                None
-            } else {
-                Some(parent_raw.to_owned())
-            };
+            let parent_ids: Vec<String> = parent_raw
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect();
             let term = row.get("term").and_then(|v| v.as_u64()).unwrap_or(0);
             let last_index = row.get("last_index").and_then(|v| v.as_u64()).unwrap_or(0);
             let voters: Vec<String> = row
@@ -611,7 +614,7 @@ pub async fn list_checkpoints(
                 .to_owned();
             by_id.entry(cid.to_owned()).or_insert(StoredCheckpoint {
                 checkpoint_id: cid.to_owned(),
-                parent_id,
+                parent_ids,
                 group_id: group_id.to_owned(),
                 term,
                 last_index,

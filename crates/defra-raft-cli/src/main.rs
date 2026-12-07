@@ -267,6 +267,10 @@ fn normalize_argv_request(req: &Value) -> Result<Value> {
             set_pos(0, "group_id");
             "cluster_join"
         }
+        ("cluster", "rejoin") | ("rejoin", "cluster") => {
+            set_pos(0, "group_id");
+            "cluster_rejoin"
+        }
         ("cluster", "status") | ("cluster", "inspect") | ("inspect", "cluster") => {
             set_pos(0, "group_id");
             "status"
@@ -446,6 +450,12 @@ async fn dispatch(host: &Arc<MultiRaftHost>, req: &Value) -> Result<Value> {
             let peers = parse_peer_pairs(req, "peers")?;
             host.join_group(group_id, peers).await?;
             Ok(json!({ "group_id": group_id, "joined": true }))
+        }
+        "cluster_rejoin" => {
+            let group_id = req_str(req, "group_id")?;
+            let peers = parse_peer_pairs(req, "peers")?;
+            host.rejoin_group(group_id, peers).await?;
+            Ok(json!({ "group_id": group_id, "rejoined": true }))
         }
         "status" => {
             let group_id = req_str(req, "group_id")?;

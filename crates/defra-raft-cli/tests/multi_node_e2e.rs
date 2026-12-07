@@ -1246,6 +1246,14 @@ async fn real_three_process_quorum_loss_dual_fork_dag_recovery_and_zombie_fencin
     assert_eq!(report["reconcile"]["task_conflicts"].as_array().unwrap().len(), 1);
     assert_eq!(report["reconcile"]["task_conflicts"][0]["task_id"], "job-1");
 
+    // Multi-parent merge checkpoint restores the DAG back to a SINGLE linear head!
+    let merged_cp_id = report["checkpoint"]["checkpoint_id"].as_str().unwrap().to_owned();
+    let post_inspect = nodes[0]
+        .call_ok(json!({ "argv": ["recovery", "inspect", group_id] }))
+        .await;
+    assert_eq!(post_inspect["lineage"]["kind"], "linear");
+    assert_eq!(post_inspect["lineage"]["head_ids"], json!([merged_cp_id]));
+
     wait_for_leader_subset(&mut nodes, &[0], group_id, Duration::from_secs(10)).await;
 
     // 3-way clean merge preserved `shared = branch-b-clean` with zero conflict!

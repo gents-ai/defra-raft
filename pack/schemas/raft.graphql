@@ -1,3 +1,10 @@
+type RaftPeer {
+  name: String
+  peer_did: String
+  p2p_addr: String
+  status: String
+}
+
 type RaftGroupStatus {
   group_id: String
   self_did: String

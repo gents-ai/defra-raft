@@ -304,7 +304,7 @@ impl MultiRaftHost {
                         "committed",
                         serde_json::json!({
                             "checkpoint_id": cp.checkpoint_id,
-                            "parent_id": cp.parent_id,
+                            "parent_ids": cp.parent_ids,
                             "term": cp.term,
                             "last_index": cp.last_index,
                             "state_sha256": cp.state_sha256,
@@ -466,6 +466,39 @@ impl MultiRaftHost {
             last_checkpoint_id: None,
         };
         self.store.create_group_meta_if_absent(meta.clone()).await?;
+        self.spawn_group_actor(meta, HardState::default(), None, Vec::new())
+            .await
+    }
+
+    /// Reset a node's local Raft state for `group_id` back to a clean blank
+    /// replica so it can safely rejoin a reconciled/new-epoch cluster via
+    /// `AddLearner` + chunked SHA-256 `InstallSnapshot` without stale WAL entries.
+    pub async fn rejoin_group(
+        &self,
+        group_id: impl Into<String>,
+        known_peers: Vec<(String, String)>,
+    ) -> Result<()> {
+        let group_id = group_id.into();
+        let _guard = self.create_lock.lock().await;
+        self.stop_group_actor(&group_id).await;
+        let peer_addrs: BTreeMap<String, String> = known_peers.into_iter().collect();
+        let meta = GroupMeta {
+            group_id: group_id.clone(),
+            initial_conf: ConfState::default(),
+            peer_addrs,
+            last_checkpoint_id: None,
+        };
+        let empty_snap = SnapshotData {
+            meta: SnapshotMeta {
+                index: 0,
+                term: 0,
+                conf: ConfState::default(),
+            },
+            bytes: serde_json::to_vec(&CoordState::default())?,
+        };
+        self.store
+            .reset_group_for_recovery(meta.clone(), HardState::default(), empty_snap)
+            .await?;
         self.spawn_group_actor(meta, HardState::default(), None, Vec::new())
             .await
     }
@@ -747,9 +780,10 @@ impl MultiRaftHost {
         let conf = ConfState::with_voters(voter_dids.clone());
         let state_json = serde_json::to_string(&state)?;
         let state_sha256 = sha256_hex(state_json.as_bytes());
+        let parent_ids: Vec<String> = parent_id.into_iter().collect();
         let checkpoint_id = compute_checkpoint_id(
             &group_id,
-            parent_id.as_deref(),
+            &parent_ids,
             new_term,
             snap_index,
             &voter_dids,
@@ -757,7 +791,7 @@ impl MultiRaftHost {
         );
         let cp = StoredCheckpoint {
             checkpoint_id: checkpoint_id.clone(),
-            parent_id,
+            parent_ids,
             group_id: group_id.clone(),
             term: new_term,
             last_index: snap_index,
@@ -862,9 +896,10 @@ impl MultiRaftHost {
         let conf = ConfState::with_voters(voter_dids.clone());
         let state_json = serde_json::to_string(&boot_state)?;
         let state_sha256 = sha256_hex(state_json.as_bytes());
+        let merge_parents = vec![ha_id.clone(), hb_id.clone()];
         let checkpoint_id = compute_checkpoint_id(
             &group_id,
-            lca_id.as_deref(),
+            &merge_parents,
             new_term,
             snap_index,
             &voter_dids,
@@ -872,7 +907,7 @@ impl MultiRaftHost {
         );
         let checkpoint = StoredCheckpoint {
             checkpoint_id: checkpoint_id.clone(),
-            parent_id: lca_id.clone(),
+            parent_ids: merge_parents,
             group_id: group_id.clone(),
             term: new_term,
             last_index: snap_index,
@@ -1440,11 +1475,11 @@ impl GroupActor {
         let state_sha256 = sha256_hex(state_json.as_bytes());
         let term = self.raft.current_term();
         let last_index = self.sm.last_applied().min(self.raft.commit_index());
-        let parent_id = self.meta.last_checkpoint_id.clone();
+        let parent_ids: Vec<String> = self.meta.last_checkpoint_id.clone().into_iter().collect();
         let voters: Vec<String> = self.raft.conf().voters.iter().cloned().collect();
         let checkpoint_id = compute_checkpoint_id(
             &self.group_id,
-            parent_id.as_deref(),
+            &parent_ids,
             term,
             last_index,
             &voters,
@@ -1452,7 +1487,7 @@ impl GroupActor {
         );
         let cp = StoredCheckpoint {
             checkpoint_id: checkpoint_id.clone(),
-            parent_id,
+            parent_ids,
             group_id: self.group_id.clone(),
             term,
             last_index,

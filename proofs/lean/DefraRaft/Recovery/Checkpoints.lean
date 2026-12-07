@@ -21,7 +21,7 @@ open CoordinationSM
 
 structure CheckpointNode where
   checkpointId : String
-  parentId : Option String
+  parentIds : List String
   term : Nat
   lastIndex : Nat
   stateSha256 : String
@@ -65,21 +65,20 @@ structure ReconcileResult where
 def findCheckpoint (nodes : List CheckpointNode) (id : String) : Option CheckpointNode :=
   nodes.find? (fun n => n.checkpointId == id)
 
-def ancestorsAux : Nat → List CheckpointNode → List String → String → List String
-  | 0, _, _, _ => []
-  | fuel + 1, nodes, visited, cur =>
-      if visited.contains cur then
-        []
+def ancestorsBfs : Nat → List CheckpointNode → List String → List String → List String
+  | 0, _, _, acc => acc
+  | _, _, [], acc => acc
+  | fuel + 1, nodes, cur :: rest, acc =>
+      if acc.contains cur then
+        ancestorsBfs fuel nodes rest acc
       else
-        match findCheckpoint nodes cur with
-        | none => [cur]
-        | some node =>
-            match node.parentId with
-            | none => [cur]
-            | some parent => cur :: ancestorsAux fuel nodes (cur :: visited) parent
+        let ps := match findCheckpoint nodes cur with
+          | none => []
+          | some node => node.parentIds
+        ancestorsBfs fuel nodes (rest ++ ps) (acc ++ [cur])
 
 def ancestors (nodes : List CheckpointNode) (id : String) : List String :=
-  ancestorsAux (nodes.length + 1) nodes [] id
+  ancestorsBfs (nodes.length * 4 + 4) nodes [id] []
 
 def findLca (nodes : List CheckpointNode) (headA headB : String) : Option String :=
   let ancB := ancestors nodes headB
@@ -100,7 +99,7 @@ def uniqueSortedStrings (xs : List String) : List String :=
 
 def dagHeadIds (nodes : List CheckpointNode) : List String :=
   let allIds := uniqueSortedStrings (nodes.map (fun n => n.checkpointId))
-  let referencedParents := nodes.filterMap (fun n => n.parentId)
+  let referencedParents := nodes.flatMap (fun n => n.parentIds)
   allIds.filter (fun id => !(referencedParents.contains id))
 
 def inspectCheckpoints (nodes : List CheckpointNode) : LineageReport :=
@@ -390,29 +389,36 @@ structure InspectCheckpointsInput where
   nodes : List CheckpointNode
   deriving Repr, DecidableEq, BEq, ToJson
 
-private def cp (id : String) (parent : Option String) (term idx : Nat) (sha : String) : CheckpointNode :=
-  { checkpointId := id, parentId := parent, term := term, lastIndex := idx, stateSha256 := sha }
+private def cp (id : String) (parents : List String) (term idx : Nat) (sha : String) : CheckpointNode :=
+  { checkpointId := id, parentIds := parents, term := term, lastIndex := idx, stateSha256 := sha }
 
 @[conformance_family]
 def recoveryInspectCheckpointsFamily : Conformance.Family InspectCheckpointsInput LineageReport :=
   { inputs :=
       [ { nodes := [] }
-      , { nodes := [cp "cp-1" none 1 10 "sha1"] }
-      , { nodes := [cp "cp-1" none 1 10 "sha1", cp "cp-2" (some "cp-1") 2 25 "sha2", cp "cp-3" (some "cp-2") 3 40 "sha3"] }
+      , { nodes := [cp "cp-1" [] 1 10 "sha1"] }
+      , { nodes := [cp "cp-1" [] 1 10 "sha1", cp "cp-2" ["cp-1"] 2 25 "sha2", cp "cp-3" ["cp-2"] 3 40 "sha3"] }
       -- Accidental dual force-recovery sharing LCA cp-2
       , { nodes :=
-            [ cp "cp-1" none 1 10 "sha1"
-            , cp "cp-2" (some "cp-1") 2 25 "sha2"
-            , cp "cp-3a" (some "cp-2") 3 30 "sha3a"
-            , cp "cp-3b" (some "cp-2") 3 32 "sha3b" ] }
+            [ cp "cp-1" [] 1 10 "sha1"
+            , cp "cp-2" ["cp-1"] 2 25 "sha2"
+            , cp "cp-3a" ["cp-2"] 3 30 "sha3a"
+            , cp "cp-3b" ["cp-2"] 3 32 "sha3b" ] }
+      -- Reconciled merge checkpoint joining both fork heads back into a single linear head!
+      , { nodes :=
+            [ cp "cp-1" [] 1 10 "sha1"
+            , cp "cp-2" ["cp-1"] 2 25 "sha2"
+            , cp "cp-3a" ["cp-2"] 3 30 "sha3a"
+            , cp "cp-3b" ["cp-2"] 3 32 "sha3b"
+            , cp "cp-4m" ["cp-3a", "cp-3b"] 4 32 "sha4m" ] }
       -- Deep asymmetric fork sharing LCA cp-1
       , { nodes :=
-            [ cp "cp-1" none 1 10 "sha1"
-            , cp "cp-2a" (some "cp-1") 2 20 "sha2a"
-            , cp "cp-3a" (some "cp-2a") 3 30 "sha3a"
-            , cp "cp-2b" (some "cp-1") 2 18 "sha2b" ] }
+            [ cp "cp-1" [] 1 10 "sha1"
+            , cp "cp-2a" ["cp-1"] 2 20 "sha2a"
+            , cp "cp-3a" ["cp-2a"] 3 30 "sha3a"
+            , cp "cp-2b" ["cp-1"] 2 18 "sha2b" ] }
       -- Disjoint roots with no common ancestor
-      , { nodes := [cp "root-a" none 1 5 "shaa", cp "root-b" none 1 6 "shab"] } ]
+      , { nodes := [cp "root-a" [] 1 5 "shaa", cp "root-b" [] 1 6 "shab"] } ]
   , model := fun i => inspectCheckpoints i.nodes }
 
 structure ReconcileForkedStateInput where

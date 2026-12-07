@@ -4,7 +4,7 @@
 //! Formally owned by `proofs/lean/DefraRaft/Recovery/Checkpoints.lean` and
 //! verified 1:1 via `crates/defra-raft-conformance`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
@@ -13,7 +13,7 @@ use crate::state_machine::{CoordState, KvEntry, TaskEntry, TaskStatus};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckpointNode {
     pub checkpoint_id: String,
-    pub parent_id: Option<String>,
+    pub parent_ids: Vec<String>,
     pub term: u64,
     pub last_index: u64,
     pub state_sha256: String,
@@ -65,23 +65,25 @@ fn find_checkpoint<'a>(nodes: &'a [CheckpointNode], id: &str) -> Option<&'a Chec
 }
 
 pub fn ancestors(nodes: &[CheckpointNode], start_id: &str) -> Vec<String> {
-    let mut fuel = nodes.len() + 1;
+    let mut fuel = nodes.len() * 4 + 4;
+    let mut queue = VecDeque::new();
+    queue.push_back(start_id.to_owned());
     let mut visited = BTreeSet::new();
     let mut out = Vec::new();
-    let mut cur = start_id.to_owned();
     while fuel > 0 {
+        let Some(cur) = queue.pop_front() else {
+            break;
+        };
         fuel -= 1;
         if !visited.insert(cur.clone()) {
-            break;
+            continue;
         }
         out.push(cur.clone());
-        let Some(node) = find_checkpoint(nodes, &cur) else {
-            break;
-        };
-        let Some(parent) = node.parent_id.as_ref() else {
-            break;
-        };
-        cur = parent.clone();
+        if let Some(node) = find_checkpoint(nodes, &cur) {
+            for p in &node.parent_ids {
+                queue.push_back(p.clone());
+            }
+        }
     }
     out
 }
@@ -95,8 +97,10 @@ pub fn find_lca(nodes: &[CheckpointNode], head_a: &str, head_b: &str) -> Option<
 
 pub fn dag_head_ids(nodes: &[CheckpointNode]) -> Vec<String> {
     let all_ids: BTreeSet<String> = nodes.iter().map(|n| n.checkpoint_id.clone()).collect();
-    let referenced_parents: BTreeSet<String> =
-        nodes.iter().filter_map(|n| n.parent_id.clone()).collect();
+    let referenced_parents: BTreeSet<String> = nodes
+        .iter()
+        .flat_map(|n| n.parent_ids.iter().cloned())
+        .collect();
     all_ids
         .into_iter()
         .filter(|id| !referenced_parents.contains(id))

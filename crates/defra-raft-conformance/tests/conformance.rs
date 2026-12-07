@@ -508,7 +508,7 @@ fn recovery_inspect_checkpoints_conforms_to_lean() {
             .iter()
             .map(|n| CheckpointNode {
                 checkpoint_id: n.checkpoint_id.clone(),
-                parent_id: n.parent_id.clone(),
+                parent_ids: n.parent_ids.clone(),
                 term: n.term,
                 last_index: n.last_index,
                 state_sha256: n.state_sha256.clone(),
