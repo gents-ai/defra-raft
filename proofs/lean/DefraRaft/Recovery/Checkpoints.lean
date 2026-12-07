@@ -271,6 +271,21 @@ private def reconcileTaskList
       (accTasks', accConf'))
     ([], [])
 
+private def ensureValidTuning (t : GroupTuning) : GroupTuning :=
+  if validateGroupTuning t then t else GroupTuning.default
+
+private def reconcileTuning
+    (lca : Option CoordState) (a b : GroupTuning) : GroupTuning :=
+  let chosen :=
+    if a == b then a
+    else match lca with
+      | some l =>
+          if a == l.tuning then b
+          else if b == l.tuning then a
+          else a
+      | none => a
+  ensureValidTuning chosen
+
 def reconcileForkedState
     (lca : Option CoordState) (branchA branchB : CoordState) : ReconcileResult :=
   let lcaKv := match lca with | some s => s.kv | none => []
@@ -282,6 +297,7 @@ def reconcileForkedState
     { lastAppliedIndex := 0
     , clockTick := Nat.max branchA.clockTick branchB.clockTick
     , maxFencingToken := Nat.max branchA.maxFencingToken branchB.maxFencingToken + 1
+    , tuning := reconcileTuning lca branchA.tuning branchB.tuning
     , kv := mergedKv
     , leases := []
     , barriers := []
@@ -292,6 +308,19 @@ def reconcileForkedState
   , kvConflicts := kvConflicts
   , taskConflicts := taskConflicts
   , invalidatedLeaseCount := invalidatedLeaseCount }
+
+private theorem ensureValidTuning_valid (t : GroupTuning) :
+    validateGroupTuning (ensureValidTuning t) = true := by
+  unfold ensureValidTuning
+  by_cases h : validateGroupTuning t = true
+  · simp [h]
+  · simp [h, default_tuning_valid]
+
+theorem reconcile_tuning_always_valid
+    (lca : Option CoordState) (a b : CoordState) :
+    validateGroupTuning (reconcileForkedState lca a b).merged.tuning = true := by
+  unfold reconcileForkedState reconcileTuning
+  exact ensureValidTuning_valid _
 
 theorem reconcile_strictly_raises_fencing_floor
     (lca : Option CoordState) (a b : CoordState) :

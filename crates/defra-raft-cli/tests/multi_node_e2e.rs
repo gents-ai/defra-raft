@@ -19,27 +19,13 @@ struct NodeProc {
 
 impl NodeProc {
     async fn spawn(name: &str, data_dir: PathBuf) -> Self {
-        Self::spawn_with_chunk_bytes(name, data_dir, None).await
-    }
-
-    async fn spawn_with_chunk_bytes(
-        name: &str,
-        data_dir: PathBuf,
-        snapshot_chunk_bytes: Option<usize>,
-    ) -> Self {
         let bin = env!("CARGO_BIN_EXE_defra-raft-cli");
-        let mut args = vec![
+        let args = vec![
             "node".to_owned(),
             "--data-dir".to_owned(),
             data_dir.to_str().expect("utf8 path").to_owned(),
-            "--tick-ms".to_owned(),
-            "40".to_owned(),
             "--allow-client-ticks".to_owned(),
         ];
-        if let Some(chunk_bytes) = snapshot_chunk_bytes {
-            args.push("--snapshot-chunk-bytes".to_owned());
-            args.push(chunk_bytes.to_string());
-        }
         let mut child = Command::new(bin)
             .args(&args)
             .stdin(Stdio::piped())
@@ -260,12 +246,12 @@ async fn real_three_process_cluster_crash_failover_and_doc_commands() {
     );
 
     // Verify RaftKvView projected into local non-@branchable DefraDB on ALL 3 nodes!
-    for idx in 0..3 {
+    for node in nodes.iter_mut().take(3) {
         wait_until!(
             Duration::from_secs(10),
             "RaftKvView replicated to follower",
             async {
-                let res = nodes[idx]
+                let res = node
                     .call_ok(json!({
                         "op": "graphql",
                         "query": format!(
@@ -512,12 +498,13 @@ async fn real_three_process_durable_task_queue_idempotency_and_chunked_snapshot(
     let tmp = TempDir::new().expect("tempdir");
     let group_id = "amygdala-jobs";
 
-    // Boot 3 real OS processes with tiny 256-byte snapshot chunks to force multi-chunk
-    // SHA-256 verified InstallSnapshot over real defra-pinc TCP sockets.
+    // Boot 3 real OS processes with ZERO Raft protocol boot flags, then hot-tune
+    // `snapshot_chunk_bytes: 256` and `tick_ms: 35` via replicated `cluster tune`
+    // to force multi-chunk SHA-256 verified InstallSnapshot over real defra-pinc TCP sockets.
     let mut nodes = vec![
-        NodeProc::spawn_with_chunk_bytes("A", dir(tmp.path(), "a"), Some(256)).await,
-        NodeProc::spawn_with_chunk_bytes("B", dir(tmp.path(), "b"), Some(256)).await,
-        NodeProc::spawn_with_chunk_bytes("C", dir(tmp.path(), "c"), Some(256)).await,
+        NodeProc::spawn("A", dir(tmp.path(), "a")).await,
+        NodeProc::spawn("B", dir(tmp.path(), "b")).await,
+        NodeProc::spawn("C", dir(tmp.path(), "c")).await,
     ];
     let voters: Vec<Value> = nodes
         .iter()
@@ -533,6 +520,60 @@ async fn real_three_process_durable_task_queue_idempotency_and_chunked_snapshot(
     }
 
     let leader_idx = wait_for_leader(&mut nodes, group_id, Duration::from_secs(15)).await;
+
+    // 0. Live replicated Raft tuning (zero node-boot flags) + Lean liveness guard check.
+    let tuned = nodes[leader_idx]
+        .call_ok(json!({
+            "argv": ["cluster", "tune", group_id],
+            "options": {
+                "tick_ms": 35,
+                "heartbeat_interval_ticks": 2,
+                "election_timeout_min_ticks": 6,
+                "election_timeout_max_ticks": 12,
+                "snapshot_chunk_bytes": 256,
+            },
+        }))
+        .await;
+    assert_eq!(tuned["output"]["outcome"], "applied");
+    assert_eq!(tuned["output"]["tuning"]["snapshot_chunk_bytes"], 256);
+    assert_eq!(tuned["output"]["tuning"]["tick_ms"], 35);
+
+    // Invalid election-storm bounds must be rejected while preserving active tuning.
+    let bad_tune = nodes[leader_idx]
+        .call_ok(json!({
+            "argv": ["cluster", "tune", group_id],
+            "options": {
+                "heartbeat_interval_ticks": 5,
+                "election_timeout_min_ticks": 10,
+            },
+        }))
+        .await;
+    assert_eq!(bad_tune["output"]["outcome"], "invalid_tuning");
+    assert_eq!(bad_tune["output"]["tuning"]["snapshot_chunk_bytes"], 256);
+    assert_eq!(bad_tune["output"]["tuning"]["heartbeat_interval_ticks"], 2);
+
+    // Verify `RaftGroupConfig` is projected into DefraDB on the leader.
+    wait_until!(
+        Duration::from_secs(10),
+        "RaftGroupConfig projected in DefraDB with live tuned values",
+        async {
+            let res = nodes[leader_idx]
+                .call_ok(json!({
+                    "op": "graphql",
+                    "query": format!(r#"query {{ RaftGroupConfig(filter: {{ group_id: {{ _eq: "{group_id}" }} }}) {{ tick_ms snapshot_chunk_bytes election_timeout_min_ticks }} }}"#),
+                }))
+                .await;
+            res["RaftGroupConfig"]
+                .as_array()
+                .is_some_and(|rows| {
+                    rows.iter().any(|r| {
+                        r["tick_ms"] == 35
+                            && r["snapshot_chunk_bytes"] == 256
+                            && r["election_timeout_min_ticks"] == 6
+                    })
+                })
+        }
+    );
 
     // 1. Enqueue task with explicit `request_id` (proves snapshotted idempotency across retries!)
     let enq1 = nodes[leader_idx]
@@ -675,7 +716,7 @@ async fn real_three_process_durable_task_queue_idempotency_and_chunked_snapshot(
         .await;
     assert!(snap["snapshot_index"].as_u64().unwrap() >= 4);
 
-    let mut d = NodeProc::spawn_with_chunk_bytes("D", dir(tmp.path(), "d"), Some(256)).await;
+    let mut d = NodeProc::spawn("D", dir(tmp.path(), "d")).await;
     let known_peers: Vec<Value> = nodes
         .iter()
         .map(|n| json!([n.did, n.p2p_addr]))
@@ -710,6 +751,16 @@ async fn real_three_process_durable_task_queue_idempotency_and_chunked_snapshot(
         }
     );
 
+    // Verify blank joining node D automatically inherited the replicated GroupTuning via snapshot!
+    let d_cfg = d
+        .call_ok(json!({
+            "argv": ["cluster", "config", group_id],
+            "options": { "linearizable": false },
+        }))
+        .await;
+    assert_eq!(d_cfg["tick_ms"], 35);
+    assert_eq!(d_cfg["snapshot_chunk_bytes"], 256);
+
     d.shutdown().await;
     for n in &mut nodes {
         n.shutdown().await;
@@ -742,13 +793,10 @@ async fn wait_for_leader_subset(
 async fn real_seven_process_multiraft_four_of_seven_and_overlapping_live_migration() {
     let tmp = TempDir::new().expect("tempdir");
 
-    // Boot 7 real OS processes sharing one physical fleet with 256B snapshot chunks.
+    // Boot 7 real OS processes sharing one physical fleet with ZERO Raft boot flags.
     let mut nodes = Vec::with_capacity(7);
     for i in 0..7 {
-        nodes.push(
-            NodeProc::spawn_with_chunk_bytes(&format!("N{i}"), dir(tmp.path(), &format!("n{i}")), Some(256))
-                .await,
-        );
+        nodes.push(NodeProc::spawn(&format!("N{i}"), dir(tmp.path(), &format!("n{i}"))).await);
     }
 
     let all_peers: Vec<Value> = nodes.iter().map(|n| json!([n.did, n.p2p_addr])).collect();
@@ -964,8 +1012,8 @@ async fn real_seven_process_multiraft_four_of_seven_and_overlapping_live_migrati
     }
 
     // Simultaneously SIGKILL 3 of 7 OS processes (N0, N1, N2)!
-    for idx in 0..3 {
-        nodes[idx].kill_hard().await;
+    for node in nodes.iter_mut().take(3) {
+        node.kill_hard().await;
     }
 
     // Surviving 4 processes {N3, N4, N5, N6} MUST maintain 4/7 quorum, elect a new fleet-7 leader,
@@ -999,8 +1047,8 @@ async fn real_seven_process_multiraft_four_of_seven_and_overlapping_live_migrati
         .await;
     assert_eq!(a_check["entry"]["value"], "amygdala-alpha");
 
-    for idx in 3..7 {
-        nodes[idx].shutdown().await;
+    for node in nodes.iter_mut().skip(3) {
+        node.shutdown().await;
     }
 }
 
@@ -1071,8 +1119,8 @@ async fn real_three_process_quorum_loss_dual_fork_dag_recovery_and_zombie_fencin
         .call_ok(json!({ "argv": ["recovery", "checkpoint", group_id] }))
         .await;
     let cp_base_id = cp_base["checkpoint_id"].as_str().unwrap().to_owned();
-    for idx in 0..2 {
-        nodes[idx]
+    for node in nodes.iter_mut().take(2) {
+        node
             .call_ok(json!({
                 "argv": ["recovery", "import", group_id],
                 "options": { "checkpoints": [cp_base.clone()] },

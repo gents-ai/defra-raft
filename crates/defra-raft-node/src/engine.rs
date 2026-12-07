@@ -4,13 +4,11 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use defra_raft_core::{
-    advance_clock, find_lca, inspect_checkpoints, reconcile_forked_state, sha256_hex,
-    CheckpointNode, ConfChangeAction, ConfState, CoordCommand, CoordOutput, CoordState,
-    CoordinationStateMachine, EntryPayload, HardState, KvEntry, LeaseEntry, LineageReport,
-    MemberKind, ProposeError, RaftAction, RaftConfig, RaftMessage, RaftNode, ReconcileResult,
+    advance_clock, find_lca, inspect_checkpoints, reconcile_forked_state, CheckpointNode,
+    ConfChangeAction, ConfState, CoordCommand, CoordOutput, CoordState, CoordinationStateMachine,
+    EntryPayload, GroupTuning, HardState, KvEntry, LeaseEntry, LineageReport, MemberKind,
+    ProposeError, RaftAction, RaftConfig, RaftMessage, RaftNode, ReconcileResult,
     ReplicatedCommand, Role, SnapshotData, SnapshotMeta, StateMachine, TaskEntry,
-    DEFAULT_MAX_APPEND_BYTES, DEFAULT_MAX_ENTRIES_PER_APPEND, DEFAULT_SNAPSHOT_CHUNK_BYTES,
-    MAX_SNAPSHOT_CHUNK_BYTES,
 };
 use rand::Rng;
 use serde::{Deserialize, Serialize};
@@ -18,8 +16,8 @@ use tokio::sync::{mpsc, oneshot, RwLock};
 use tracing::{debug, info, warn};
 
 use crate::docs::{
-    anchor_checkpoint as anchor_checkpoint_doc, compute_checkpoint_id, ensure_raft_schemas,
-    escape_gql, list_checkpoints, project_coord_state, project_group_status, StoredCheckpoint,
+    anchor_checkpoint as anchor_checkpoint_doc, ensure_raft_schemas, escape_gql, list_checkpoints,
+    project_coord_state, project_group_status, StoredCheckpoint,
 };
 use crate::storage::{GroupMeta, RegolithRaftStore};
 use crate::transport::{p2p_ops_as_node, send_envelope, RaftEnvelope, RaftMount, VerifiedInbound};
@@ -58,37 +56,59 @@ pub struct RecoveryReconcileReport {
     pub reconcile: ReconcileResult,
 }
 
-#[derive(Debug, Clone)]
-pub struct HostTiming {
-    pub tick_interval: Duration,
-    pub election_timeout_min_ticks: u64,
-    pub election_timeout_max_ticks: u64,
-    pub heartbeat_interval_ticks: u64,
-    pub snapshot_threshold_entries: u64,
-    pub max_entries_per_append: usize,
-    pub max_append_bytes: usize,
-    pub snapshot_chunk_bytes: usize,
+/// Host-local runtime options (ZERO Raft protocol tuning parameters live here;
+/// all per-group Raft timing/batch/snapshot config lives inside replicated
+/// `CoordState.tuning` / `RaftGroupConfig` documents).
+#[derive(Debug, Clone, Default)]
+pub struct HostOptions {
     /// When `false` (production default), the leader ignores client-supplied `now_tick`
     /// and stamps its own monotonic wall-ms clock so clients cannot jump/DoS lease clocks.
     /// Set `true` only in deterministic tests that drive synthetic logical ticks.
     pub allow_client_ticks: bool,
 }
 
-impl Default for HostTiming {
-    fn default() -> Self {
-        Self {
-            tick_interval: Duration::from_millis(50),
-            election_timeout_min_ticks: 8,
-            election_timeout_max_ticks: 16,
-            heartbeat_interval_ticks: 2,
-            snapshot_threshold_entries: 64,
-            max_entries_per_append: DEFAULT_MAX_ENTRIES_PER_APPEND,
-            max_append_bytes: DEFAULT_MAX_APPEND_BYTES,
-            snapshot_chunk_bytes: DEFAULT_SNAPSHOT_CHUNK_BYTES,
-            allow_client_ticks: false,
+/// Partial override applied onto a group's current replicated `GroupTuning`
+/// before proposing a full deterministic `CoordCommand::GroupTune`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GroupTuningPatch {
+    pub tick_ms: Option<u64>,
+    pub election_timeout_min_ticks: Option<u64>,
+    pub election_timeout_max_ticks: Option<u64>,
+    pub heartbeat_interval_ticks: Option<u64>,
+    pub snapshot_threshold_entries: Option<u64>,
+    pub max_entries_per_append: Option<u64>,
+    pub max_append_bytes: Option<u64>,
+    pub snapshot_chunk_bytes: Option<u64>,
+}
+
+impl GroupTuningPatch {
+    pub fn apply_to(&self, base: &GroupTuning) -> GroupTuning {
+        GroupTuning {
+            tick_ms: self.tick_ms.unwrap_or(base.tick_ms),
+            election_timeout_min_ticks: self
+                .election_timeout_min_ticks
+                .unwrap_or(base.election_timeout_min_ticks),
+            election_timeout_max_ticks: self
+                .election_timeout_max_ticks
+                .unwrap_or(base.election_timeout_max_ticks),
+            heartbeat_interval_ticks: self
+                .heartbeat_interval_ticks
+                .unwrap_or(base.heartbeat_interval_ticks),
+            snapshot_threshold_entries: self
+                .snapshot_threshold_entries
+                .unwrap_or(base.snapshot_threshold_entries),
+            max_entries_per_append: self
+                .max_entries_per_append
+                .unwrap_or(base.max_entries_per_append),
+            max_append_bytes: self.max_append_bytes.unwrap_or(base.max_append_bytes),
+            snapshot_chunk_bytes: self
+                .snapshot_chunk_bytes
+                .unwrap_or(base.snapshot_chunk_bytes),
         }
     }
 }
+
+type ProposalReply = oneshot::Sender<Result<(u64, CoordOutput), String>>;
 
 enum GroupReq {
     Inbound(VerifiedInbound),
@@ -96,7 +116,7 @@ enum GroupReq {
         request_id: Option<String>,
         principal_did: Option<String>,
         cmd: CoordCommand,
-        reply: oneshot::Sender<Result<(u64, CoordOutput), String>>,
+        reply: ProposalReply,
     },
     ProposeConf {
         action: ConfChangeAction,
@@ -143,7 +163,7 @@ pub struct MultiRaftHost {
     node: Arc<defra_node::Node>,
     self_did: String,
     store: RegolithRaftStore,
-    timing: HostTiming,
+    options: HostOptions,
     groups: Arc<RwLock<BTreeMap<String, GroupHandle>>>,
     create_lock: tokio::sync::Mutex<()>,
     router_task: tokio::task::JoinHandle<()>,
@@ -155,7 +175,7 @@ impl MultiRaftHost {
     pub async fn start(
         node: Arc<defra_node::Node>,
         mount: Arc<RaftMount>,
-        timing: HostTiming,
+        options: HostOptions,
     ) -> Result<Arc<Self>> {
         let self_did = node
             .node_identity_did()
@@ -192,7 +212,7 @@ impl MultiRaftHost {
             node,
             self_did,
             store,
-            timing,
+            options,
             groups,
             create_lock: tokio::sync::Mutex::new(()),
             router_task,
@@ -288,78 +308,75 @@ impl MultiRaftHost {
             // so actor-bound commands (locks, tasks, barriers, votes) CANNOT bypass principal checks
             // via an unstamped GraphQL insert while actor-less KV/enqueue commands still succeed.
             let principal_did = Some(principal_str.clone());
-            let (status, result_json) = if serde_json::from_str::<serde_json::Value>(cmd_json)
+            let parsed_op = serde_json::from_str::<serde_json::Value>(cmd_json)
                 .ok()
-                .and_then(|v| v.get("op").and_then(|o| o.as_str()).map(str::to_owned))
-                .as_deref()
-                == Some("recovery_checkpoint")
-            {
-                match tokio::time::timeout(
-                    Duration::from_secs(15),
-                    self.anchor_checkpoint(group_id),
-                )
-                .await
-                {
-                    Ok(Ok(cp)) => (
-                        "committed",
-                        serde_json::json!({
-                            "checkpoint_id": cp.checkpoint_id,
-                            "parent_ids": cp.parent_ids,
-                            "term": cp.term,
-                            "last_index": cp.last_index,
-                            "state_sha256": cp.state_sha256,
-                        })
-                        .to_string(),
-                    ),
-                    Ok(Err(err)) => (
-                        "error",
-                        serde_json::json!({ "error": err.to_string() }).to_string(),
-                    ),
-                    Err(_) => (
-                        "error",
-                        serde_json::json!({ "error": "checkpoint anchor timed out" }).to_string(),
-                    ),
+                .and_then(|v| v.get("op").and_then(|o| o.as_str()).map(str::to_owned));
+            let (status, result_json) = match parsed_op.as_deref() {
+                Some("recovery_checkpoint") => {
+                    match tokio::time::timeout(
+                        Duration::from_secs(15),
+                        self.anchor_checkpoint(group_id),
+                    )
+                    .await
+                    {
+                        Ok(Ok(cp)) => (
+                            "committed",
+                            serde_json::json!({
+                                "checkpoint_id": cp.checkpoint_id,
+                                "parent_ids": cp.parent_ids,
+                                "term": cp.term,
+                                "last_index": cp.last_index,
+                                "state_sha256": cp.state_sha256,
+                            })
+                            .to_string(),
+                        ),
+                        Ok(Err(err)) => (
+                            "error",
+                            serde_json::json!({ "error": err.to_string() }).to_string(),
+                        ),
+                        Err(_) => (
+                            "error",
+                            serde_json::json!({ "error": "checkpoint anchor timed out" })
+                                .to_string(),
+                        ),
+                    }
                 }
-            } else {
-                match serde_json::from_str::<CoordCommand>(cmd_json) {
+                Some("group_tune") => match serde_json::from_str::<GroupTuningPatch>(cmd_json) {
+                    Ok(patch) => {
+                        match tokio::time::timeout(
+                            Duration::from_secs(15),
+                            self.tune_group(group_id, request_id, principal_did, patch),
+                        )
+                        .await
+                        {
+                            Ok(Ok((index, output))) => (
+                                "committed",
+                                serde_json::json!({ "index": index, "output": output }).to_string(),
+                            ),
+                            Ok(Err(err)) => (
+                                "error",
+                                serde_json::json!({ "error": err.to_string() }).to_string(),
+                            ),
+                            Err(_) => (
+                                "error",
+                                serde_json::json!({ "error": "group_tune timed out; retry with same request_id" })
+                                    .to_string(),
+                            ),
+                        }
+                    }
+                    Err(err) => (
+                        "error",
+                        serde_json::json!({ "error": format!("invalid group_tune payload: {err}") })
+                            .to_string(),
+                    ),
+                },
+                _ => match serde_json::from_str::<CoordCommand>(cmd_json) {
                     Ok(mut cmd) => {
-                        // If Gents cryptographically stamped `principal_did` (`caller_did`)
-                        // and the caller omitted an explicit actor DID, default it to the
-                        // verified principal so agents don't need to hardcode their own DID.
                         if !principal_str.is_empty() {
-                            match &mut cmd {
-                                CoordCommand::LockAcquire { holder_did, .. }
-                                | CoordCommand::LockRenew { holder_did, .. }
-                                | CoordCommand::LockRelease { holder_did, .. }
-                                    if holder_did.is_empty() =>
-                                {
-                                    *holder_did = principal_str.clone();
+                            if let Some(actor) = cmd.actor_did_mut() {
+                                if actor.is_empty() {
+                                    *actor = principal_str.clone();
                                 }
-                                CoordCommand::TaskClaim { worker_did, .. }
-                                | CoordCommand::TaskHeartbeat { worker_did, .. }
-                                | CoordCommand::TaskAck { worker_did, .. }
-                                | CoordCommand::TaskNack { worker_did, .. }
-                                | CoordCommand::TaskFail { worker_did, .. }
-                                    if worker_did.is_empty() =>
-                                {
-                                    *worker_did = principal_str.clone();
-                                }
-                                CoordCommand::BarrierArrive {
-                                    participant_did, ..
-                                } if participant_did.is_empty() => {
-                                    *participant_did = principal_str.clone();
-                                }
-                                CoordCommand::VotePropose { proposer_did, .. }
-                                    if proposer_did.is_empty() =>
-                                {
-                                    *proposer_did = principal_str.clone();
-                                }
-                                CoordCommand::VoteCast { voter_did, .. }
-                                    if voter_did.is_empty() =>
-                                {
-                                    *voter_did = principal_str.clone();
-                                }
-                                _ => {}
                             }
                         }
                         match tokio::time::timeout(
@@ -388,7 +405,7 @@ impl MultiRaftHost {
                         serde_json::json!({ "error": format!("invalid command_json: {err}") })
                             .to_string(),
                     ),
-                }
+                },
             };
             let escaped = escape_gql(&result_json);
             let m = format!(
@@ -419,6 +436,27 @@ impl MultiRaftHost {
         Ok(())
     }
 
+    async fn init_group(
+        &self,
+        group_id: String,
+        initial_conf: ConfState,
+        peers: Vec<(String, String)>,
+    ) -> Result<()> {
+        let _guard = self.create_lock.lock().await;
+        if self.groups.read().await.contains_key(&group_id) {
+            bail!("raft group {group_id:?} already exists on this node");
+        }
+        let meta = GroupMeta {
+            group_id,
+            initial_conf,
+            peer_addrs: peers.into_iter().collect(),
+            last_checkpoint_id: None,
+        };
+        self.store.create_group_meta_if_absent(meta.clone()).await?;
+        self.spawn_group_actor(meta, HardState::default(), None, Vec::new())
+            .await
+    }
+
     /// Bootstrap a new ad hoc Raft group on this node with initial voters `(did, peer_addr)`.
     pub async fn create_group(
         &self,
@@ -429,20 +467,8 @@ impl MultiRaftHost {
         if voters.is_empty() {
             bail!("raft group {group_id:?} requires at least one initial voter");
         }
-        let _guard = self.create_lock.lock().await;
-        if self.groups.read().await.contains_key(&group_id) {
-            bail!("raft group {group_id:?} already exists on this node");
-        }
         let voter_dids: Vec<String> = voters.iter().map(|(d, _)| d.clone()).collect();
-        let peer_addrs: BTreeMap<String, String> = voters.into_iter().collect();
-        let meta = GroupMeta {
-            group_id: group_id.clone(),
-            initial_conf: ConfState::with_voters(voter_dids),
-            peer_addrs,
-            last_checkpoint_id: None,
-        };
-        self.store.create_group_meta_if_absent(meta.clone()).await?;
-        self.spawn_group_actor(meta, HardState::default(), None, Vec::new())
+        self.init_group(group_id, ConfState::with_voters(voter_dids), voters)
             .await
     }
 
@@ -453,20 +479,7 @@ impl MultiRaftHost {
         group_id: impl Into<String>,
         known_peers: Vec<(String, String)>,
     ) -> Result<()> {
-        let group_id = group_id.into();
-        let _guard = self.create_lock.lock().await;
-        if self.groups.read().await.contains_key(&group_id) {
-            bail!("raft group {group_id:?} already exists on this node");
-        }
-        let peer_addrs: BTreeMap<String, String> = known_peers.into_iter().collect();
-        let meta = GroupMeta {
-            group_id: group_id.clone(),
-            initial_conf: ConfState::default(),
-            peer_addrs,
-            last_checkpoint_id: None,
-        };
-        self.store.create_group_meta_if_absent(meta.clone()).await?;
-        self.spawn_group_actor(meta, HardState::default(), None, Vec::new())
+        self.init_group(group_id.into(), ConfState::default(), known_peers)
             .await
     }
 
@@ -511,18 +524,6 @@ impl MultiRaftHost {
         entries: Vec<defra_raft_core::RaftEntry>,
     ) -> Result<()> {
         let group_id = meta.group_id.clone();
-        let mut cfg = RaftConfig::new(self.self_did.clone());
-        let timeout_ticks = rand::rng()
-            .random_range(self.timing.election_timeout_min_ticks..=self.timing.election_timeout_max_ticks);
-        cfg.election_timeout_ticks = timeout_ticks;
-        cfg.heartbeat_interval_ticks = self.timing.heartbeat_interval_ticks;
-        cfg.max_entries_per_append = self.timing.max_entries_per_append;
-        cfg.max_append_bytes = self.timing.max_append_bytes;
-        cfg.snapshot_chunk_bytes = self
-            .timing
-            .snapshot_chunk_bytes
-            .clamp(1, MAX_SNAPSHOT_CHUNK_BYTES);
-
         let mut sm = CoordinationStateMachine::new();
         if let Some(ref snap) = snapshot {
             let coord_snap: CoordState = serde_json::from_slice(&snap.bytes)
@@ -536,7 +537,13 @@ impl MultiRaftHost {
             }
             sm.restore(coord_snap);
         }
-        let raft = RaftNode::new(cfg, hard_state, snapshot, entries, meta.initial_conf.clone());
+        let active_tuning = sm.state().tuning.clone();
+        let mut cfg = RaftConfig::new(self.self_did.clone());
+        cfg.election_timeout_ticks = rand::rng().random_range(
+            active_tuning.election_timeout_min_ticks..=active_tuning.election_timeout_max_ticks,
+        );
+        let mut raft = RaftNode::new(cfg, hard_state, snapshot, entries, meta.initial_conf.clone());
+        raft.apply_tuning(&active_tuning);
 
         let (tx, rx) = mpsc::unbounded_channel();
         let initial_clock = sm.state().clock_tick;
@@ -545,7 +552,8 @@ impl MultiRaftHost {
             group_id: group_id.clone(),
             node: Arc::clone(&self.node),
             store: self.store.clone(),
-            timing: self.timing.clone(),
+            allow_client_ticks: self.options.allow_client_ticks,
+            active_tuning,
             meta,
             raft,
             sm,
@@ -567,21 +575,59 @@ impl MultiRaftHost {
         Ok(())
     }
 
-    async fn group_tx(&self, group_id: &str) -> Result<mpsc::UnboundedSender<GroupReq>> {
-        self.groups
+    async fn call_group<T>(
+        &self,
+        group_id: &str,
+        make: impl FnOnce(oneshot::Sender<T>) -> GroupReq,
+    ) -> Result<T> {
+        let tx = self
+            .groups
             .read()
             .await
             .get(group_id)
             .map(|h| h.tx.clone())
-            .ok_or_else(|| anyhow!("unknown raft group {group_id:?}"))
+            .ok_or_else(|| anyhow!("unknown raft group {group_id:?}"))?;
+        let (reply_tx, rx) = oneshot::channel();
+        tx.send(make(reply_tx))
+            .map_err(|_| anyhow!("group actor stopped"))?;
+        rx.await.map_err(|_| anyhow!("group actor dropped reply"))
+    }
+
+    async fn call_group_res<T>(
+        &self,
+        group_id: &str,
+        make: impl FnOnce(oneshot::Sender<Result<T, String>>) -> GroupReq,
+    ) -> Result<T> {
+        self.call_group(group_id, make)
+            .await?
+            .map_err(|e| anyhow!(e))
     }
 
     pub async fn status(&self, group_id: &str) -> Result<GroupStatus> {
-        let tx = self.group_tx(group_id).await?;
-        let (reply_tx, rx) = oneshot::channel();
-        tx.send(GroupReq::Status { reply: reply_tx })
-            .map_err(|_| anyhow!("group actor stopped"))?;
-        rx.await.map_err(|_| anyhow!("group actor dropped reply"))
+        self.call_group(group_id, |reply| GroupReq::Status { reply })
+            .await
+    }
+
+    pub async fn group_config(&self, group_id: &str, linearizable: bool) -> Result<GroupTuning> {
+        Ok(self.coord_state(group_id, linearizable).await?.tuning)
+    }
+
+    pub async fn tune_group(
+        &self,
+        group_id: &str,
+        request_id: Option<String>,
+        principal_did: Option<String>,
+        patch: GroupTuningPatch,
+    ) -> Result<(u64, CoordOutput)> {
+        let current = self.coord_state(group_id, false).await?.tuning;
+        let tuning = patch.apply_to(&current);
+        self.propose_idempotent(
+            group_id,
+            request_id,
+            principal_did,
+            CoordCommand::GroupTune { tuning },
+        )
+        .await
     }
 
     pub async fn propose(&self, group_id: &str, cmd: CoordCommand) -> Result<(u64, CoordOutput)> {
@@ -595,18 +641,13 @@ impl MultiRaftHost {
         principal_did: Option<String>,
         cmd: CoordCommand,
     ) -> Result<(u64, CoordOutput)> {
-        let tx = self.group_tx(group_id).await?;
-        let (reply_tx, rx) = oneshot::channel();
-        tx.send(GroupReq::Propose {
+        self.call_group_res(group_id, |reply| GroupReq::Propose {
             request_id,
             principal_did,
             cmd,
-            reply: reply_tx,
+            reply,
         })
-        .map_err(|_| anyhow!("group actor stopped"))?;
-        rx.await
-            .map_err(|_| anyhow!("group actor dropped reply"))?
-            .map_err(|e| anyhow!(e))
+        .await
     }
 
     pub async fn propose_conf_change(
@@ -616,18 +657,14 @@ impl MultiRaftHost {
         target_did: impl Into<String>,
         target_addr: Option<String>,
     ) -> Result<u64> {
-        let tx = self.group_tx(group_id).await?;
-        let (reply_tx, rx) = oneshot::channel();
-        tx.send(GroupReq::ProposeConf {
+        let target_did = target_did.into();
+        self.call_group_res(group_id, |reply| GroupReq::ProposeConf {
             action,
-            target_did: target_did.into(),
+            target_did,
             target_addr,
-            reply: reply_tx,
+            reply,
         })
-        .map_err(|_| anyhow!("group actor stopped"))?;
-        rx.await
-            .map_err(|_| anyhow!("group actor dropped reply"))?
-            .map_err(|e| anyhow!(e))
+        .await
     }
 
     pub async fn update_peer_addr(
@@ -636,62 +673,40 @@ impl MultiRaftHost {
         did: impl Into<String>,
         addr: impl Into<String>,
     ) -> Result<()> {
-        let tx = self.group_tx(group_id).await?;
-        let (reply_tx, rx) = oneshot::channel();
-        tx.send(GroupReq::UpdatePeerAddr {
-            did: did.into(),
-            addr: addr.into(),
-            reply: reply_tx,
+        let did = did.into();
+        let addr = addr.into();
+        self.call_group_res(group_id, |reply| GroupReq::UpdatePeerAddr {
+            did,
+            addr,
+            reply,
         })
-        .map_err(|_| anyhow!("group actor stopped"))?;
-        rx.await
-            .map_err(|_| anyhow!("group actor dropped reply"))?
-            .map_err(|e| anyhow!(e))
+        .await
     }
 
     pub async fn read_index(&self, group_id: &str) -> Result<u64> {
-        let tx = self.group_tx(group_id).await?;
-        let (reply_tx, rx) = oneshot::channel();
-        tx.send(GroupReq::ReadIndex { reply: reply_tx })
-            .map_err(|_| anyhow!("group actor stopped"))?;
-        rx.await
-            .map_err(|_| anyhow!("group actor dropped reply"))?
-            .map_err(|e| anyhow!(e))
+        self.call_group_res(group_id, |reply| GroupReq::ReadIndex { reply })
+            .await
     }
 
     pub async fn transfer_leader(&self, group_id: &str, target_did: impl Into<String>) -> Result<()> {
-        let tx = self.group_tx(group_id).await?;
-        let (reply_tx, rx) = oneshot::channel();
-        tx.send(GroupReq::TransferLeader {
-            target_did: target_did.into(),
-            reply: reply_tx,
+        let target_did = target_did.into();
+        self.call_group_res(group_id, |reply| GroupReq::TransferLeader {
+            target_did,
+            reply,
         })
-        .map_err(|_| anyhow!("group actor stopped"))?;
-        rx.await
-            .map_err(|_| anyhow!("group actor dropped reply"))?
-            .map_err(|e| anyhow!(e))
+        .await
     }
 
     pub async fn compact_now(&self, group_id: &str) -> Result<u64> {
-        let tx = self.group_tx(group_id).await?;
-        let (reply_tx, rx) = oneshot::channel();
-        tx.send(GroupReq::CompactNow { reply: reply_tx })
-            .map_err(|_| anyhow!("group actor stopped"))?;
-        rx.await
-            .map_err(|_| anyhow!("group actor dropped reply"))?
-            .map_err(|e| anyhow!(e))
+        self.call_group_res(group_id, |reply| GroupReq::CompactNow { reply })
+            .await
     }
 
     /// Snapshot and anchor the current committed coordination state as a
     /// content-addressed `RaftCheckpoint` document in DefraDB's Merkle-DAG.
     pub async fn anchor_checkpoint(&self, group_id: &str) -> Result<StoredCheckpoint> {
-        let tx = self.group_tx(group_id).await?;
-        let (reply_tx, rx) = oneshot::channel();
-        tx.send(GroupReq::AnchorCheckpoint { reply: reply_tx })
-            .map_err(|_| anyhow!("group actor stopped"))?;
-        rx.await
-            .map_err(|_| anyhow!("group actor dropped reply"))?
-            .map_err(|e| anyhow!(e))
+        self.call_group_res(group_id, |reply| GroupReq::AnchorCheckpoint { reply })
+            .await
     }
 
     /// Idempotently import `RaftCheckpoint` documents gathered from surviving
@@ -726,6 +741,57 @@ impl MultiRaftHost {
         }
     }
 
+    async fn boot_recovered_epoch(
+        &self,
+        group_id: &str,
+        voters: Vec<(String, String)>,
+        parent_ids: Vec<String>,
+        new_term: u64,
+        snap_index: u64,
+        mut state: CoordState,
+    ) -> Result<StoredCheckpoint> {
+        self.stop_group_actor(group_id).await;
+        state.last_applied_index = snap_index;
+        let voter_dids: Vec<String> = voters.iter().map(|(d, _)| d.clone()).collect();
+        let peer_addrs: BTreeMap<String, String> = voters.into_iter().collect();
+        let conf = ConfState::with_voters(voter_dids.clone());
+        let cp = StoredCheckpoint::build(
+            group_id.to_owned(),
+            parent_ids,
+            new_term,
+            snap_index,
+            voter_dids,
+            &state,
+        )?;
+        anchor_checkpoint_doc(&self.node, &cp).await?;
+
+        let meta = GroupMeta {
+            group_id: group_id.to_owned(),
+            initial_conf: conf.clone(),
+            peer_addrs,
+            last_checkpoint_id: Some(cp.checkpoint_id.clone()),
+        };
+        let hard_state = HardState {
+            current_term: new_term,
+            voted_for: None,
+        };
+        let snapshot = SnapshotData {
+            meta: SnapshotMeta {
+                index: snap_index,
+                term: new_term,
+                conf,
+            },
+            bytes: cp.state_json.as_bytes().to_vec(),
+        };
+        self.store
+            .reset_group_for_recovery(meta.clone(), hard_state.clone(), snapshot.clone())
+            .await?;
+        let _ = project_coord_state(&self.node, group_id, &state).await;
+        self.spawn_group_actor(meta, hard_state, Some(snapshot), Vec::new())
+            .await?;
+        Ok(cp)
+    }
+
     /// Explicitly force-recover a quorum-lost group into a new voter set from a
     /// chosen `RaftCheckpoint` (or the current local state), preserving the
     /// causal `parent_checkpoint_id` link in DefraDB's Merkle-DAG so any
@@ -743,9 +809,7 @@ impl MultiRaftHost {
         let _guard = self.create_lock.lock().await;
         let checkpoints = list_checkpoints(&self.node, &group_id).await?;
 
-        let (parent_id, base_term, base_index, mut state) = if let Some(ref cid) =
-            from_checkpoint_id
-        {
+        let (parent_id, base_term, base_index, state) = if let Some(ref cid) = from_checkpoint_id {
             let cp = checkpoints
                 .iter()
                 .find(|c| c.checkpoint_id == *cid)
@@ -770,62 +834,15 @@ impl MultiRaftHost {
             );
         };
 
-        self.stop_group_actor(&group_id).await;
-
-        let new_term = base_term.saturating_add(1);
-        let snap_index = base_index.max(1);
-        state.last_applied_index = snap_index;
-        let voter_dids: Vec<String> = voters.iter().map(|(d, _)| d.clone()).collect();
-        let peer_addrs: BTreeMap<String, String> = voters.into_iter().collect();
-        let conf = ConfState::with_voters(voter_dids.clone());
-        let state_json = serde_json::to_string(&state)?;
-        let state_sha256 = sha256_hex(state_json.as_bytes());
-        let parent_ids: Vec<String> = parent_id.into_iter().collect();
-        let checkpoint_id = compute_checkpoint_id(
+        self.boot_recovered_epoch(
             &group_id,
-            &parent_ids,
-            new_term,
-            snap_index,
-            &voter_dids,
-            &state_sha256,
-        );
-        let cp = StoredCheckpoint {
-            checkpoint_id: checkpoint_id.clone(),
-            parent_ids,
-            group_id: group_id.clone(),
-            term: new_term,
-            last_index: snap_index,
-            voters: voter_dids,
-            state_sha256,
-            state_json: state_json.clone(),
-        };
-        anchor_checkpoint_doc(&self.node, &cp).await?;
-
-        let meta = GroupMeta {
-            group_id: group_id.clone(),
-            initial_conf: conf.clone(),
-            peer_addrs,
-            last_checkpoint_id: Some(checkpoint_id),
-        };
-        let hard_state = HardState {
-            current_term: new_term,
-            voted_for: None,
-        };
-        let snapshot = SnapshotData {
-            meta: SnapshotMeta {
-                index: snap_index,
-                term: new_term,
-                conf,
-            },
-            bytes: state_json.into_bytes(),
-        };
-        self.store
-            .reset_group_for_recovery(meta.clone(), hard_state.clone(), snapshot.clone())
-            .await?;
-        let _ = project_coord_state(&self.node, &group_id, &state).await;
-        self.spawn_group_actor(meta, hard_state, Some(snapshot), Vec::new())
-            .await?;
-        Ok(cp)
+            voters,
+            parent_id.into_iter().collect(),
+            base_term.saturating_add(1),
+            base_index.max(1),
+            state,
+        )
+        .await
     }
 
     /// Reconcile two forked recovery branches discovered in DefraDB's
@@ -886,60 +903,15 @@ impl MultiRaftHost {
         let new_term = cp_a.term.max(cp_b.term).saturating_add(1);
         let snap_index = cp_a.last_index.max(cp_b.last_index).max(1);
 
-        let mut boot_state = reconcile.merged.clone();
-        boot_state.last_applied_index = snap_index;
-
-        self.stop_group_actor(&group_id).await;
-
-        let voter_dids: Vec<String> = voters.iter().map(|(d, _)| d.clone()).collect();
-        let peer_addrs: BTreeMap<String, String> = voters.into_iter().collect();
-        let conf = ConfState::with_voters(voter_dids.clone());
-        let state_json = serde_json::to_string(&boot_state)?;
-        let state_sha256 = sha256_hex(state_json.as_bytes());
-        let merge_parents = vec![ha_id.clone(), hb_id.clone()];
-        let checkpoint_id = compute_checkpoint_id(
-            &group_id,
-            &merge_parents,
-            new_term,
-            snap_index,
-            &voter_dids,
-            &state_sha256,
-        );
-        let checkpoint = StoredCheckpoint {
-            checkpoint_id: checkpoint_id.clone(),
-            parent_ids: merge_parents,
-            group_id: group_id.clone(),
-            term: new_term,
-            last_index: snap_index,
-            voters: voter_dids,
-            state_sha256,
-            state_json: state_json.clone(),
-        };
-        anchor_checkpoint_doc(&self.node, &checkpoint).await?;
-
-        let meta = GroupMeta {
-            group_id: group_id.clone(),
-            initial_conf: conf.clone(),
-            peer_addrs,
-            last_checkpoint_id: Some(checkpoint_id),
-        };
-        let hard_state = HardState {
-            current_term: new_term,
-            voted_for: None,
-        };
-        let snapshot = SnapshotData {
-            meta: SnapshotMeta {
-                index: snap_index,
-                term: new_term,
-                conf,
-            },
-            bytes: state_json.into_bytes(),
-        };
-        self.store
-            .reset_group_for_recovery(meta.clone(), hard_state.clone(), snapshot.clone())
-            .await?;
-        let _ = project_coord_state(&self.node, &group_id, &boot_state).await;
-        self.spawn_group_actor(meta, hard_state, Some(snapshot), Vec::new())
+        let checkpoint = self
+            .boot_recovered_epoch(
+                &group_id,
+                voters,
+                vec![ha_id.clone(), hb_id.clone()],
+                new_term,
+                snap_index,
+                reconcile.merged.clone(),
+            )
             .await?;
 
         Ok(RecoveryReconcileReport {
@@ -958,11 +930,8 @@ impl MultiRaftHost {
         if linearizable {
             self.read_index(group_id).await?;
         }
-        let tx = self.group_tx(group_id).await?;
-        let (reply_tx, rx) = oneshot::channel();
-        tx.send(GroupReq::SnapshotCoord { reply: reply_tx })
-            .map_err(|_| anyhow!("group actor stopped"))?;
-        rx.await.map_err(|_| anyhow!("group actor dropped reply"))
+        self.call_group(group_id, |reply| GroupReq::SnapshotCoord { reply })
+            .await
     }
 
     pub async fn kv_get(&self, group_id: &str, key: &str, linearizable: bool) -> Result<Option<KvEntry>> {
@@ -1165,7 +1134,8 @@ struct GroupActor {
     group_id: String,
     node: Arc<defra_node::Node>,
     store: RegolithRaftStore,
-    timing: HostTiming,
+    allow_client_ticks: bool,
+    active_tuning: GroupTuning,
     meta: GroupMeta,
     raft: RaftNode,
     sm: CoordinationStateMachine,
@@ -1173,7 +1143,7 @@ struct GroupActor {
     peer_senders: BTreeMap<String, PeerSender>,
     projector: ViewProjector,
     last_stamped_tick: u64,
-    pending_proposals: BTreeMap<(u64, u64), oneshot::Sender<Result<(u64, CoordOutput), String>>>,
+    pending_proposals: BTreeMap<(u64, u64), ProposalReply>,
     pending_conf: BTreeMap<(u64, u64), oneshot::Sender<Result<u64, String>>>,
     pending_reads: BTreeMap<u64, oneshot::Sender<Result<u64, String>>>,
     next_read_req_id: u64,
@@ -1204,16 +1174,45 @@ impl GroupActor {
         }
     }
 
+    fn make_ticker(tick_ms: u64) -> tokio::time::Interval {
+        let mut ticker = tokio::time::interval(Duration::from_millis(tick_ms.max(10)));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        ticker
+    }
+
+    fn sync_live_tuning(&mut self, ticker: &mut tokio::time::Interval) {
+        let next = self.sm.state().tuning.clone();
+        if next == self.active_tuning {
+            return;
+        }
+        let tick_changed = next.tick_ms != self.active_tuning.tick_ms;
+        self.raft.apply_tuning(&next);
+        if tick_changed {
+            *ticker = Self::make_ticker(next.tick_ms);
+        }
+        info!(
+            group = %self.group_id,
+            tick_ms = next.tick_ms,
+            hb = next.heartbeat_interval_ticks,
+            elec_min = next.election_timeout_min_ticks,
+            elec_max = next.election_timeout_max_ticks,
+            snap_thresh = next.snapshot_threshold_entries,
+            snap_chunk = next.snapshot_chunk_bytes,
+            "hot-applied replicated GroupTuning"
+        );
+        self.active_tuning = next;
+    }
+
     async fn run(mut self) {
         self.projector.publish_status(self.current_status());
-        let mut ticker = tokio::time::interval(self.timing.tick_interval);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        self.projector.publish_coord(self.sm.state().clone());
+        let mut ticker = Self::make_ticker(self.active_tuning.tick_ms);
 
         loop {
             tokio::select! {
                 _ = ticker.tick() => {
                     let actions = self.raft.tick();
-                    if !self.execute_actions(actions).await {
+                    if !self.execute_actions(actions, &mut ticker).await {
                         break;
                     }
                 }
@@ -1241,7 +1240,7 @@ impl GroupActor {
                                         serde_json::from_slice::<CoordState>(&snap.bytes)
                                             .is_ok_and(|c| c.last_applied_index == snap.meta.index)
                                     });
-                            if !self.execute_actions(actions).await {
+                            if !self.execute_actions(actions, &mut ticker).await {
                                 break;
                             }
                         }
@@ -1264,7 +1263,7 @@ impl GroupActor {
                                     match self.raft.propose_command(bytes) {
                                         Ok((idx, actions)) => {
                                             self.pending_proposals.insert((term, idx), reply);
-                                            if !self.execute_actions(actions).await {
+                                            if !self.execute_actions(actions, &mut ticker).await {
                                                 break;
                                             }
                                         }
@@ -1296,7 +1295,7 @@ impl GroupActor {
                                         }
                                     }
                                     self.pending_conf.insert((term, idx), reply);
-                                    if !self.execute_actions(actions).await {
+                                    if !self.execute_actions(actions, &mut ticker).await {
                                         break;
                                     }
                                 }
@@ -1311,7 +1310,7 @@ impl GroupActor {
                             match self.raft.request_read_index(req_id) {
                                 Ok(actions) => {
                                     self.pending_reads.insert(req_id, reply);
-                                    if !self.execute_actions(actions).await {
+                                    if !self.execute_actions(actions, &mut ticker).await {
                                         break;
                                     }
                                 }
@@ -1323,7 +1322,7 @@ impl GroupActor {
                         GroupReq::TransferLeader { target_did, reply } => {
                             match self.raft.transfer_leader(&target_did) {
                                 Ok(actions) => {
-                                    let ok = self.execute_actions(actions).await;
+                                    let ok = self.execute_actions(actions, &mut ticker).await;
                                     let _ = reply.send(Ok(()));
                                     if !ok {
                                         break;
@@ -1396,17 +1395,9 @@ impl GroupActor {
     }
 
     fn stamp_leader_tick(&mut self, cmd: &CoordCommand) -> Option<u64> {
-        let explicit = match cmd {
-            CoordCommand::LockAcquire { now_tick, .. }
-            | CoordCommand::LockRenew { now_tick, .. }
-            | CoordCommand::TaskClaim { now_tick, .. }
-            | CoordCommand::TaskHeartbeat { now_tick, .. }
-            | CoordCommand::TaskAck { now_tick, .. }
-            | CoordCommand::TaskNack { now_tick, .. }
-            | CoordCommand::TaskFail { now_tick, .. } => *now_tick,
-            _ => return None,
-        };
-        let raw = if self.timing.allow_client_ticks && explicit > 0 {
+        let mut probe = cmd.clone();
+        let explicit = *probe.now_tick_mut()?;
+        let raw = if self.allow_client_ticks && explicit > 0 {
             explicit
         } else {
             std::time::SystemTime::now()
@@ -1440,22 +1431,13 @@ impl GroupActor {
 
     async fn perform_compaction(&mut self, keep_trailing: u64) -> Result<u64, String> {
         let applied = self.sm.last_applied().min(self.raft.commit_index());
-        // Automatic compaction keeps a small trailing log window (`keep_trailing`) so slightly
-        // lagging followers catch up via AppendEntries without needing a full snapshot.
-        let snap_idx = if keep_trailing > 0 {
-            if applied.saturating_sub(self.raft.snapshot_index()) <= keep_trailing {
-                return Ok(self.raft.snapshot_index());
-            }
-            applied
-        } else {
-            applied
-        };
-        if snap_idx <= self.raft.snapshot_index() {
+        if applied <= self.raft.snapshot_index()
+            || (keep_trailing > 0 && applied.saturating_sub(self.raft.snapshot_index()) <= keep_trailing)
+        {
             return Ok(self.raft.snapshot_index());
         }
         let bytes = serde_json::to_vec(self.sm.state()).map_err(|e| e.to_string())?;
-        // Persist snapshot BEFORE dropping in-memory log prefix.
-        let Some(snap) = self.raft.prepare_snapshot(snap_idx, bytes) else {
+        let Some(snap) = self.raft.prepare_snapshot(applied, bytes) else {
             self.uncompacted_applied = 0;
             return Ok(self.raft.snapshot_index());
         };
@@ -1466,40 +1448,24 @@ impl GroupActor {
         self.raft.commit_compaction(snap);
         self.uncompacted_applied = 0;
         let _ = self.anchor_current_checkpoint().await;
-        Ok(snap_idx)
+        Ok(applied)
     }
 
     async fn anchor_current_checkpoint(&mut self) -> Result<StoredCheckpoint, String> {
-        let state = self.sm.state().clone();
-        let state_json = serde_json::to_string(&state).map_err(|e| e.to_string())?;
-        let state_sha256 = sha256_hex(state_json.as_bytes());
-        let term = self.raft.current_term();
-        let last_index = self.sm.last_applied().min(self.raft.commit_index());
-        let parent_ids: Vec<String> = self.meta.last_checkpoint_id.clone().into_iter().collect();
-        let voters: Vec<String> = self.raft.conf().voters.iter().cloned().collect();
-        let checkpoint_id = compute_checkpoint_id(
-            &self.group_id,
-            &parent_ids,
-            term,
-            last_index,
-            &voters,
-            &state_sha256,
-        );
-        let cp = StoredCheckpoint {
-            checkpoint_id: checkpoint_id.clone(),
-            parent_ids,
-            group_id: self.group_id.clone(),
-            term,
-            last_index,
-            voters,
-            state_sha256,
-            state_json,
-        };
+        let cp = StoredCheckpoint::build(
+            self.group_id.clone(),
+            self.meta.last_checkpoint_id.clone().into_iter().collect(),
+            self.raft.current_term(),
+            self.sm.last_applied().min(self.raft.commit_index()),
+            self.raft.conf().voters.clone(),
+            self.sm.state(),
+        )
+        .map_err(|e| e.to_string())?;
         anchor_checkpoint_doc(&self.node, &cp)
             .await
             .map_err(|e| e.to_string())?;
-        if self.meta.last_checkpoint_id.as_deref() != Some(checkpoint_id.as_str()) {
-            self.meta.last_checkpoint_id = Some(checkpoint_id);
+        if self.meta.last_checkpoint_id.as_deref() != Some(cp.checkpoint_id.as_str()) {
+            self.meta.last_checkpoint_id = Some(cp.checkpoint_id.clone());
             let _ = self.store.save_group_meta(self.meta.clone()).await;
         }
         Ok(cp)
@@ -1507,7 +1473,11 @@ impl GroupActor {
 
     /// Execute actions emitted by `RaftNode`. Returns `false` if durable persistence
     /// failed (fail-closed: the caller MUST halt the group actor immediately!).
-    async fn execute_actions(&mut self, actions: Vec<RaftAction>) -> bool {
+    async fn execute_actions(
+        &mut self,
+        actions: Vec<RaftAction>,
+        ticker: &mut tokio::time::Interval,
+    ) -> bool {
         // Phase 1: Durable persistence FIRST (fsync before any network Send!).
         let mut outbound: VecDeque<(String, defra_raft_core::RaftMessage)> = VecDeque::new();
         let mut commit_target: Option<u64> = None;
@@ -1613,6 +1583,7 @@ impl GroupActor {
                         }
                     }
                     self.sm.restore(coord_snap);
+                    self.sync_live_tuning(ticker);
                     self.projector.publish_coord(self.sm.state().clone());
                     status_dirty = true;
                 }
@@ -1635,8 +1606,8 @@ impl GroupActor {
                 RaftAction::RedrawElectionTimeout | RaftAction::LeaderChanged(_) => {
                     status_dirty = true;
                     let next_timeout = rand::rng().random_range(
-                        self.timing.election_timeout_min_ticks
-                            ..=self.timing.election_timeout_max_ticks,
+                        self.active_tuning.election_timeout_min_ticks
+                            ..=self.active_tuning.election_timeout_max_ticks,
                     );
                     self.raft.set_election_timeout_ticks(next_timeout);
                 }
@@ -1703,21 +1674,15 @@ impl GroupActor {
                         status_dirty = true;
                     }
                     EntryPayload::Command { data } => {
-                        let (result_idx, out) = if let Ok(env) =
-                            serde_json::from_slice::<ReplicatedCommand>(&data)
-                        {
-                            self.sm.apply_replicated(entry.index, entry.term, env)
-                        } else {
-                            let cmd: CoordCommand = match serde_json::from_slice(&data) {
-                                Ok(c) => c,
-                                Err(err) => {
-                                    warn!(group = %self.group_id, idx = entry.index, %err, "FATAL: undecodable committed command; halting group");
-                                    self.fail_all_pending("undecodable committed command");
-                                    return false;
-                                }
-                            };
-                            (entry.index, self.sm.apply(entry.index, entry.term, cmd))
+                        let env: ReplicatedCommand = match serde_json::from_slice(&data) {
+                            Ok(e) => e,
+                            Err(err) => {
+                                warn!(group = %self.group_id, idx = entry.index, %err, "FATAL: undecodable committed command; halting group");
+                                self.fail_all_pending("undecodable committed command");
+                                return false;
+                            }
                         };
+                        let (result_idx, out) = self.sm.apply_replicated(entry.index, entry.term, env);
                         if let Some(reply) =
                             self.pending_proposals.remove(&(entry.term, entry.index))
                         {
@@ -1735,9 +1700,10 @@ impl GroupActor {
                 }
             }
             if applied_any {
+                self.sync_live_tuning(ticker);
                 self.projector.publish_coord(self.sm.state().clone());
             }
-            if self.uncompacted_applied >= self.timing.snapshot_threshold_entries
+            if self.uncompacted_applied >= self.active_tuning.snapshot_threshold_entries
                 && !self.raft.has_inflight_snapshot_transfers()
             {
                 if let Err(err) = self.perform_compaction(16).await {

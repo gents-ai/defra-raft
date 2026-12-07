@@ -9,6 +9,7 @@ use crate::decisions::{
     AppendVerdict, ConfChangeAction, MemberKind, Role, TermAction, VoteGrant, VoteState,
 };
 use crate::log::{cmp_nat, compare_log, compute_commit_index, is_quorum, ConfState, LogEntry, LogState};
+use crate::state_machine::GroupTuning;
 
 pub const MAX_COMMAND_BYTES: usize = 256 * 1024;
 pub const DEFAULT_MAX_ENTRIES_PER_APPEND: usize = 64;
@@ -305,26 +306,18 @@ impl RaftNode {
             },
             |s| s.meta.clone(),
         );
-        let mut conf = snapshot_meta.conf.clone();
-        let mut last_conf_index = 0;
-        for entry in &entries {
-            if let EntryPayload::ConfChange { resulting_conf, .. } = &entry.payload {
-                conf = resulting_conf.clone();
-                last_conf_index = entry.index;
-            }
-        }
         let commit_index = snapshot_meta.index;
         let latest_snapshot_sha256 = snapshot.as_ref().map(|s| sha256_hex(&s.bytes));
-        Self {
+        let mut node = Self {
             cfg,
             hard_state,
             role: Role::Follower,
             leader_did: None,
+            conf: snapshot_meta.conf.clone(),
             snapshot_meta,
             entries,
             commit_index,
-            conf,
-            last_conf_index,
+            last_conf_index: 0,
             election_elapsed: 0,
             heartbeat_elapsed: 0,
             leader_fresh: false,
@@ -341,7 +334,9 @@ impl RaftNode {
             latest_snapshot: snapshot,
             latest_snapshot_sha256,
             incoming_snap: None,
-        }
+        };
+        node.recompute_conf();
+        node
     }
 
     pub fn self_did(&self) -> &str {
@@ -425,6 +420,19 @@ impl RaftNode {
 
     pub fn set_election_timeout_ticks(&mut self, ticks: u64) {
         self.cfg.election_timeout_ticks = ticks.max(2);
+    }
+
+    /// Hot-apply replicated `GroupTuning` onto this node's live Raft config.
+    pub fn apply_tuning(&mut self, tuning: &GroupTuning) {
+        self.cfg.heartbeat_interval_ticks = tuning.heartbeat_interval_ticks.max(1);
+        self.cfg.max_entries_per_append = (tuning.max_entries_per_append as usize).max(1);
+        self.cfg.max_append_bytes = (tuning.max_append_bytes as usize).max(1024);
+        self.cfg.snapshot_chunk_bytes =
+            (tuning.snapshot_chunk_bytes as usize).clamp(256, MAX_SNAPSHOT_CHUNK_BYTES);
+        self.cfg.election_timeout_ticks = self
+            .cfg
+            .election_timeout_ticks
+            .clamp(tuning.election_timeout_min_ticks, tuning.election_timeout_max_ticks);
     }
 
     pub fn has_pending_conf(&self) -> bool {
@@ -661,23 +669,26 @@ impl RaftNode {
 
         // Append a current-term Noop barrier (Ongaro §5.4.2 / §6.4) so prior-term
         // entries commit and linearizable ReadIndex becomes ready immediately.
-        let noop = RaftEntry {
-            index: self.last_index() + 1,
-            term: self.hard_state.current_term,
-            payload: EntryPayload::Noop,
-        };
-        self.entries.push(noop.clone());
-        self.match_index
-            .insert(self.cfg.self_did.clone(), noop.index);
-        self.next_index
-            .insert(self.cfg.self_did.clone(), noop.index + 1);
-        actions.push(RaftAction::PersistEntries {
-            truncate_from: None,
-            entries: vec![noop],
-        });
-
+        self.append_local_entry(EntryPayload::Noop, actions);
         self.maybe_advance_commit(actions);
         self.broadcast_append_entries(None, actions);
+    }
+
+    fn append_local_entry(&mut self, payload: EntryPayload, actions: &mut Vec<RaftAction>) -> u64 {
+        let entry = RaftEntry {
+            index: self.last_index() + 1,
+            term: self.hard_state.current_term,
+            payload,
+        };
+        let index = entry.index;
+        self.entries.push(entry.clone());
+        self.match_index.insert(self.cfg.self_did.clone(), index);
+        self.next_index.insert(self.cfg.self_did.clone(), index + 1);
+        actions.push(RaftAction::PersistEntries {
+            truncate_from: None,
+            entries: vec![entry],
+        });
+        index
     }
 
     /// Propose an opaque state-machine command on the leader.
@@ -694,20 +705,7 @@ impl RaftNode {
             });
         }
         let mut actions = Vec::new();
-        let entry = RaftEntry {
-            index: self.last_index() + 1,
-            term: self.hard_state.current_term,
-            payload: EntryPayload::Command { data },
-        };
-        let index = entry.index;
-        self.entries.push(entry.clone());
-        self.match_index.insert(self.cfg.self_did.clone(), index);
-        self.next_index
-            .insert(self.cfg.self_did.clone(), index + 1);
-        actions.push(RaftAction::PersistEntries {
-            truncate_from: None,
-            entries: vec![entry],
-        });
+        let index = self.append_local_entry(EntryPayload::Command { data }, &mut actions);
         self.maybe_advance_commit(&mut actions);
         self.broadcast_append_entries(None, &mut actions);
         Ok((index, actions))
@@ -766,18 +764,15 @@ impl RaftNode {
             });
         }
         let next_conf = self.conf.apply_change(action, &target_did);
-        let entry = RaftEntry {
-            index: self.last_index() + 1,
-            term: self.hard_state.current_term,
-            payload: EntryPayload::ConfChange {
+        let index = self.append_local_entry(
+            EntryPayload::ConfChange {
                 action,
                 target_did: target_did.clone(),
                 target_addr,
                 resulting_conf: next_conf.clone(),
             },
-        };
-        let index = entry.index;
-        self.entries.push(entry.clone());
+            &mut actions,
+        );
         self.conf = next_conf;
         self.last_conf_index = index;
         if matches!(action, ConfChangeAction::AddLearner) {
@@ -794,13 +789,6 @@ impl RaftNode {
                 self.lead_transferee = None;
             }
         }
-        self.match_index.insert(self.cfg.self_did.clone(), index);
-        self.next_index
-            .insert(self.cfg.self_did.clone(), index + 1);
-        actions.push(RaftAction::PersistEntries {
-            truncate_from: None,
-            entries: vec![entry],
-        });
         self.maybe_advance_commit(&mut actions);
         self.broadcast_append_entries(None, &mut actions);
         Ok((index, actions))
@@ -1249,30 +1237,15 @@ impl RaftNode {
 
         match verdict {
             AppendVerdict::RejectStale => {
-                actions.push(RaftAction::Send {
-                    to_did: leader_did,
-                    msg: RaftMessage::AppendEntriesResp {
-                        term: self.hard_state.current_term,
-                        from_did: self.cfg.self_did.clone(),
-                        success: false,
-                        match_index: 0,
-                        conflict_index: None,
-                        conflict_term: None,
-                        read_ctx,
-                    },
-                });
+                self.send_append_resp(leader_did, false, 0, None, None, read_ctx, actions);
             }
             AppendVerdict::Accept | AppendVerdict::AcceptAndStepDown => {
-                if term > self.hard_state.current_term {
-                    self.step_down(term, None, Some(leader_did.clone()), actions);
-                } else if verdict == AppendVerdict::AcceptAndStepDown {
-                    let vf = self.hard_state.voted_for.clone();
-                    self.step_down(self.hard_state.current_term, vf, Some(leader_did.clone()), actions);
-                } else {
-                    self.election_elapsed = 0;
-                    self.set_leader(Some(leader_did.clone()), actions);
-                }
-                self.leader_fresh = true;
+                self.accept_leader_term(
+                    term,
+                    &leader_did,
+                    verdict == AppendVerdict::AcceptAndStepDown,
+                    actions,
+                );
 
                 let mut truncate_from = None;
                 let mut to_persist = Vec::new();
@@ -1286,7 +1259,6 @@ impl RaftNode {
                             continue;
                         }
                         if inc.index <= self.commit_index {
-                            // Never truncate committed prefix AND never falsely report success!
                             committed_conflict = true;
                             break;
                         }
@@ -1299,18 +1271,15 @@ impl RaftNode {
                     break;
                 }
                 if committed_conflict {
-                    actions.push(RaftAction::Send {
-                        to_did: leader_did,
-                        msg: RaftMessage::AppendEntriesResp {
-                            term: self.hard_state.current_term,
-                            from_did: self.cfg.self_did.clone(),
-                            success: false,
-                            match_index: 0,
-                            conflict_index: Some(self.commit_index + 1),
-                            conflict_term: None,
-                            read_ctx,
-                        },
-                    });
+                    self.send_append_resp(
+                        leader_did,
+                        false,
+                        0,
+                        Some(self.commit_index + 1),
+                        None,
+                        read_ctx,
+                        actions,
+                    );
                     return;
                 }
                 if truncate_from.is_some() || !to_persist.is_empty() {
@@ -1333,30 +1302,15 @@ impl RaftNode {
                     actions.push(RaftAction::CommitUpTo(new_commit));
                 }
 
-                actions.push(RaftAction::Send {
-                    to_did: leader_did,
-                    msg: RaftMessage::AppendEntriesResp {
-                        term: self.hard_state.current_term,
-                        from_did: self.cfg.self_did.clone(),
-                        success: true,
-                        match_index: match_idx,
-                        conflict_index: None,
-                        conflict_term: None,
-                        read_ctx,
-                    },
-                });
+                self.send_append_resp(leader_did, true, match_idx, None, None, read_ctx, actions);
             }
             AppendVerdict::Conflict | AppendVerdict::ConflictAndStepDown => {
-                if term > self.hard_state.current_term {
-                    self.step_down(term, None, Some(leader_did.clone()), actions);
-                } else if verdict == AppendVerdict::ConflictAndStepDown {
-                    let vf = self.hard_state.voted_for.clone();
-                    self.step_down(self.hard_state.current_term, vf, Some(leader_did.clone()), actions);
-                } else {
-                    self.election_elapsed = 0;
-                    self.set_leader(Some(leader_did.clone()), actions);
-                }
-                self.leader_fresh = true;
+                self.accept_leader_term(
+                    term,
+                    &leader_did,
+                    verdict == AppendVerdict::ConflictAndStepDown,
+                    actions,
+                );
 
                 let (conflict_index, conflict_term) = if prev_log_index > self.last_index() {
                     (Some(self.last_index() + 1), None)
@@ -1371,19 +1325,119 @@ impl RaftNode {
                     (Some(self.snapshot_meta.index + 1), None)
                 };
 
-                actions.push(RaftAction::Send {
-                    to_did: leader_did,
-                    msg: RaftMessage::AppendEntriesResp {
-                        term: self.hard_state.current_term,
-                        from_did: self.cfg.self_did.clone(),
-                        success: false,
-                        match_index: 0,
-                        conflict_index,
-                        conflict_term,
-                        read_ctx,
-                    },
-                });
+                self.send_append_resp(
+                    leader_did,
+                    false,
+                    0,
+                    conflict_index,
+                    conflict_term,
+                    read_ctx,
+                    actions,
+                );
             }
+        }
+    }
+
+    fn accept_leader_term(
+        &mut self,
+        term: u64,
+        leader_did: &str,
+        force_step_down: bool,
+        actions: &mut Vec<RaftAction>,
+    ) {
+        if term > self.hard_state.current_term {
+            self.step_down(term, None, Some(leader_did.to_owned()), actions);
+        } else if force_step_down {
+            let vf = self.hard_state.voted_for.clone();
+            self.step_down(
+                self.hard_state.current_term,
+                vf,
+                Some(leader_did.to_owned()),
+                actions,
+            );
+        } else {
+            self.election_elapsed = 0;
+            self.set_leader(Some(leader_did.to_owned()), actions);
+        }
+        self.leader_fresh = true;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_append_resp(
+        &self,
+        to_did: String,
+        success: bool,
+        match_index: u64,
+        conflict_index: Option<u64>,
+        conflict_term: Option<u64>,
+        read_ctx: Option<u64>,
+        actions: &mut Vec<RaftAction>,
+    ) {
+        actions.push(RaftAction::Send {
+            to_did,
+            msg: RaftMessage::AppendEntriesResp {
+                term: self.hard_state.current_term,
+                from_did: self.cfg.self_did.clone(),
+                success,
+                match_index,
+                conflict_index,
+                conflict_term,
+                read_ctx,
+            },
+        });
+    }
+
+    fn send_snap_resp(
+        &self,
+        to_did: String,
+        snap_index: u64,
+        next_offset: u64,
+        done: bool,
+        rejected: bool,
+        actions: &mut Vec<RaftAction>,
+    ) {
+        actions.push(RaftAction::Send {
+            to_did,
+            msg: RaftMessage::InstallSnapshotResp {
+                term: self.hard_state.current_term,
+                from_did: self.cfg.self_did.clone(),
+                snap_index,
+                next_offset,
+                done,
+                rejected,
+            },
+        });
+    }
+
+    fn on_peer_matched(
+        &mut self,
+        from_did: &str,
+        reported_index: u64,
+        always_followup_if_behind: bool,
+        actions: &mut Vec<RaftAction>,
+    ) {
+        let prev_match = self.match_index.get(from_did).copied().unwrap_or(0);
+        let new_match = reported_index.min(self.last_index()).max(prev_match);
+        self.match_index.insert(from_did.to_owned(), new_match);
+        self.next_index
+            .insert(from_did.to_owned(), new_match.saturating_add(1));
+        self.maybe_advance_commit(actions);
+        if self.role != Role::Leader {
+            return;
+        }
+        if self.lead_transferee.as_deref() == Some(from_did) && new_match >= self.last_index() {
+            actions.push(RaftAction::Send {
+                to_did: from_did.to_owned(),
+                msg: RaftMessage::TimeoutNow {
+                    term: self.hard_state.current_term,
+                    from_did: self.cfg.self_did.clone(),
+                },
+            });
+        } else if new_match < self.last_index()
+            && (always_followup_if_behind || new_match > prev_match)
+        {
+            let max_ctx = self.pending_reads.iter().map(|r| r.ctx).max();
+            self.send_append_or_snapshot(from_did, max_ctx, actions);
         }
     }
 
@@ -1417,29 +1471,9 @@ impl RaftNode {
         }
 
         if success {
-            let prev_match = self.match_index.get(&from_did).copied().unwrap_or(0);
-            let clamped_match = match_index.min(self.last_index());
-            let new_match = clamped_match.max(prev_match);
-            self.match_index.insert(from_did.clone(), new_match);
-            self.next_index
-                .insert(from_did.clone(), new_match.saturating_add(1));
-            self.maybe_advance_commit(actions);
+            self.on_peer_matched(&from_did, match_index, false, actions);
             if self.role != Role::Leader {
                 return;
-            }
-            if self.lead_transferee.as_deref() == Some(from_did.as_str())
-                && new_match >= self.last_index()
-            {
-                actions.push(RaftAction::Send {
-                    to_did: from_did.clone(),
-                    msg: RaftMessage::TimeoutNow {
-                        term: self.hard_state.current_term,
-                        from_did: self.cfg.self_did.clone(),
-                    },
-                });
-            } else if new_match > prev_match && new_match < self.last_index() {
-                let max_ctx = self.pending_reads.iter().map(|r| r.ctx).max();
-                self.send_append_or_snapshot(&from_did, max_ctx, actions);
             }
         } else {
             let prev_match = self.match_index.get(&from_did).copied().unwrap_or(0);
@@ -1503,46 +1537,16 @@ impl RaftNode {
         F: FnOnce(&SnapshotData) -> bool,
     {
         if term < self.hard_state.current_term {
-            actions.push(RaftAction::Send {
-                to_did: leader_did,
-                msg: RaftMessage::InstallSnapshotResp {
-                    term: self.hard_state.current_term,
-                    from_did: self.cfg.self_did.clone(),
-                    snap_index: self.snapshot_meta.index,
-                    next_offset: 0,
-                    done: false,
-                    rejected: true,
-                },
-            });
+            self.send_snap_resp(leader_did, self.snapshot_meta.index, 0, false, true, actions);
             return;
         }
-        if term > self.hard_state.current_term || self.role != Role::Follower {
-            let vf = if term > self.hard_state.current_term {
-                None
-            } else {
-                self.hard_state.voted_for.clone()
-            };
-            self.step_down(term, vf, Some(leader_did.clone()), actions);
-        } else {
-            self.election_elapsed = 0;
-            self.set_leader(Some(leader_did.clone()), actions);
-        }
-        self.leader_fresh = true;
+        self.accept_leader_term(term, &leader_did, self.role != Role::Follower, actions);
 
         // Already at or past this snapshot: tell leader we are done so it advances next_index.
         if meta.index <= self.commit_index || meta.index <= self.snapshot_meta.index {
             self.incoming_snap = None;
-            actions.push(RaftAction::Send {
-                to_did: leader_did,
-                msg: RaftMessage::InstallSnapshotResp {
-                    term: self.hard_state.current_term,
-                    from_did: self.cfg.self_did.clone(),
-                    snap_index: self.snapshot_meta.index.max(self.commit_index),
-                    next_offset: total_bytes,
-                    done: true,
-                    rejected: false,
-                },
-            });
+            let at = self.snapshot_meta.index.max(self.commit_index);
+            self.send_snap_resp(leader_did, at, total_bytes, true, false, actions);
             return;
         }
 
@@ -1551,17 +1555,7 @@ impl RaftNode {
             || offset.saturating_add(data.len() as u64) > total_bytes
         {
             self.incoming_snap = None;
-            actions.push(RaftAction::Send {
-                to_did: leader_did,
-                msg: RaftMessage::InstallSnapshotResp {
-                    term: self.hard_state.current_term,
-                    from_did: self.cfg.self_did.clone(),
-                    snap_index: meta.index,
-                    next_offset: 0,
-                    done: false,
-                    rejected: true,
-                },
-            });
+            self.send_snap_resp(leader_did, meta.index, 0, false, true, actions);
             return;
         }
 
@@ -1583,17 +1577,7 @@ impl RaftNode {
         }
 
         let Some(inc) = self.incoming_snap.as_mut() else {
-            actions.push(RaftAction::Send {
-                to_did: leader_did,
-                msg: RaftMessage::InstallSnapshotResp {
-                    term: self.hard_state.current_term,
-                    from_did: self.cfg.self_did.clone(),
-                    snap_index: meta.index,
-                    next_offset: 0,
-                    done: false,
-                    rejected: true,
-                },
-            });
+            self.send_snap_resp(leader_did, meta.index, 0, false, true, actions);
             return;
         };
 
@@ -1604,66 +1588,26 @@ impl RaftNode {
         {
             // Different snapshot transfer superseded the in-flight one; ask leader to restart at 0.
             self.incoming_snap = None;
-            actions.push(RaftAction::Send {
-                to_did: leader_did,
-                msg: RaftMessage::InstallSnapshotResp {
-                    term: self.hard_state.current_term,
-                    from_did: self.cfg.self_did.clone(),
-                    snap_index: meta.index,
-                    next_offset: 0,
-                    done: false,
-                    rejected: true,
-                },
-            });
+            self.send_snap_resp(leader_did, meta.index, 0, false, true, actions);
             return;
         }
 
         let current_len = inc.buf.len() as u64;
         if offset < current_len {
             // Duplicate chunk already received; tell leader our current offset.
-            actions.push(RaftAction::Send {
-                to_did: leader_did,
-                msg: RaftMessage::InstallSnapshotResp {
-                    term: self.hard_state.current_term,
-                    from_did: self.cfg.self_did.clone(),
-                    snap_index: meta.index,
-                    next_offset: current_len,
-                    done: false,
-                    rejected: false,
-                },
-            });
+            self.send_snap_resp(leader_did, meta.index, current_len, false, false, actions);
             return;
         }
         if offset > current_len {
             // Gap: request resend starting at current_len.
-            actions.push(RaftAction::Send {
-                to_did: leader_did,
-                msg: RaftMessage::InstallSnapshotResp {
-                    term: self.hard_state.current_term,
-                    from_did: self.cfg.self_did.clone(),
-                    snap_index: meta.index,
-                    next_offset: current_len,
-                    done: false,
-                    rejected: true,
-                },
-            });
+            self.send_snap_resp(leader_did, meta.index, current_len, false, true, actions);
             return;
         }
 
         inc.buf.extend_from_slice(&data);
         let next_offset = inc.buf.len() as u64;
         if !done {
-            actions.push(RaftAction::Send {
-                to_did: leader_did,
-                msg: RaftMessage::InstallSnapshotResp {
-                    term: self.hard_state.current_term,
-                    from_did: self.cfg.self_did.clone(),
-                    snap_index: meta.index,
-                    next_offset,
-                    done: false,
-                    rejected: false,
-                },
-            });
+            self.send_snap_resp(leader_did, meta.index, next_offset, false, false, actions);
             return;
         }
 
@@ -1672,17 +1616,7 @@ impl RaftNode {
         if finished.buf.len() as u64 != finished.total_bytes
             || sha256_hex(&finished.buf) != finished.sha256
         {
-            actions.push(RaftAction::Send {
-                to_did: leader_did,
-                msg: RaftMessage::InstallSnapshotResp {
-                    term: self.hard_state.current_term,
-                    from_did: self.cfg.self_did.clone(),
-                    snap_index: finished.meta.index,
-                    next_offset: 0,
-                    done: false,
-                    rejected: true,
-                },
-            });
+            self.send_snap_resp(leader_did, finished.meta.index, 0, false, true, actions);
             return;
         }
 
@@ -1691,17 +1625,7 @@ impl RaftNode {
             bytes: finished.buf,
         };
         if !validate_snapshot(&snapshot) {
-            actions.push(RaftAction::Send {
-                to_did: leader_did,
-                msg: RaftMessage::InstallSnapshotResp {
-                    term: self.hard_state.current_term,
-                    from_did: self.cfg.self_did.clone(),
-                    snap_index: snapshot.meta.index,
-                    next_offset: 0,
-                    done: false,
-                    rejected: true,
-                },
-            });
+            self.send_snap_resp(leader_did, snapshot.meta.index, 0, false, true, actions);
             return;
         }
         let log_view = self.log_state_view();
@@ -1720,17 +1644,8 @@ impl RaftNode {
         self.commit_index = self.snapshot_meta.index;
         actions.push(RaftAction::CommitUpTo(self.commit_index));
 
-        actions.push(RaftAction::Send {
-            to_did: leader_did,
-            msg: RaftMessage::InstallSnapshotResp {
-                term: self.hard_state.current_term,
-                from_did: self.cfg.self_did.clone(),
-                snap_index: self.snapshot_meta.index.max(self.commit_index),
-                next_offset: finished.total_bytes,
-                done: true,
-                rejected: false,
-            },
-        });
+        let at = self.snapshot_meta.index.max(self.commit_index);
+        self.send_snap_resp(leader_did, at, finished.total_bytes, true, false, actions);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1758,30 +1673,7 @@ impl RaftNode {
 
         if done && !rejected {
             self.snap_progress.remove(&from_did);
-            let prev = self.match_index.get(&from_did).copied().unwrap_or(0);
-            let clamped = snap_index.min(self.last_index());
-            let new_match = clamped.max(prev);
-            self.match_index.insert(from_did.clone(), new_match);
-            let next = new_match.saturating_add(1);
-            self.next_index.insert(from_did.clone(), next);
-            self.maybe_advance_commit(actions);
-            if self.role != Role::Leader {
-                return;
-            }
-            if self.lead_transferee.as_deref() == Some(from_did.as_str())
-                && new_match >= self.last_index()
-            {
-                actions.push(RaftAction::Send {
-                    to_did: from_did.clone(),
-                    msg: RaftMessage::TimeoutNow {
-                        term: self.hard_state.current_term,
-                        from_did: self.cfg.self_did.clone(),
-                    },
-                });
-            } else if next <= self.last_index() {
-                let max_ctx = self.pending_reads.iter().map(|r| r.ctx).max();
-                self.send_append_or_snapshot(&from_did, max_ctx, actions);
-            }
+            self.on_peer_matched(&from_did, snap_index, true, actions);
             return;
         }
 

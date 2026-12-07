@@ -8,7 +8,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
-use crate::state_machine::{CoordState, KvEntry, TaskEntry, TaskStatus};
+use crate::state_machine::{
+    validate_group_tuning, CoordState, GroupTuning, KvEntry, TaskEntry, TaskStatus,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckpointNode {
@@ -161,6 +163,45 @@ fn requeue_task(t: &TaskEntry, attempts: u64) -> TaskEntry {
     }
 }
 
+fn kv_conflict_both(k: &str, ea: &KvEntry, eb: &KvEntry) -> (Option<KvEntry>, Option<KvConflict>) {
+    let chosen_val = if eb.version > ea.version {
+        eb.value.clone()
+    } else {
+        ea.value.clone()
+    };
+    (
+        Some(KvEntry {
+            key: k.to_owned(),
+            value: chosen_val,
+            version: ea.version.max(eb.version).saturating_add(1),
+        }),
+        Some(KvConflict {
+            key: k.to_owned(),
+            value_a: ea.value.clone(),
+            version_a: ea.version,
+            value_b: eb.value.clone(),
+            version_b: eb.version,
+        }),
+    )
+}
+
+fn kv_conflict_one(k: &str, e: &KvEntry, from_a: bool) -> (Option<KvEntry>, Option<KvConflict>) {
+    (
+        Some(KvEntry {
+            key: e.key.clone(),
+            value: e.value.clone(),
+            version: e.version.saturating_add(1),
+        }),
+        Some(KvConflict {
+            key: k.to_owned(),
+            value_a: if from_a { e.value.clone() } else { String::new() },
+            version_a: if from_a { e.version } else { 0 },
+            value_b: if from_a { String::new() } else { e.value.clone() },
+            version_b: if from_a { 0 } else { e.version },
+        }),
+    )
+}
+
 fn reconcile_kv_key(
     lca_kv: &BTreeMap<&str, &KvEntry>,
     a_kv: &BTreeMap<&str, &KvEntry>,
@@ -181,95 +222,24 @@ fn reconcile_kv_key(
             return (o_a.cloned(), None);
         }
         match (o_a, o_b) {
-            (Some(ea), Some(eb)) => {
-                let chosen_val = if eb.version > ea.version {
-                    eb.value.clone()
-                } else {
-                    ea.value.clone()
-                };
-                let bumped = ea.version.max(eb.version).saturating_add(1);
-                (
-                    Some(KvEntry {
-                        key: k.to_owned(),
-                        value: chosen_val,
-                        version: bumped,
-                    }),
-                    Some(KvConflict {
-                        key: k.to_owned(),
-                        value_a: ea.value.clone(),
-                        version_a: ea.version,
-                        value_b: eb.value.clone(),
-                        version_b: eb.version,
-                    }),
-                )
-            }
-            (Some(ea), None) => (
-                Some(KvEntry {
-                    key: ea.key.clone(),
-                    value: ea.value.clone(),
-                    version: ea.version.saturating_add(1),
-                }),
-                Some(KvConflict {
-                    key: k.to_owned(),
-                    value_a: ea.value.clone(),
-                    version_a: ea.version,
-                    value_b: String::new(),
-                    version_b: 0,
-                }),
-            ),
-            (None, Some(eb)) => (
-                Some(KvEntry {
-                    key: eb.key.clone(),
-                    value: eb.value.clone(),
-                    version: eb.version.saturating_add(1),
-                }),
-                Some(KvConflict {
-                    key: k.to_owned(),
-                    value_a: String::new(),
-                    version_a: 0,
-                    value_b: eb.value.clone(),
-                    version_b: eb.version,
-                }),
-            ),
+            (Some(ea), Some(eb)) => kv_conflict_both(k, ea, eb),
+            (Some(ea), None) => kv_conflict_one(k, ea, true),
+            (None, Some(eb)) => kv_conflict_one(k, eb, false),
             (None, None) => (None, None),
         }
     } else {
         match (o_a, o_b) {
             (Some(ea), None) => (Some(ea.clone()), None),
             (None, Some(eb)) => (Some(eb.clone()), None),
-            (Some(ea), Some(eb)) => {
-                if ea.value == eb.value {
-                    (
-                        Some(KvEntry {
-                            key: k.to_owned(),
-                            value: ea.value.clone(),
-                            version: ea.version.max(eb.version),
-                        }),
-                        None,
-                    )
-                } else {
-                    let chosen_val = if eb.version > ea.version {
-                        eb.value.clone()
-                    } else {
-                        ea.value.clone()
-                    };
-                    let bumped = ea.version.max(eb.version).saturating_add(1);
-                    (
-                        Some(KvEntry {
-                            key: k.to_owned(),
-                            value: chosen_val,
-                            version: bumped,
-                        }),
-                        Some(KvConflict {
-                            key: k.to_owned(),
-                            value_a: ea.value.clone(),
-                            version_a: ea.version,
-                            value_b: eb.value.clone(),
-                            version_b: eb.version,
-                        }),
-                    )
-                }
-            }
+            (Some(ea), Some(eb)) if ea.value == eb.value => (
+                Some(KvEntry {
+                    key: k.to_owned(),
+                    value: ea.value.clone(),
+                    version: ea.version.max(eb.version),
+                }),
+                None,
+            ),
+            (Some(ea), Some(eb)) => kv_conflict_both(k, ea, eb),
             (None, None) => (None, None),
         }
     }
@@ -391,6 +361,23 @@ pub fn reconcile_forked_state(
         .map(|l| l.name.as_str())
         .collect();
 
+    let chosen_tuning = if branch_a.tuning == branch_b.tuning {
+        &branch_a.tuning
+    } else if let Some(l) = lca {
+        if branch_a.tuning == l.tuning {
+            &branch_b.tuning
+        } else {
+            &branch_a.tuning
+        }
+    } else {
+        &branch_a.tuning
+    };
+    let tuning = if validate_group_tuning(chosen_tuning) {
+        chosen_tuning.clone()
+    } else {
+        GroupTuning::default()
+    };
+
     let merged = CoordState {
         last_applied_index: 0,
         clock_tick: branch_a.clock_tick.max(branch_b.clock_tick),
@@ -398,6 +385,7 @@ pub fn reconcile_forked_state(
             .max_fencing_token
             .max(branch_b.max_fencing_token)
             .saturating_add(1),
+        tuning,
         kv: merged_kv,
         leases: Vec::new(),
         barriers: Vec::new(),

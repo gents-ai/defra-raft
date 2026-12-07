@@ -7,14 +7,10 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true
-bytes.workspace = true
-crypto.workspace = true
 defra-core.workspace = true
 defra-node.workspace = true
 defra-p2p-adapter.workspace = true
 defra-raft-core.workspace = true
-events.workspace = true
-identity.workspace = true
 rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -23,7 +19,3 @@ thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 workers.workspace = true
-
-[dev-dependencies]
-tempfile.workspace = true
-tracing-subscriber.workspace = true

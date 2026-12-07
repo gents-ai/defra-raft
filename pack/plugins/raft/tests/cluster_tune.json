@@ -1,0 +1,32 @@
+{
+  "input": {
+    "argv": ["cluster", "tune", "swarm-a"],
+    "options": {
+      "request_id": "tune-1",
+      "tick_ms": 25,
+      "heartbeat_interval_ticks": 2,
+      "election_timeout_min_ticks": 6,
+      "election_timeout_max_ticks": 12,
+      "snapshot_chunk_bytes": 16384
+    }
+  },
+  "expect": {
+    "answer": "Submitted `group_tune` (`tune-1`) to Raft group `swarm-a`.",
+    "next_call": {
+      "argv": ["command", "status", "tune-1", "swarm-a"]
+    },
+    "writes": [
+      {
+        "op": "insert",
+        "collection": "RaftCommand",
+        "fields": {
+          "group_id": "swarm-a",
+          "request_id": "tune-1",
+          "command_json": "{\"election_timeout_max_ticks\":12,\"election_timeout_min_ticks\":6,\"heartbeat_interval_ticks\":2,\"op\":\"group_tune\",\"snapshot_chunk_bytes\":16384,\"tick_ms\":25}",
+          "status": "pending",
+          "result_json": ""
+        }
+      }
+    ]
+  }
+}

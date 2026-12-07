@@ -46,6 +46,7 @@ import run_gents_live_eval as live_eval  # noqa: E402
 
 LEAN_OWNER_FOR_OP = {
     "cluster_create": "DefraRaft.Core.Raft (ConfState bootstrap)",
+    "group_tune": "CoordinationSM.applyGroupTune (Lean liveness-safe bounds)",
     "kv_put": "CoordinationSM.applyKvCas (unconditional)",
     "kv_cas": "CoordinationSM.applyKvCas",
     "kv_delete": "CoordinationSM.applyKvDelete",
@@ -63,12 +64,7 @@ LEAN_OWNER_FOR_OP = {
 }
 
 
-def parse_parent_ids(raw: str | list | None) -> list[str]:
-    if not raw:
-        return []
-    if isinstance(raw, list):
-        return [str(x).strip() for x in raw if str(x).strip()]
-    return [p.strip() for p in str(raw).split(",") if p.strip()]
+parse_parent_ids = live_eval.parse_parent_ids
 
 
 class EventBus:
@@ -160,11 +156,7 @@ class SessionBridge:
         self.stop_event = threading.Event()
         self.processed_req_ids: set[str] = set()
         self.commands_processed: list[dict] = []
-        self.seen_checkpoints: set[str] = set()
-        self.last_status_sig: str = ""
-        self.last_kv: dict[str, tuple[str, int]] = {}
-        self.last_leases: dict[str, tuple[str, int, int]] = {}
-        self.last_tasks: dict[str, tuple[str, int, int, str]] = {}
+        self.proj_caches: dict = {}
         self.last_node_sig: str = ""
         self.last_known_node: dict[str, dict] = {}
         self.partition_state: dict = {"kind": "unified", "label": "Unified 3/3 Quorum"}
@@ -321,34 +313,8 @@ class SessionBridge:
         branches = []
         for ldr in ldrs:
             try:
-                kv_rows = (
-                    ldr.call_ok(
-                        {
-                            "op": "graphql",
-                            "query": f'query {{ RaftKvView(filter: {{ group_id: {{ _eq: "{live_eval.GROUP_ID}" }} }}) {{ key value version }} }}',
-                        }
-                    ).get("RaftKvView")
-                    or []
-                )
-                lease_rows = (
-                    ldr.call_ok(
-                        {
-                            "op": "graphql",
-                            "query": f'query {{ RaftLeaseView(filter: {{ group_id: {{ _eq: "{live_eval.GROUP_ID}" }} }}) {{ name holder_did fencing_token expires_at_tick }} }}',
-                        }
-                    ).get("RaftLeaseView")
-                    or []
-                )
-                tasks = ldr.call_ok({"argv": ["queue", "list", live_eval.GROUP_ID]}).get("tasks") or []
-                branches.append(
-                    {
-                        "leader": ldr.name,
-                        "leader_did": ldr.did,
-                        "kv": kv_rows,
-                        "leases": lease_rows,
-                        "tasks": tasks,
-                    }
-                )
+                views = live_eval.read_leader_views(ldr, live_eval.GROUP_ID)
+                branches.append({"leader": ldr.name, "leader_did": ldr.did, **views})
             except Exception:
                 continue
         if not branches:
@@ -362,6 +328,7 @@ class SessionBridge:
                 "kv": primary["kv"],
                 "leases": primary["leases"],
                 "tasks": primary["tasks"],
+                "config": primary.get("config"),
                 "branches": branches,
             },
         )
@@ -451,131 +418,13 @@ class SessionBridge:
         ldr = self.primary_leader()
         if ldr is not None:
             try:
-                st = ldr.call_ok({"argv": ["cluster", "status", live_eval.GROUP_ID]})
-                st_fields = {
-                    "group_id": live_eval.GROUP_ID,
-                    "self_did": st["self_did"],
-                    "role": st["role"],
-                    "term": st["term"],
-                    "leader_did": st.get("leader_did") or "",
-                    "commit_index": st["commit_index"],
-                    "applied_index": st["applied_index"],
-                    "voters_json": json.dumps(st["voters"]),
-                    "learners_json": json.dumps(st["learners"]),
-                }
-                sig = json.dumps(st_fields, sort_keys=True)
-                if sig != self.last_status_sig:
-                    self.gents.create("RaftGroupStatus", st_fields)
-                    self.last_status_sig = sig
-
-                kv_rows = (
-                    ldr.call_ok(
-                        {
-                            "op": "graphql",
-                            "query": f'query {{ RaftKvView(filter: {{ group_id: {{ _eq: "{live_eval.GROUP_ID}" }} }}) {{ key value version }} }}',
-                        }
-                    ).get("RaftKvView")
-                    or []
+                live_eval.project_group_views(
+                    self.gents,
+                    live_eval.GROUP_ID,
+                    ldr,
+                    [n for _, n in self._alive_slots()],
+                    self.proj_caches,
                 )
-                for r in kv_rows:
-                    ksig = (r["value"], r["version"])
-                    if self.last_kv.get(r["key"]) != ksig:
-                        self.gents.create(
-                            "RaftKvView",
-                            {
-                                "group_id": live_eval.GROUP_ID,
-                                "key": r["key"],
-                                "value": r["value"],
-                                "version": r["version"],
-                            },
-                        )
-                        self.last_kv[r["key"]] = ksig
-
-                lease_rows = (
-                    ldr.call_ok(
-                        {
-                            "op": "graphql",
-                            "query": f'query {{ RaftLeaseView(filter: {{ group_id: {{ _eq: "{live_eval.GROUP_ID}" }} }}) {{ name holder_did fencing_token expires_at_tick }} }}',
-                        }
-                    ).get("RaftLeaseView")
-                    or []
-                )
-                current_names = set()
-                for r in lease_rows:
-                    current_names.add(r["name"])
-                    lsig = (r["holder_did"], r["fencing_token"], r["expires_at_tick"])
-                    if self.last_leases.get(r["name"]) != lsig:
-                        self.gents.create(
-                            "RaftLeaseView",
-                            {
-                                "group_id": live_eval.GROUP_ID,
-                                "name": r["name"],
-                                "holder_did": r["holder_did"],
-                                "fencing_token": r["fencing_token"],
-                                "expires_at_tick": r["expires_at_tick"],
-                            },
-                        )
-                        self.last_leases[r["name"]] = lsig
-                for released_name in list(self.last_leases.keys()):
-                    if released_name not in current_names:
-                        _, prev_tok, prev_exp = self.last_leases.pop(released_name)
-                        self.gents.create(
-                            "RaftLeaseView",
-                            {
-                                "group_id": live_eval.GROUP_ID,
-                                "name": released_name,
-                                "holder_did": "",
-                                "fencing_token": prev_tok,
-                                "expires_at_tick": prev_exp,
-                            },
-                        )
-
-                tasks = ldr.call_ok({"argv": ["queue", "list", live_eval.GROUP_ID]}).get("tasks") or []
-                for t in tasks:
-                    tsig = (t["status"], t["fencing_token"], t["attempts"], t["result"])
-                    if self.last_tasks.get(t["task_id"]) != tsig:
-                        self.gents.create(
-                            "RaftTaskView",
-                            {
-                                "group_id": live_eval.GROUP_ID,
-                                "task_id": t["task_id"],
-                                "queue": t["queue"],
-                                "payload": t["payload"],
-                                "status": t["status"],
-                                "holder_did": t.get("holder_did") or "",
-                                "fencing_token": t["fencing_token"],
-                                "lease_expires_at_tick": t["lease_expires_at_tick"],
-                                "attempts": t["attempts"],
-                                "result": t["result"],
-                            },
-                        )
-                        self.last_tasks[t["task_id"]] = tsig
-
-                # Project checkpoints from ALL alive nodes so both fork heads appear in DefraDB!
-                for _, n in self._alive_slots():
-                    try:
-                        insp = n.call_ok({"argv": ["recovery", "inspect", live_eval.GROUP_ID]})
-                        for cp in insp.get("checkpoints") or []:
-                            cid = cp["checkpoint_id"]
-                            if cid in self.seen_checkpoints:
-                                continue
-                            pids = parse_parent_ids(cp.get("parent_ids") or cp.get("parent_id"))
-                            self.gents.create(
-                                "RaftCheckpoint",
-                                {
-                                    "group_id": live_eval.GROUP_ID,
-                                    "checkpoint_id": cid,
-                                    "parent_checkpoint_id": ",".join(pids),
-                                    "term": cp["term"],
-                                    "last_index": cp["last_index"],
-                                    "voters_json": json.dumps(cp["voters"]),
-                                    "state_sha256": cp["state_sha256"],
-                                    "state_json": cp["state_json"],
-                                },
-                            )
-                            self.seen_checkpoints.add(cid)
-                    except Exception:
-                        continue
             except Exception:
                 pass
         self.emit_cluster_snapshot()
@@ -590,6 +439,9 @@ class SessionBridge:
         idx_s = f"idx {idx}" if idx is not None else ""
         if op == "cluster_create":
             return f"Bootstrapped 3-node Raft cluster `{cmd.get('group_id', live_eval.GROUP_ID)}` → leader {leader_name.upper()}"
+        if op == "group_tune":
+            t = out.get("tuning") or {}
+            return f"Hot-tuned Raft config → {out.get('outcome', 'ok')} (tick={t.get('tick_ms', '?')}ms, hb={t.get('heartbeat_interval_ticks', '?')}, elec={t.get('election_timeout_min_ticks', '?')}..{t.get('election_timeout_max_ticks', '?')}, {idx_s})"
         if op in ("kv_cas", "kv_put"):
             return f"KV {op} `{cmd.get('key')}` = `{cmd.get('value')}` → {out.get('outcome', 'ok')} (v{out.get('version', '?')}, {idx_s})"
         if op == "lock_acquire":
@@ -696,36 +548,9 @@ class SessionBridge:
                 if ldr is None:
                     raise RuntimeError("No active Raft cluster/leader yet. Call `cluster create` first.")
                 leader_name = ldr.name
-                esc_cmd = cmd_raw.replace("\\", "\\\\").replace('"', '\\"')
-                esc_req = req_id.replace("\\", "\\\\").replace('"', '\\"')
-                esc_p = principal.replace("\\", "\\\\").replace('"', '\\"')
-                ldr.call_ok(
-                    {
-                        "op": "graphql",
-                        "query": (
-                            f'mutation {{ create_RaftCommand(input: {{ group_id: "{gid}", '
-                            f'request_id: "{esc_req}", principal_did: "{esc_p}", '
-                            f'command_json: "{esc_cmd}", status: "pending", result_json: "" }}) {{ _docID }} }}'
-                        ),
-                    }
+                final_status, parsed_res = live_eval.submit_leader_command(
+                    ldr, gid, req_id, principal, cmd_raw
                 )
-                deadline = time.time() + 15
-                while time.time() < deadline:
-                    q = ldr.call_ok(
-                        {
-                            "op": "graphql",
-                            "query": f'query {{ RaftCommand(filter: {{ request_id: {{ _eq: "{esc_req}" }} }}) {{ status result_json }} }}',
-                        }
-                    )
-                    rows = q.get("RaftCommand") or []
-                    if rows and rows[0]["status"] != "pending":
-                        final_status = rows[0]["status"]
-                        try:
-                            parsed_res = json.loads(rows[0]["result_json"])
-                        except Exception:
-                            parsed_res = {"raw": rows[0]["result_json"]}
-                        break
-                    time.sleep(0.05)
         except Exception as exc:
             final_status = "error"
             parsed_res = {"error": str(exc)}
@@ -808,32 +633,6 @@ class SessionBridge:
         self.stop_event.set()
         if self.thread.is_alive():
             self.thread.join(timeout=5)
-
-
-def spawn_logged_raft_node(bin_path: str, name: str, data_dir: Path, log_path: Path) -> live_eval.RaftNodeProc:
-    """Spawn a real `defra-raft-cli node` process mirroring stderr to a real log file on disk."""
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-    proc_obj = object.__new__(live_eval.RaftNodeProc)
-    proc_obj.name = name
-    proc_obj.lock = threading.Lock()
-    env = os.environ.copy()
-    env["RUST_MIN_STACK"] = "16777216"
-    env.setdefault("RUST_LOG", "defra_raft_node=info,defra_raft_core=info")
-    log_fh = open(log_path, "a")
-    proc_obj.proc = subprocess.Popen(
-        [bin_path, "node", "--data-dir", str(data_dir), "--tick-ms", "40"],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=log_fh,
-        text=True,
-        env=env,
-    )
-    ready_line = proc_obj.proc.stdout.readline()
-    ready = json.loads(ready_line)
-    assert ready.get("ready") is True, f"node {name} failed ready: {ready}"
-    proc_obj.did = ready["did"]
-    proc_obj.p2p_addr = ready["p2p_addr"]
-    return proc_obj
 
 
 class SessionController:
@@ -972,97 +771,16 @@ class SessionController:
             logs_dir.mkdir(parents=True, exist_ok=True)
             self.bus.set_jsonl_path(self.sandbox_dir / "events.jsonl")
             gents_home = self.sandbox_dir / "gents-home"
-            http_port = live_eval.free_port()
-            graphql_url = f"http://127.0.0.1:{http_port}/api/v0/graphql"
 
-            # Spawn 3 UNINITIALIZED OS nodes with real stderr logs on disk!
+            # Spawn 3 UNINITIALIZED OS nodes with ZERO Raft protocol boot flags + real disk logs!
             node_dirs = [self.sandbox_dir / f"raft-n{i}" for i in range(3)]
             raft_slots: list[live_eval.RaftNodeProc | None] = [
-                spawn_logged_raft_node(cli_bin, f"n{i}", node_dirs[i], logs_dir / f"n{i}.log")
+                live_eval.RaftNodeProc(cli_bin, f"n{i}", node_dirs[i], log_path=logs_dir / f"n{i}.log")
                 for i in range(3)
             ]
 
-            live_eval.run_cmd(
-                [
-                    live_eval.GENTS_BIN,
-                    "init",
-                    "--home",
-                    str(gents_home),
-                    "--backend-preset",
-                    backend,
-                    "--model-name",
-                    model,
-                    "--tool-package",
-                    "minimal",
-                    "--identity-backend",
-                    "file",
-                ]
-            )
-            server_log = open(self.sandbox_dir / "gents-server.log", "w")
-            server_proc = subprocess.Popen(
-                [
-                    live_eval.GENTS_BIN,
-                    "runtime",
-                    "server",
-                    "--home",
-                    str(gents_home),
-                    "--http-addr",
-                    "127.0.0.1",
-                    "--http-port",
-                    str(http_port),
-                    "--p2p-transport",
-                    "none",
-                    "--no-keychain-prompts",
-                ],
-                stdout=server_log,
-                stderr=server_log,
-                env=os.environ.copy(),
-            )
-            for _ in range(150):
-                if (gents_home / "runtime.json").is_file():
-                    try:
-                        with socket.create_connection(("127.0.0.1", http_port), timeout=0.5):
-                            break
-                    except OSError:
-                        pass
-                time.sleep(0.15)
-            else:
-                raise RuntimeError("gents runtime server failed to publish runtime.json")
-            time.sleep(0.4)
-
-            agents_out = live_eval.run_cmd(
-                [
-                    live_eval.GENTS_BIN,
-                    "config",
-                    "agent",
-                    "list",
-                    "--home",
-                    str(gents_home),
-                    "--graphql",
-                    graphql_url,
-                    "--output",
-                    "json",
-                ]
-            ).stdout
-            agents_json = live_eval.parse_json_output(agents_out)
-            agent_list = agents_json.get("items") or agents_json.get("agents") or []
-            agent_did = agent_list[0].get("agent_did") or agent_list[0].get("did")
-
-            live_eval.run_cmd(
-                [
-                    live_eval.GENTS_BIN,
-                    "config",
-                    "pack",
-                    "install",
-                    pack_out,
-                    "--home",
-                    str(gents_home),
-                    "--graphql",
-                    graphql_url,
-                    "--wire",
-                    agent_did,
-                    "--grant-authority",
-                ]
+            server_proc, server_log, http_port, graphql_url, agent_did = live_eval.boot_gents_node(
+                gents_home, pack_out, backend, model, self.sandbox_dir / "gents-server.log"
             )
             gents_data = live_eval.GentsDataClient(gents_home, graphql_url, self.sandbox_dir / "schemas")
 
@@ -1133,20 +851,6 @@ class SessionController:
         self.bridge.project_all()
         self.bridge.current_turn_id = None
         return reply
-
-    def start_guided_on_existing(self) -> bool:
-        with self._lock:
-            if self.mode == "ready":
-                self.mode = "guided"
-                already_ready = True
-            elif self.mode == "idle":
-                already_ready = False
-            else:
-                return False
-        if not already_ready:
-            return self.boot_session(self.backend, self.model, run_guided=True)
-        threading.Thread(target=self._run_guided_lifecycle, daemon=True).start()
-        return True
 
     def execute_real_dual_fork(self) -> dict:
         """REAL catastrophic quorum loss + accidental dual force-recovery across n0 & n1!
@@ -1322,8 +1026,8 @@ class SessionController:
         # Now REJOIN n1 and revive + REJOIN n2 back into ONE unified 3/3 cluster!
         self._log("Rejoining n1 and reviving n2 via `cluster rejoin` + `member add/promote` (InstallSnapshot)...")
         if self.raft_slots[2] is None:
-            self.raft_slots[2] = spawn_logged_raft_node(
-                self.cli_bin, "n2", self.node_dirs[2], self.sandbox_dir / "logs" / "n2.log"
+            self.raft_slots[2] = live_eval.RaftNodeProc(
+                self.cli_bin, "n2", self.node_dirs[2], log_path=self.sandbox_dir / "logs" / "n2.log"
             )
         for idx in (1, 2):
             peer = self.raft_slots[idx]
@@ -1402,13 +1106,14 @@ class SessionController:
                 "Agent drives KV/CAS, first-class Fenced Lock (Coordination.lean), Amygdala Durable Task Queue, and anchors baseline DAG checkpoint.",
             )
             prompt_kv_lock = (
-                f"On Raft group `{live_eval.GROUP_ID}`, run these two steps using the `raft` tool "
+                f"On Raft group `{live_eval.GROUP_ID}`, run these three steps using the `raft` tool "
                 "(use a unique `options.request_id` for each write, and check `command status <request_id> eval-swarm` to read the returned `fencing_token`):\n"
                 "1. Call `kv cas eval-swarm release v1` with `options: {request_id: \"cas-release-1\", expected_version: 0}`.\n"
-                "2. Call `lock acquire eval-swarm deploy-lock` (omit `holder_did` so Gents stamps your DID), check `command status` to read its `fencing_token`, then call `lock release eval-swarm deploy-lock` with that `fencing_token`.\n"
-                "Summarize the committed KV version and fencing token."
+                "2. Hot-tune the cluster's replicated Raft parameters via `cluster tune eval-swarm` with `options: {request_id: \"tune-1\", tick_ms: 40, heartbeat_interval_ticks: 2, election_timeout_min_ticks: 6, election_timeout_max_ticks: 12}`.\n"
+                "3. Call `lock acquire eval-swarm deploy-lock` (omit `holder_did` so Gents stamps your DID), check `command status` to read its `fencing_token`, then call `lock release eval-swarm deploy-lock` with that `fencing_token`.\n"
+                "Summarize the committed KV version, active tuning, and fencing token."
             )
-            self.run_agent_turn(prompt_kv_lock, "2a. KV CAS & First-Class Fenced Lock")
+            self.run_agent_turn(prompt_kv_lock, "2a. KV CAS, Live Replicated Tuning & Fenced Lock")
 
             # CHAPTER 2B: AMYGDALA DURABLE TASK QUEUE + BASELINE DAG CHECKPOINT
             prompt_queue = (
@@ -1427,13 +1132,30 @@ class SessionController:
             kv_ok = bool(kv_r["entry"] and kv_r["entry"]["value"] == "v1")
             self._check("kv_cas", "KV CAS `release=v1` committed across 3-node quorum", kv_ok, json.dumps(kv_r["entry"]))
 
+            cfg_now = ldr.call_ok({"argv": ["cluster", "config", live_eval.GROUP_ID], "options": {"linearizable": False}})
+            tune_ok = cfg_now.get("tick_ms") == 40 and cfg_now.get("election_timeout_min_ticks") == 6
+            self._check(
+                "tuning",
+                "Replicated Raft tuning hot-applied via `cluster tune` (zero node-boot flags)",
+                tune_ok,
+                f"tick={cfg_now.get('tick_ms')}ms elec={cfg_now.get('election_timeout_min_ticks')}..{cfg_now.get('election_timeout_max_ticks')}",
+            )
+
             lock_acquired = any(c["op"] == "lock_acquire" and c["status"] == "committed" for c in self.bridge.commands_processed)
             lock_released = any(c["op"] == "lock_release" and c["status"] == "committed" for c in self.bridge.commands_processed)
             self._check("lock", "First-class fenced lock acquired & released (Coordination.lean)", lock_acquired and lock_released, "verified acquire + release receipts")
 
-            t1 = ldr.call_ok({"argv": ["queue", "inspect", live_eval.GROUP_ID, "job-1"]}).get("task") or {}
-            task_ok = t1.get("status") == "completed" and t1.get("fencing_token", 0) >= 2
-            self._check("task", "Amygdala task `job-1` enqueued → claimed → acked", task_ok, f"status={t1.get('status')} token=#{t1.get('fencing_token')}")
+            tasks_now = ldr.call_ok({"argv": ["queue", "list", live_eval.GROUP_ID]}).get("tasks") or []
+            done_task = next(
+                (t for t in tasks_now if t.get("status") == "completed" and t.get("fencing_token", 0) >= 2),
+                None,
+            )
+            self._check(
+                "task",
+                "Amygdala task enqueued → claimed → acked with fencing token",
+                done_task is not None,
+                f"task={done_task.get('task_id') if done_task else 'none'} token=#{done_task.get('fencing_token', 0) if done_task else 0}",
+            )
 
             self._chapter("primitives", "2. Coordination Primitives", "KV/CAS, Fenced Lock, Amygdala Queue, and baseline checkpoint committed.", "done")
 
@@ -1568,8 +1290,8 @@ class SessionController:
             for i, n in enumerate(self.raft_slots):
                 if n is None:
                     name = f"n{i}"
-                    proc = spawn_logged_raft_node(
-                        self.cli_bin, name, self.node_dirs[i], self.sandbox_dir / "logs" / f"{name}.log"
+                    proc = live_eval.RaftNodeProc(
+                        self.cli_bin, name, self.node_dirs[i], log_path=self.sandbox_dir / "logs" / f"{name}.log"
                     )
                     self.raft_slots[i] = proc
                     revived.append(name)

@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use defra_raft_core::{ConfState, HardState, RaftEntry, SnapshotData, SnapshotMeta};
 use serde::{Deserialize, Serialize};
-use storage::corekv::{IterOptions, Reader, Store, Writer};
+use storage::corekv::{IterOptions, Reader, Store, Txn, Writer};
 use storage::RegolithStore;
 use thiserror::Error;
 
@@ -47,6 +47,21 @@ pub struct LoadedGroup {
     pub entries: Vec<RaftEntry>,
 }
 
+async fn delete_iter(txn: &mut Box<dyn Txn>, opts: IterOptions) -> Result<(), StorageError> {
+    let mut to_delete = Vec::new();
+    {
+        let mut iter = txn.iterator(opts).await?;
+        while let Some(pair) = iter.next().await? {
+            to_delete.push(pair.key.to_vec());
+        }
+        iter.close().await?;
+    }
+    for key in to_delete {
+        txn.delete(&key).await?;
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 pub struct RegolithRaftStore {
     store: Arc<RegolithStore>,
@@ -61,42 +76,13 @@ impl RegolithRaftStore {
         }
     }
 
-    fn encoded_group(group_id: &str) -> String {
-        format!("{:08x}:{}", group_id.len(), group_id)
-    }
-
-    fn meta_key(group_id: &str) -> Vec<u8> {
-        let enc = Self::encoded_group(group_id);
-        [RAFT_PREFIX, enc.as_bytes(), b"/meta"].concat()
-    }
-
-    fn hard_state_key(group_id: &str) -> Vec<u8> {
-        let enc = Self::encoded_group(group_id);
-        [RAFT_PREFIX, enc.as_bytes(), b"/hs"].concat()
-    }
-
-    fn snapshot_key(group_id: &str) -> Vec<u8> {
-        let enc = Self::encoded_group(group_id);
-        [RAFT_PREFIX, enc.as_bytes(), b"/snap"].concat()
-    }
-
-    fn snapshot_meta_key(group_id: &str) -> Vec<u8> {
-        let enc = Self::encoded_group(group_id);
-        [RAFT_PREFIX, enc.as_bytes(), b"/snap_meta"].concat()
-    }
-
-    fn snapshot_bytes_key(group_id: &str) -> Vec<u8> {
-        let enc = Self::encoded_group(group_id);
-        [RAFT_PREFIX, enc.as_bytes(), b"/snap_bytes"].concat()
-    }
-
-    fn log_prefix(group_id: &str) -> Vec<u8> {
-        let enc = Self::encoded_group(group_id);
-        [RAFT_PREFIX, enc.as_bytes(), b"/log/"].concat()
+    fn group_key(group_id: &str, suffix: &[u8]) -> Vec<u8> {
+        let enc = format!("{:08x}:{}", group_id.len(), group_id);
+        [RAFT_PREFIX, enc.as_bytes(), suffix].concat()
     }
 
     fn log_key(group_id: &str, index: u64) -> Vec<u8> {
-        let mut key = Self::log_prefix(group_id);
+        let mut key = Self::group_key(group_id, b"/log/");
         key.extend_from_slice(format!("{index:020}").as_bytes());
         key
     }
@@ -115,12 +101,23 @@ impl RegolithRaftStore {
         .map_err(|e| StorageError::WorkerPool(e.to_string()))?
     }
 
+    async fn put_json<T: Serialize>(&self, key: Vec<u8>, value: &T) -> Result<(), StorageError> {
+        let val = serde_json::to_vec(value)?;
+        self.run_on_pool(move |store| async move {
+            let mut txn = store.new_txn(false).await?;
+            txn.set(&key, &val).await?;
+            txn.commit().await?;
+            Ok(())
+        })
+        .await
+    }
+
     pub async fn create_group_meta_if_absent(&self, meta: GroupMeta) -> Result<(), StorageError> {
         if meta.group_id.is_empty() {
             return Err(StorageError::EmptyGroupId);
         }
         let gid = meta.group_id.clone();
-        let key = Self::meta_key(&meta.group_id);
+        let key = Self::group_key(&gid, b"/meta");
         let val = serde_json::to_vec(&meta)?;
         self.run_on_pool(move |store| async move {
             let mut txn = store.new_txn(false).await?;
@@ -139,15 +136,8 @@ impl RegolithRaftStore {
         if meta.group_id.is_empty() {
             return Err(StorageError::EmptyGroupId);
         }
-        let key = Self::meta_key(&meta.group_id);
-        let val = serde_json::to_vec(&meta)?;
-        self.run_on_pool(move |store| async move {
-            let mut txn = store.new_txn(false).await?;
-            txn.set(&key, &val).await?;
-            txn.commit().await?;
-            Ok(())
-        })
-        .await
+        self.put_json(Self::group_key(&meta.group_id, b"/meta"), &meta)
+            .await
     }
 
     pub async fn save_hard_state(
@@ -155,15 +145,7 @@ impl RegolithRaftStore {
         group_id: &str,
         hs: HardState,
     ) -> Result<(), StorageError> {
-        let key = Self::hard_state_key(group_id);
-        let val = serde_json::to_vec(&hs)?;
-        self.run_on_pool(move |store| async move {
-            let mut txn = store.new_txn(false).await?;
-            txn.set(&key, &val).await?;
-            txn.commit().await?;
-            Ok(())
-        })
-        .await
+        self.put_json(Self::group_key(group_id, b"/hs"), &hs).await
     }
 
     /// Atomically truncate conflicting uncommitted suffix `>= truncate_from` and append `entries`.
@@ -181,21 +163,10 @@ impl RegolithRaftStore {
         self.run_on_pool(move |store| async move {
             let mut txn = store.new_txn(false).await?;
             if let Some(from_idx) = truncate_from {
-                let prefix = Self::log_prefix(&group_id);
-                let start = Self::log_key(&group_id, from_idx);
-                let mut to_delete = Vec::new();
-                {
-                    let mut iter = txn
-                        .iterator(IterOptions::new().with_prefix(prefix).with_start(start))
-                        .await?;
-                    while let Some(pair) = iter.next().await? {
-                        to_delete.push(pair.key.to_vec());
-                    }
-                    iter.close().await?;
-                }
-                for key in to_delete {
-                    txn.delete(&key).await?;
-                }
+                let opts = IterOptions::new()
+                    .with_prefix(Self::group_key(&group_id, b"/log/"))
+                    .with_start(Self::log_key(&group_id, from_idx));
+                delete_iter(&mut txn, opts).await?;
             }
             for (k, v) in encoded {
                 txn.set(&k, &v).await?;
@@ -206,10 +177,7 @@ impl RegolithRaftStore {
         .await
     }
 
-    /// Atomically persist snapshot (metadata JSON + raw binary bytes, avoiding ~3.7x JSON byte-array
-    /// bloat) and compact obsolete log entries.
-    /// When `clear_all_entries` is true (divergent suffix on snapshot install), deletes
-    /// EVERY log entry for this group so restart can never resurrect discarded entries.
+    /// Atomically persist snapshot (metadata JSON + raw binary bytes) and compact obsolete log entries.
     pub async fn save_snapshot_and_compact(
         &self,
         group_id: &str,
@@ -217,9 +185,8 @@ impl RegolithRaftStore {
         clear_all_entries: bool,
     ) -> Result<(), StorageError> {
         let group_id = group_id.to_owned();
-        let meta_key = Self::snapshot_meta_key(&group_id);
-        let bytes_key = Self::snapshot_bytes_key(&group_id);
-        let legacy_key = Self::snapshot_key(&group_id);
+        let meta_key = Self::group_key(&group_id, b"/snap_meta");
+        let bytes_key = Self::group_key(&group_id, b"/snap_bytes");
         let meta_val = serde_json::to_vec(&snapshot.meta)?;
         let raw_bytes = snapshot.bytes;
         let compact_end = Self::log_key(&group_id, snapshot.meta.index.saturating_add(1));
@@ -227,24 +194,13 @@ impl RegolithRaftStore {
             let mut txn = store.new_txn(false).await?;
             txn.set(&meta_key, &meta_val).await?;
             txn.set(&bytes_key, &raw_bytes).await?;
-            let _ = txn.delete(&legacy_key).await;
-            let prefix = Self::log_prefix(&group_id);
+            let prefix = Self::group_key(&group_id, b"/log/");
             let opts = if clear_all_entries {
                 IterOptions::new().with_prefix(prefix)
             } else {
                 IterOptions::new().with_prefix(prefix).with_end(compact_end)
             };
-            let mut to_delete = Vec::new();
-            {
-                let mut iter = txn.iterator(opts).await?;
-                while let Some(pair) = iter.next().await? {
-                    to_delete.push(pair.key.to_vec());
-                }
-                iter.close().await?;
-            }
-            for key in to_delete {
-                txn.delete(&key).await?;
-            }
+            delete_iter(&mut txn, opts).await?;
             txn.commit().await?;
             Ok(())
         })
@@ -253,7 +209,7 @@ impl RegolithRaftStore {
 
     /// Atomically replace a group's durable metadata, hard state, and snapshot
     /// while clearing all obsolete log entries (used by explicit quorum-loss
-    /// force-recovery and DAG-guided fork reconciliation).
+    /// force-recovery, rejoin, and DAG-guided fork reconciliation).
     pub async fn reset_group_for_recovery(
         &self,
         meta: GroupMeta,
@@ -264,13 +220,12 @@ impl RegolithRaftStore {
             return Err(StorageError::EmptyGroupId);
         }
         let group_id = meta.group_id.clone();
-        let meta_key = Self::meta_key(&group_id);
+        let meta_key = Self::group_key(&group_id, b"/meta");
+        let hs_key = Self::group_key(&group_id, b"/hs");
+        let snap_meta_key = Self::group_key(&group_id, b"/snap_meta");
+        let snap_bytes_key = Self::group_key(&group_id, b"/snap_bytes");
         let meta_val = serde_json::to_vec(&meta)?;
-        let hs_key = Self::hard_state_key(&group_id);
         let hs_val = serde_json::to_vec(&hard_state)?;
-        let snap_meta_key = Self::snapshot_meta_key(&group_id);
-        let snap_bytes_key = Self::snapshot_bytes_key(&group_id);
-        let legacy_snap_key = Self::snapshot_key(&group_id);
         let snap_meta_val = serde_json::to_vec(&snapshot.meta)?;
         let snap_raw = snapshot.bytes;
         self.run_on_pool(move |store| async move {
@@ -279,19 +234,8 @@ impl RegolithRaftStore {
             txn.set(&hs_key, &hs_val).await?;
             txn.set(&snap_meta_key, &snap_meta_val).await?;
             txn.set(&snap_bytes_key, &snap_raw).await?;
-            let _ = txn.delete(&legacy_snap_key).await;
-            let prefix = Self::log_prefix(&group_id);
-            let mut to_delete = Vec::new();
-            {
-                let mut iter = txn.iterator(IterOptions::new().with_prefix(prefix)).await?;
-                while let Some(pair) = iter.next().await? {
-                    to_delete.push(pair.key.to_vec());
-                }
-                iter.close().await?;
-            }
-            for key in to_delete {
-                txn.delete(&key).await?;
-            }
+            let opts = IterOptions::new().with_prefix(Self::group_key(&group_id, b"/log/"));
+            delete_iter(&mut txn, opts).await?;
             txn.commit().await?;
             Ok(())
         })
@@ -302,39 +246,32 @@ impl RegolithRaftStore {
         let group_id = group_id.to_owned();
         self.run_on_pool(move |store| async move {
             let txn = store.new_txn(true).await?;
-            let Some(meta_bytes) = txn.get(&Self::meta_key(&group_id)).await? else {
+            let Some(meta_bytes) = txn.get(&Self::group_key(&group_id, b"/meta")).await? else {
                 txn.discard();
                 return Ok(None);
             };
             let meta: GroupMeta = serde_json::from_slice(&meta_bytes)?;
-            let hard_state = match txn.get(&Self::hard_state_key(&group_id)).await? {
+            let hard_state = match txn.get(&Self::group_key(&group_id, b"/hs")).await? {
                 Some(bytes) => serde_json::from_slice(&bytes)?,
                 None => HardState::default(),
             };
             let snapshot = match (
-                txn.get(&Self::snapshot_meta_key(&group_id)).await?,
-                txn.get(&Self::snapshot_bytes_key(&group_id)).await?,
+                txn.get(&Self::group_key(&group_id, b"/snap_meta")).await?,
+                txn.get(&Self::group_key(&group_id, b"/snap_bytes")).await?,
             ) {
-                (Some(meta_bytes), Some(raw_bytes)) => {
-                    let meta: SnapshotMeta = serde_json::from_slice(&meta_bytes)?;
-                    Some(SnapshotData {
-                        meta,
-                        bytes: raw_bytes.to_vec(),
-                    })
-                }
-                _ => match txn.get(&Self::snapshot_key(&group_id)).await? {
-                    Some(bytes) => Some(serde_json::from_slice(&bytes)?),
-                    None => None,
-                },
+                (Some(meta_bytes), Some(raw_bytes)) => Some(SnapshotData {
+                    meta: serde_json::from_slice::<SnapshotMeta>(&meta_bytes)?,
+                    bytes: raw_bytes.to_vec(),
+                }),
+                _ => None,
             };
             let mut entries = Vec::new();
             {
                 let mut iter = txn
-                    .iterator(IterOptions::new().with_prefix(Self::log_prefix(&group_id)))
+                    .iterator(IterOptions::new().with_prefix(Self::group_key(&group_id, b"/log/")))
                     .await?;
                 while let Some(pair) = iter.next().await? {
-                    let entry: RaftEntry = serde_json::from_slice(&pair.value)?;
-                    entries.push(entry);
+                    entries.push(serde_json::from_slice::<RaftEntry>(&pair.value)?);
                 }
                 iter.close().await?;
             }
@@ -363,14 +300,14 @@ impl RegolithRaftStore {
                     .await?;
                 while let Some(pair) = iter.next().await? {
                     if let Ok(key_str) = std::str::from_utf8(&pair.key) {
-                        if let Some(rest) = key_str.strip_prefix("x/raft/") {
-                            if let Some((len_hex, after_colon)) = rest.split_once(':') {
-                                if let Ok(len) = usize::from_str_radix(len_hex, 16) {
-                                    if after_colon.len() == len + "/meta".len()
-                                        && after_colon.ends_with("/meta")
-                                    {
-                                        ids.push(after_colon[..len].to_owned());
-                                    }
+                        if let Some((len_hex, after_colon)) =
+                            key_str.strip_prefix("x/raft/").and_then(|r| r.split_once(':'))
+                        {
+                            if let Ok(len) = usize::from_str_radix(len_hex, 16) {
+                                if after_colon.len() == len + "/meta".len()
+                                    && after_colon.ends_with("/meta")
+                                {
+                                    ids.push(after_colon[..len].to_owned());
                                 }
                             }
                         }

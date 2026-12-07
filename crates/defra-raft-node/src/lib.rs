@@ -13,10 +13,11 @@ pub mod transport;
 
 pub use docs::{
     anchor_checkpoint, compute_checkpoint_id, ensure_raft_schemas, list_checkpoints,
-    StoredCheckpoint, RAFT_SCHEMA_SDL,
+    StoredCheckpoint,
 };
 pub use engine::{
-    GroupStatus, HostTiming, MultiRaftHost, RecoveryInspection, RecoveryReconcileReport,
+    GroupStatus, GroupTuningPatch, HostOptions, MultiRaftHost, RecoveryInspection,
+    RecoveryReconcileReport,
 };
 pub use storage::{GroupMeta, LoadedGroup, RegolithRaftStore, StorageError};
 pub use transport::{

@@ -3,7 +3,10 @@ use std::fmt::Debug;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::node::sha256_hex;
+use crate::node::{
+    sha256_hex, DEFAULT_MAX_APPEND_BYTES, DEFAULT_MAX_ENTRIES_PER_APPEND,
+    DEFAULT_SNAPSHOT_CHUNK_BYTES, MAX_SNAPSHOT_CHUNK_BYTES,
+};
 
 /// Maximum deduplication receipts retained in `CoordState` (snapshotted across failover).
 pub const MAX_DEDUP_ENTRIES: usize = 16_384;
@@ -107,12 +110,51 @@ pub struct DedupEntry {
     pub outcome: String,
 }
 
+/// Replicated per-group Raft protocol tuning parameters stored inside
+/// `CoordState` (never leaked onto node boot flags).
+/// Lean owner: `CoordinationSM.GroupTuning`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupTuning {
+    pub tick_ms: u64,
+    pub election_timeout_min_ticks: u64,
+    pub election_timeout_max_ticks: u64,
+    pub heartbeat_interval_ticks: u64,
+    pub snapshot_threshold_entries: u64,
+    pub max_entries_per_append: u64,
+    pub max_append_bytes: u64,
+    pub snapshot_chunk_bytes: u64,
+}
+
+impl Default for GroupTuning {
+    fn default() -> Self {
+        Self {
+            tick_ms: 50,
+            election_timeout_min_ticks: 8,
+            election_timeout_max_ticks: 16,
+            heartbeat_interval_ticks: 2,
+            snapshot_threshold_entries: 64,
+            max_entries_per_append: DEFAULT_MAX_ENTRIES_PER_APPEND as u64,
+            max_append_bytes: DEFAULT_MAX_APPEND_BYTES as u64,
+            snapshot_chunk_bytes: DEFAULT_SNAPSHOT_CHUNK_BYTES as u64,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupTuneOutcome {
+    Applied,
+    InvalidTuning,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct CoordState {
     pub last_applied_index: u64,
     #[serde(default)]
     pub clock_tick: u64,
     pub max_fencing_token: u64,
+    #[serde(default)]
+    pub tuning: GroupTuning,
     pub kv: Vec<KvEntry>,
     pub leases: Vec<LeaseEntry>,
     pub barriers: Vec<BarrierEntry>,
@@ -166,17 +208,6 @@ pub struct ReplicatedCommand {
     #[serde(default)]
     pub principal_did: Option<String>,
     pub cmd: CoordCommand,
-}
-
-impl ReplicatedCommand {
-    pub fn plain(cmd: CoordCommand) -> Self {
-        Self {
-            request_id: None,
-            leader_tick: None,
-            principal_did: None,
-            cmd,
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -277,6 +308,63 @@ pub enum CoordCommand {
         voter_did: String,
         approve: bool,
     },
+    GroupTune {
+        #[serde(flatten)]
+        tuning: GroupTuning,
+    },
+}
+
+impl CoordCommand {
+    pub fn now_tick_mut(&mut self) -> Option<&mut u64> {
+        match self {
+            Self::LockAcquire { now_tick, .. }
+            | Self::LockRenew { now_tick, .. }
+            | Self::TaskClaim { now_tick, .. }
+            | Self::TaskHeartbeat { now_tick, .. }
+            | Self::TaskAck { now_tick, .. }
+            | Self::TaskNack { now_tick, .. }
+            | Self::TaskFail { now_tick, .. } => Some(now_tick),
+            _ => None,
+        }
+    }
+
+    pub fn actor_did(&self) -> Option<&str> {
+        match self {
+            Self::LockAcquire { holder_did, .. }
+            | Self::LockRenew { holder_did, .. }
+            | Self::LockRelease { holder_did, .. } => Some(holder_did.as_str()),
+            Self::TaskClaim { worker_did, .. }
+            | Self::TaskHeartbeat { worker_did, .. }
+            | Self::TaskAck { worker_did, .. }
+            | Self::TaskNack { worker_did, .. }
+            | Self::TaskFail { worker_did, .. } => Some(worker_did.as_str()),
+            Self::BarrierArrive {
+                participant_did, ..
+            } => Some(participant_did.as_str()),
+            Self::VotePropose { proposer_did, .. } => Some(proposer_did.as_str()),
+            Self::VoteCast { voter_did, .. } => Some(voter_did.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn actor_did_mut(&mut self) -> Option<&mut String> {
+        match self {
+            Self::LockAcquire { holder_did, .. }
+            | Self::LockRenew { holder_did, .. }
+            | Self::LockRelease { holder_did, .. } => Some(holder_did),
+            Self::TaskClaim { worker_did, .. }
+            | Self::TaskHeartbeat { worker_did, .. }
+            | Self::TaskAck { worker_did, .. }
+            | Self::TaskNack { worker_did, .. }
+            | Self::TaskFail { worker_did, .. } => Some(worker_did),
+            Self::BarrierArrive {
+                participant_did, ..
+            } => Some(participant_did),
+            Self::VotePropose { proposer_did, .. } => Some(proposer_did),
+            Self::VoteCast { voter_did, .. } => Some(voter_did),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -351,6 +439,10 @@ pub enum CoordOutput {
         approved: bool,
         yes_count: u64,
         threshold: u64,
+    },
+    GroupTune {
+        outcome: GroupTuneOutcome,
+        tuning: GroupTuning,
     },
 }
 
@@ -544,6 +636,41 @@ pub fn apply_task_claim(
     (next, TaskOutcome::Claimed, Some(task_id), token)
 }
 
+fn update_claimed_task<R: Default>(
+    state: &CoordState,
+    commit_index: u64,
+    task_id: &str,
+    worker_did: &str,
+    fencing_token: u64,
+    stamped_tick: u64,
+    on_valid: impl FnOnce(&mut TaskEntry, u64) -> (TaskOutcome, R),
+) -> (CoordState, TaskOutcome, R) {
+    let now_tick = advance_clock(state.clock_tick, stamped_tick);
+    let mut next = state.clone();
+    next.last_applied_index = commit_index;
+    next.clock_tick = now_tick;
+    let Some(pos) = next.tasks.iter().position(|t| t.task_id == task_id) else {
+        return (next, TaskOutcome::NotFound, R::default());
+    };
+    let t = &mut next.tasks[pos];
+    match t.status {
+        TaskStatus::Completed | TaskStatus::Failed => {
+            (next, TaskOutcome::AlreadyTerminal, R::default())
+        }
+        TaskStatus::Pending => (next, TaskOutcome::StaleToken, R::default()),
+        TaskStatus::Claimed => {
+            if t.lease_expires_at_tick <= now_tick
+                || t.holder_did.as_deref() != Some(worker_did)
+                || t.fencing_token != fencing_token
+            {
+                return (next, TaskOutcome::StaleToken, R::default());
+            }
+            let (outcome, extra) = on_valid(t, now_tick);
+            (next, outcome, extra)
+        }
+    }
+}
+
 /// Lean owner: `CoordinationSM.applyTaskAck`.
 pub fn apply_task_ack(
     state: &CoordState,
@@ -554,30 +681,21 @@ pub fn apply_task_ack(
     stamped_tick: u64,
     result: &str,
 ) -> (CoordState, TaskOutcome) {
-    let now_tick = advance_clock(state.clock_tick, stamped_tick);
-    let mut next = state.clone();
-    next.last_applied_index = commit_index;
-    next.clock_tick = now_tick;
-    let Some(pos) = next.tasks.iter().position(|t| t.task_id == task_id) else {
-        return (next, TaskOutcome::NotFound);
-    };
-    let t = &mut next.tasks[pos];
-    match t.status {
-        TaskStatus::Completed | TaskStatus::Failed => (next, TaskOutcome::AlreadyTerminal),
-        TaskStatus::Pending => (next, TaskOutcome::StaleToken),
-        TaskStatus::Claimed => {
-            if t.lease_expires_at_tick <= now_tick
-                || t.holder_did.as_deref() != Some(worker_did)
-                || t.fencing_token != fencing_token
-            {
-                return (next, TaskOutcome::StaleToken);
-            }
+    let (next, outcome, ()) = update_claimed_task(
+        state,
+        commit_index,
+        task_id,
+        worker_did,
+        fencing_token,
+        stamped_tick,
+        |t, _| {
             t.status = TaskStatus::Completed;
             t.lease_expires_at_tick = 0;
             t.result = result.to_owned();
-            (next, TaskOutcome::Acked)
-        }
-    }
+            (TaskOutcome::Acked, ())
+        },
+    );
+    (next, outcome)
 }
 
 /// Lean owner: `CoordinationSM.applyTaskNack`.
@@ -589,30 +707,21 @@ pub fn apply_task_nack(
     fencing_token: u64,
     stamped_tick: u64,
 ) -> (CoordState, TaskOutcome) {
-    let now_tick = advance_clock(state.clock_tick, stamped_tick);
-    let mut next = state.clone();
-    next.last_applied_index = commit_index;
-    next.clock_tick = now_tick;
-    let Some(pos) = next.tasks.iter().position(|t| t.task_id == task_id) else {
-        return (next, TaskOutcome::NotFound);
-    };
-    let t = &mut next.tasks[pos];
-    match t.status {
-        TaskStatus::Completed | TaskStatus::Failed => (next, TaskOutcome::AlreadyTerminal),
-        TaskStatus::Pending => (next, TaskOutcome::StaleToken),
-        TaskStatus::Claimed => {
-            if t.lease_expires_at_tick <= now_tick
-                || t.holder_did.as_deref() != Some(worker_did)
-                || t.fencing_token != fencing_token
-            {
-                return (next, TaskOutcome::StaleToken);
-            }
+    let (next, outcome, ()) = update_claimed_task(
+        state,
+        commit_index,
+        task_id,
+        worker_did,
+        fencing_token,
+        stamped_tick,
+        |t, _| {
             t.status = TaskStatus::Pending;
             t.holder_did = None;
             t.lease_expires_at_tick = 0;
-            (next, TaskOutcome::Nacked)
-        }
-    }
+            (TaskOutcome::Nacked, ())
+        },
+    );
+    (next, outcome)
 }
 
 /// Lean owner: `CoordinationSM.applyTaskHeartbeat`.
@@ -625,29 +734,19 @@ pub fn apply_task_heartbeat(
     ttl_ticks: u64,
     stamped_tick: u64,
 ) -> (CoordState, TaskOutcome, u64) {
-    let now_tick = advance_clock(state.clock_tick, stamped_tick);
-    let mut next = state.clone();
-    next.last_applied_index = commit_index;
-    next.clock_tick = now_tick;
-    let Some(pos) = next.tasks.iter().position(|t| t.task_id == task_id) else {
-        return (next, TaskOutcome::NotFound, 0);
-    };
-    let t = &mut next.tasks[pos];
-    match t.status {
-        TaskStatus::Completed | TaskStatus::Failed => (next, TaskOutcome::AlreadyTerminal, 0),
-        TaskStatus::Pending => (next, TaskOutcome::StaleToken, 0),
-        TaskStatus::Claimed => {
-            if t.lease_expires_at_tick <= now_tick
-                || t.holder_did.as_deref() != Some(worker_did)
-                || t.fencing_token != fencing_token
-            {
-                return (next, TaskOutcome::StaleToken, 0);
-            }
+    update_claimed_task(
+        state,
+        commit_index,
+        task_id,
+        worker_did,
+        fencing_token,
+        stamped_tick,
+        |t, now_tick| {
             let exp = now_tick.saturating_add(ttl_ticks);
             t.lease_expires_at_tick = exp;
-            (next, TaskOutcome::Claimed, exp)
-        }
-    }
+            (TaskOutcome::Claimed, exp)
+        },
+    )
 }
 
 /// Lean owner: `CoordinationSM.applyTaskFail`.
@@ -660,29 +759,50 @@ pub fn apply_task_fail(
     stamped_tick: u64,
     error: &str,
 ) -> (CoordState, TaskOutcome) {
-    let now_tick = advance_clock(state.clock_tick, stamped_tick);
-    let mut next = state.clone();
-    next.last_applied_index = commit_index;
-    next.clock_tick = now_tick;
-    let Some(pos) = next.tasks.iter().position(|t| t.task_id == task_id) else {
-        return (next, TaskOutcome::NotFound);
-    };
-    let t = &mut next.tasks[pos];
-    match t.status {
-        TaskStatus::Completed | TaskStatus::Failed => (next, TaskOutcome::AlreadyTerminal),
-        TaskStatus::Pending => (next, TaskOutcome::StaleToken),
-        TaskStatus::Claimed => {
-            if t.lease_expires_at_tick <= now_tick
-                || t.holder_did.as_deref() != Some(worker_did)
-                || t.fencing_token != fencing_token
-            {
-                return (next, TaskOutcome::StaleToken);
-            }
+    let (next, outcome, ()) = update_claimed_task(
+        state,
+        commit_index,
+        task_id,
+        worker_did,
+        fencing_token,
+        stamped_tick,
+        |t, _| {
             t.status = TaskStatus::Failed;
             t.lease_expires_at_tick = 0;
             t.result = error.to_owned();
-            (next, TaskOutcome::Acked)
-        }
+            (TaskOutcome::Acked, ())
+        },
+    );
+    (next, outcome)
+}
+
+/// Lean owner: `CoordinationSM.validateGroupTuning`.
+pub fn validate_group_tuning(t: &GroupTuning) -> bool {
+    (10..=5000).contains(&t.tick_ms)
+        && (1..=1000).contains(&t.heartbeat_interval_ticks)
+        && t.election_timeout_min_ticks >= t.heartbeat_interval_ticks.saturating_mul(3)
+        && t.election_timeout_min_ticks <= 10_000
+        && t.election_timeout_max_ticks > t.election_timeout_min_ticks
+        && t.election_timeout_max_ticks <= 20_000
+        && (16..=1_000_000).contains(&t.snapshot_threshold_entries)
+        && (1..=4096).contains(&t.max_entries_per_append)
+        && (1024..=1_048_576).contains(&t.max_append_bytes)
+        && (256..=(MAX_SNAPSHOT_CHUNK_BYTES as u64)).contains(&t.snapshot_chunk_bytes)
+}
+
+/// Lean owner: `CoordinationSM.applyGroupTune`.
+pub fn apply_group_tune(
+    state: &CoordState,
+    commit_index: u64,
+    tuning: &GroupTuning,
+) -> (CoordState, GroupTuneOutcome) {
+    let mut next = state.clone();
+    next.last_applied_index = commit_index;
+    if validate_group_tuning(tuning) {
+        next.tuning = tuning.clone();
+        (next, GroupTuneOutcome::Applied)
+    } else {
+        (next, GroupTuneOutcome::InvalidTuning)
     }
 }
 
@@ -754,15 +874,6 @@ impl CoordinationStateMachine {
         self.state.kv.iter().find(|e| e.key == key)
     }
 
-    pub fn kv_list(&self, prefix: Option<&str>) -> Vec<KvEntry> {
-        self.state
-            .kv
-            .iter()
-            .filter(|e| prefix.is_none_or(|p| e.key.starts_with(p)))
-            .cloned()
-            .collect()
-    }
-
     pub fn lease_get(&self, name: &str) -> Option<&LeaseEntry> {
         self.state.leases.iter().find(|l| l.name == name)
     }
@@ -804,15 +915,8 @@ impl CoordinationStateMachine {
         // Normalize volatile `now_tick` before hashing so retries with fresh local clocks
         // still match their original idempotency receipt.
         let mut normalized = envelope.cmd.clone();
-        match &mut normalized {
-            CoordCommand::LockAcquire { now_tick, .. }
-            | CoordCommand::LockRenew { now_tick, .. }
-            | CoordCommand::TaskClaim { now_tick, .. }
-            | CoordCommand::TaskHeartbeat { now_tick, .. }
-            | CoordCommand::TaskAck { now_tick, .. }
-            | CoordCommand::TaskNack { now_tick, .. }
-            | CoordCommand::TaskFail { now_tick, .. } => *now_tick = 0,
-            _ => {}
+        if let Some(tick) = normalized.now_tick_mut() {
+            *tick = 0;
         }
         let cmd_sha256 = sha256_hex(&serde_json::to_vec(&normalized).unwrap_or_default());
         if let Some(ref rid) = envelope.request_id {
@@ -846,23 +950,7 @@ impl CoordinationStateMachine {
         // Enforce authenticated principal binding if present on the envelope.
         // Reject empty principals on actor-bound commands so unstamped writes can never spoof `""`.
         if let Some(ref principal) = envelope.principal_did {
-            let claimed = match &envelope.cmd {
-                CoordCommand::LockAcquire { holder_did, .. }
-                | CoordCommand::LockRenew { holder_did, .. }
-                | CoordCommand::LockRelease { holder_did, .. } => Some(holder_did.as_str()),
-                CoordCommand::TaskClaim { worker_did, .. }
-                | CoordCommand::TaskHeartbeat { worker_did, .. }
-                | CoordCommand::TaskAck { worker_did, .. }
-                | CoordCommand::TaskNack { worker_did, .. }
-                | CoordCommand::TaskFail { worker_did, .. } => Some(worker_did.as_str()),
-                CoordCommand::BarrierArrive {
-                    participant_did, ..
-                } => Some(participant_did.as_str()),
-                CoordCommand::VotePropose { proposer_did, .. } => Some(proposer_did.as_str()),
-                CoordCommand::VoteCast { voter_did, .. } => Some(voter_did.as_str()),
-                _ => None,
-            };
-            if let Some(c) = claimed {
+            if let Some(c) = envelope.cmd.actor_did() {
                 if principal.is_empty() || c != principal {
                     self.advance_applied(index);
                     let out = CoordOutput::UnauthorizedPrincipal {
@@ -884,17 +972,8 @@ impl CoordinationStateMachine {
         // Apply leader-stamped monotonic tick override when provided.
         let mut cmd = envelope.cmd;
         if let Some(tick) = envelope.leader_tick {
-            match &mut cmd {
-                CoordCommand::LockAcquire { now_tick, .. }
-                | CoordCommand::LockRenew { now_tick, .. }
-                | CoordCommand::TaskClaim { now_tick, .. }
-                | CoordCommand::TaskHeartbeat { now_tick, .. }
-                | CoordCommand::TaskAck { now_tick, .. }
-                | CoordCommand::TaskNack { now_tick, .. }
-                | CoordCommand::TaskFail { now_tick, .. } => {
-                    *now_tick = tick;
-                }
-                _ => {}
+            if let Some(now_tick) = cmd.now_tick_mut() {
+                *now_tick = tick;
             }
         }
 
@@ -1007,6 +1086,10 @@ impl StateMachine for CoordinationStateMachine {
                         threshold: v.map_or(0, |x| x.threshold),
                     }
                 }
+                CoordCommand::GroupTune { .. } => CoordOutput::GroupTune {
+                    outcome: GroupTuneOutcome::InvalidTuning,
+                    tuning: self.state.tuning.clone(),
+                },
             };
         }
 
@@ -1305,6 +1388,15 @@ impl StateMachine for CoordinationStateMachine {
                     approved: proposal.approved,
                     yes_count,
                     threshold: proposal.threshold,
+                }
+            }
+            CoordCommand::GroupTune { tuning } => {
+                let (next, outcome) = apply_group_tune(&self.state, index, &tuning);
+                let active = next.tuning.clone();
+                self.state = next;
+                CoordOutput::GroupTune {
+                    outcome,
+                    tuning: active,
                 }
             }
         }

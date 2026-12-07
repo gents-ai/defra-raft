@@ -91,14 +91,16 @@ impl RaftMount {
         builder
             .with_stream_protocol(
                 RAFT_RPC_PROTOCOL,
-                Arc::new(RpcStreamHandler {
+                Arc::new(RaftStreamHandler {
                     mount: Arc::clone(self),
+                    read_tail: false,
                 }),
             )
             .with_stream_protocol(
                 RAFT_SNAP_PROTOCOL,
-                Arc::new(SnapStreamHandler {
+                Arc::new(RaftStreamHandler {
                     mount: Arc::clone(self),
+                    read_tail: true,
                 }),
             )
     }
@@ -197,34 +199,23 @@ impl RaftMount {
     }
 }
 
-struct RpcStreamHandler {
+struct RaftStreamHandler {
     mount: Arc<RaftMount>,
+    read_tail: bool,
 }
 
 #[async_trait]
-impl StreamHandler for RpcStreamHandler {
-    async fn handle(&self, stream: &mut InboundStream) {
-        let peer_id = stream.peer.to_string();
-        let bytes = stream.request.release();
-        let _ = stream.send.finish().await;
-        self.mount.dispatch_verified(peer_id, bytes).await;
-    }
-}
-
-struct SnapStreamHandler {
-    mount: Arc<RaftMount>,
-}
-
-#[async_trait]
-impl StreamHandler for SnapStreamHandler {
+impl StreamHandler for RaftStreamHandler {
     async fn handle(&self, stream: &mut InboundStream) {
         let peer_id = stream.peer.to_string();
         let mut bytes = stream.request.release();
-        match stream.recv.read_to_end(MAX_SNAP_BYTES).await {
-            Ok(rest) => bytes.extend_from_slice(&rest),
-            Err(err) => {
-                warn!(peer_id, %err, "dropping truncated or oversized raft snapshot stream");
-                return;
+        if self.read_tail {
+            match stream.recv.read_to_end(MAX_SNAP_BYTES).await {
+                Ok(rest) => bytes.extend_from_slice(&rest),
+                Err(err) => {
+                    warn!(peer_id, %err, "dropping truncated or oversized raft snapshot stream");
+                    return;
+                }
             }
         }
         let _ = stream.send.finish().await;

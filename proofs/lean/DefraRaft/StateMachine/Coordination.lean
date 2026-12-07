@@ -81,10 +81,34 @@ structure DedupEntry where
   outcome : String
   deriving Repr, DecidableEq, BEq, ToJson
 
+/-- Replicated per-group Raft protocol tuning parameters stored inside
+`CoordState` (never leaked onto node boot flags). -/
+structure GroupTuning where
+  tickMs : Nat
+  electionTimeoutMinTicks : Nat
+  electionTimeoutMaxTicks : Nat
+  heartbeatIntervalTicks : Nat
+  snapshotThresholdEntries : Nat
+  maxEntriesPerAppend : Nat
+  maxAppendBytes : Nat
+  snapshotChunkBytes : Nat
+  deriving Repr, DecidableEq, BEq, ToJson
+
+def GroupTuning.default : GroupTuning :=
+  { tickMs := 50
+  , electionTimeoutMinTicks := 8
+  , electionTimeoutMaxTicks := 16
+  , heartbeatIntervalTicks := 2
+  , snapshotThresholdEntries := 64
+  , maxEntriesPerAppend := 64
+  , maxAppendBytes := 12288
+  , snapshotChunkBytes := 32768 }
+
 structure CoordState where
   lastAppliedIndex : Nat
   clockTick : Nat
   maxFencingToken : Nat
+  tuning : GroupTuning
   kv : List KvEntry
   leases : List LeaseEntry
   barriers : List BarrierEntry
@@ -97,12 +121,18 @@ def CoordState.empty : CoordState :=
   { lastAppliedIndex := 0
   , clockTick := 0
   , maxFencingToken := 0
+  , tuning := GroupTuning.default
   , kv := []
   , leases := []
   , barriers := []
   , votes := []
   , tasks := []
   , dedup := [] }
+
+inductive GroupTuneOutcome where
+  | applied
+  | invalidTuning
+  deriving Repr, DecidableEq, BEq, ToJson
 
 inductive KvCasOutcome where
   | applied
@@ -363,6 +393,31 @@ def applyTaskFail
         let updatedTasks := state.tasks.map (fun x => if x.taskId == taskId then failedTask else x)
         ({ state with lastAppliedIndex := commitIndex, clockTick := nowTick, tasks := updatedTasks }, .acked)
 
+/-- Liveness-safe bounds for replicated per-group Raft tuning parameters.
+Prevents election storms (`electionTimeoutMinTicks ≥ 3 * heartbeatIntervalTicks`
+and `electionTimeoutMaxTicks > electionTimeoutMinTicks`), zero-tick busy loops
+(`tickMs ≥ 10`), and oversized wire frames (`snapshotChunkBytes ≤ 131072`). -/
+def validateGroupTuning (t : GroupTuning) : Bool :=
+  t.tickMs >= 10 && t.tickMs <= 5000 &&
+  t.heartbeatIntervalTicks >= 1 && t.heartbeatIntervalTicks <= 1000 &&
+  t.electionTimeoutMinTicks >= 3 * t.heartbeatIntervalTicks && t.electionTimeoutMinTicks <= 10000 &&
+  t.electionTimeoutMaxTicks > t.electionTimeoutMinTicks && t.electionTimeoutMaxTicks <= 20000 &&
+  t.snapshotThresholdEntries >= 16 && t.snapshotThresholdEntries <= 1000000 &&
+  t.maxEntriesPerAppend >= 1 && t.maxEntriesPerAppend <= 4096 &&
+  t.maxAppendBytes >= 1024 && t.maxAppendBytes <= 1048576 &&
+  t.snapshotChunkBytes >= 256 && t.snapshotChunkBytes <= 131072
+
+/-- Pure live Raft group tuning update at committed `commitIndex`.
+Invalid bounds are rejected deterministically without mutating `state.tuning`. -/
+def applyGroupTune
+    (state : CoordState)
+    (commitIndex : Nat)
+    (tuning : GroupTuning) : CoordState × GroupTuneOutcome :=
+  if validateGroupTuning tuning then
+    ({ state with lastAppliedIndex := commitIndex, tuning := tuning }, .applied)
+  else
+    ({ state with lastAppliedIndex := commitIndex }, .invalidTuning)
+
 /-- Pure Swarm `k`-of-`n` Barrier arrival. -/
 def applyBarrierArrive
     (state : CoordState)
@@ -494,6 +549,37 @@ theorem lock_renew_rejects_stale_token
   have hbne : (l.fencingToken != presentedToken) = true := by
     simp [bne_iff_ne, hneq]
   simp [hfind, hbne]
+
+theorem default_tuning_valid : validateGroupTuning GroupTuning.default = true := by
+  decide
+
+theorem valid_tuning_preserves_liveness_invariants (t : GroupTuning)
+    (h : validateGroupTuning t = true) :
+    t.tickMs ≥ 10 ∧
+    t.heartbeatIntervalTicks ≥ 1 ∧
+    t.electionTimeoutMinTicks ≥ 3 * t.heartbeatIntervalTicks ∧
+    t.electionTimeoutMaxTicks > t.electionTimeoutMinTicks ∧
+    t.snapshotChunkBytes ≥ 256 ∧
+    t.snapshotChunkBytes ≤ 131072 := by
+  unfold validateGroupTuning at h
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+  omega
+
+theorem group_tune_rejects_invalid_preserves_tuning
+    (state : CoordState) (commitIndex : Nat) (t : GroupTuning)
+    (h : validateGroupTuning t = false) :
+    let res := applyGroupTune state commitIndex t
+    res.2 = .invalidTuning ∧ res.1.tuning = state.tuning := by
+  unfold applyGroupTune
+  simp [h]
+
+theorem group_tune_applies_valid
+    (state : CoordState) (commitIndex : Nat) (t : GroupTuning)
+    (h : validateGroupTuning t = true) :
+    let res := applyGroupTune state commitIndex t
+    res.2 = .applied ∧ res.1.tuning = t ∧ res.1.lastAppliedIndex = commitIndex := by
+  unfold applyGroupTune
+  simp [h]
 
 -- ============================================================================
 -- Conformance Families (replayed 1:1 against `defra-raft-core`)
@@ -818,6 +904,59 @@ def barrierArriveFamily : Conformance.Family BarrierArriveInput BarrierArriveRes
       let (newState, released) :=
         applyBarrierArrive i.state i.commitIndex i.name i.participantDid i.payload i.requiredCount
       { released, newState }
+  }
+
+structure GroupTuneInput where
+  state : CoordState
+  commitIndex : Nat
+  tuning : GroupTuning
+  deriving Repr, ToJson
+
+structure GroupTuneResult where
+  outcome : GroupTuneOutcome
+  newState : CoordState
+  deriving Repr, ToJson
+
+@[conformance_family]
+def groupTuneFamily : Conformance.Family GroupTuneInput GroupTuneResult :=
+  let fastTuning : GroupTuning :=
+    { GroupTuning.default with
+      tickMs := 25
+      heartbeatIntervalTicks := 2
+      electionTimeoutMinTicks := 6
+      electionTimeoutMaxTicks := 12
+      snapshotThresholdEntries := 32
+      snapshotChunkBytes := 256 }
+  let wanTuning : GroupTuning :=
+    { GroupTuning.default with
+      tickMs := 200
+      heartbeatIntervalTicks := 3
+      electionTimeoutMinTicks := 12
+      electionTimeoutMaxTicks := 24
+      snapshotThresholdEntries := 512
+      maxEntriesPerAppend := 128
+      maxAppendBytes := 65536
+      snapshotChunkBytes := 65536 }
+  let badElectionStorm : GroupTuning :=
+    { GroupTuning.default with heartbeatIntervalTicks := 5, electionTimeoutMinTicks := 10, electionTimeoutMaxTicks := 20 }
+  let badEqualBounds : GroupTuning :=
+    { GroupTuning.default with electionTimeoutMinTicks := 10, electionTimeoutMaxTicks := 10 }
+  let badTickTooFast : GroupTuning :=
+    { GroupTuning.default with tickMs := 5 }
+  let badChunkTooBig : GroupTuning :=
+    { GroupTuning.default with snapshotChunkBytes := 262144 }
+  let (s1, _) := applyGroupTune CoordState.empty 4 fastTuning
+  { inputs :=
+      [ { state := CoordState.empty, commitIndex := 4, tuning := fastTuning }
+      , { state := s1, commitIndex := 5, tuning := wanTuning }
+      , { state := s1, commitIndex := 6, tuning := badElectionStorm }
+      , { state := s1, commitIndex := 7, tuning := badEqualBounds }
+      , { state := s1, commitIndex := 8, tuning := badTickTooFast }
+      , { state := s1, commitIndex := 9, tuning := badChunkTooBig }
+      ]
+  , model := fun i =>
+      let (newState, outcome) := applyGroupTune i.state i.commitIndex i.tuning
+      { outcome, newState }
   }
 
 end CoordinationSM

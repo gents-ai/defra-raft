@@ -421,6 +421,7 @@
         <div class="quick-prompts" id="quickPrompts">
           <button type="button" class="quick-chip" data-prompt="Call `cluster peers` and `cluster create eval-swarm` with all discovered voters, then check `cluster status eval-swarm`.">Bootstrap Cluster</button>
           <button type="button" class="quick-chip" data-prompt="On eval-swarm, read key `release`, update it via `kv cas` to `v3-human` using its current version, and confirm with `kv get`.">CAS release → v3</button>
+          <button type="button" class="quick-chip" data-prompt="On eval-swarm, inspect `cluster config eval-swarm`, then hot-tune Raft timeouts with `cluster tune eval-swarm` (tick_ms=30, heartbeat_interval_ticks=2, election_timeout_min_ticks=6, election_timeout_max_ticks=12) and confirm the updated config.">Hot-Tune Raft Timeouts</button>
           <button type="button" class="quick-chip" data-prompt="On eval-swarm, list all tasks in queue `amygdala`, claim the next pending task, ack it with result `human-verified`, and report the fencing token.">Claim &amp; Ack Next Task</button>
           <button type="button" class="quick-chip" data-prompt="Run `recovery inspect eval-swarm`. If forked, call `recovery reconcile eval-swarm` to merge both branches and confirm the DAG returns to linear.">Inspect / Reconcile DAG</button>
         </div>
@@ -448,6 +449,10 @@
             <div id="leasePanel"><div class="sm-empty">No lock activity yet.</div></div>
           </div>
           <div class="sm-box full">
+            <h3>Replicated RaftGroupConfig (Live via Raft Log) <span id="configStatus">default</span></h3>
+            <div id="configPanel"><div class="sm-empty">Waiting for cluster creation...</div></div>
+          </div>
+          <div class="sm-box full">
             <h3>Amygdala Durable Task Queue <span id="taskCount">0</span></h3>
             <div id="taskPanel"><div class="sm-empty">No tasks enqueued yet.</div></div>
           </div>
@@ -463,7 +468,7 @@
     <section class="card wide">
       <div class="card-head">
         <h2>Behavioral Scorecard &amp; Independent Disk / Terminal Validation</h2>
-        <span id="scorePill" class="pill">0 / 7 checks</span>
+        <span id="scorePill" class="pill">0 / 8 checks</span>
       </div>
       <div class="card-body">
         <div class="checks-grid" id="checksGrid"></div>
@@ -490,8 +495,9 @@ const API_BASE = window.location.protocol === "file:" ? "http://127.0.0.1:8787" 
 const DEFAULT_CHECKS = [
   { key: "bootstrap", label: "Agent discovered 3 peers & created 3/3 Raft cluster itself" },
   { key: "kv_cas", label: "KV CAS `release=v1` committed across 3-node quorum" },
+  { key: "tuning", label: "Replicated Raft tuning hot-applied via `cluster tune` (zero node-boot flags)" },
   { key: "lock", label: "First-class fenced lock acquired & released (Coordination.lean)" },
-  { key: "task", label: "Amygdala task `job-1` enqueued → claimed → acked" },
+  { key: "task", label: "Amygdala task enqueued → claimed → acked with fencing token" },
   { key: "fork_lca", label: "Agent diagnosed exact real fork heads & LCA" },
   { key: "reconcile_rejoin", label: "Branches merged to LINEAR head, zombie fenced & 3/3 rejoined" },
   { key: "did_stamp", label: "Every RaftCommand principal_did matches Gents agent DID" },
@@ -523,7 +529,7 @@ function emptyState() {
 }
 
 function reduceEvents(events) {
-  const s = emptyState();
+  let s = emptyState();
   const cmdMap = new Map();
   const turnMap = new Map();
   const chapMap = new Map();
@@ -531,7 +537,11 @@ function reduceEvents(events) {
   for (const ev of events) {
     const { kind, data, seq, ts } = ev;
     if (kind === "reset") {
-      return emptyState();
+      s = emptyState();
+      cmdMap.clear();
+      turnMap.clear();
+      chapMap.clear();
+      continue;
     } else if (kind === "run_meta") {
       s.meta = { ...s.meta, ...data };
     } else if (kind === "chapter") {
@@ -985,6 +995,18 @@ function renderStateMachine() {
   }
   document.getElementById("leasePanel").innerHTML = leaseHtml.length ? leaseHtml.join("") : `<div class="sm-empty">No lock activity yet.</div>`;
 
+  // Live Replicated RaftGroupConfig
+  const cfg = s.sm.config;
+  const cfgStatus = document.getElementById("configStatus");
+  const cfgPanel = document.getElementById("configPanel");
+  if (cfg) {
+    cfgStatus.textContent = `${cfg.tick_ms}ms tick`;
+    cfgPanel.innerHTML = `<div class="row-chip"><span>tick=<b>${cfg.tick_ms}ms</b> · hb=<b>${cfg.heartbeat_interval_ticks}</b> · elec=<b>${cfg.election_timeout_min_ticks}..${cfg.election_timeout_max_ticks}</b> · snap_thresh=<b>${cfg.snapshot_threshold_entries}</b> · chunk=<b>${cfg.snapshot_chunk_bytes}B</b></span><span class="pill live">REPLICATED</span></div>`;
+  } else {
+    cfgStatus.textContent = "uninitialized";
+    cfgPanel.innerHTML = `<div class="sm-empty">Waiting for cluster creation...</div>`;
+  }
+
   // Amygdala Task Queue
   document.getElementById("taskPanel").innerHTML = !tasks.length
     ? `<div class="sm-empty">No Amygdala tasks yet.</div>`
@@ -1265,6 +1287,24 @@ async function postJson(url, body = {}) {
   }
 }
 
+let renderScheduled = false;
+function scheduleRender(animatePulse) {
+  if (renderScheduled) return;
+  renderScheduled = true;
+  requestAnimationFrame(() => {
+    renderScheduled = false;
+    try {
+      if (scrubIndex === null) {
+        recomputeAndRender(animatePulse);
+      } else {
+        renderTimeline();
+      }
+    } catch (err) {
+      console.error("render error:", err);
+    }
+  });
+}
+
 function connectSSE() {
   const pill = document.getElementById("ssePill");
   const es = new EventSource(API_BASE + "/api/events");
@@ -1277,14 +1317,14 @@ function connectSSE() {
         scrubIndex = null;
         selected = null;
       } else {
+        const last = eventHistory[eventHistory.length - 1];
+        if (last && ev.seq && ev.seq <= last.seq) return;
         eventHistory.push(ev);
       }
-      if (scrubIndex === null) {
-        recomputeAndRender(true);
-      } else {
-        renderTimeline();
-      }
-    } catch (_) {}
+      scheduleRender(true);
+    } catch (err) {
+      console.error("SSE parse error:", err);
+    }
   };
   es.onerror = () => { pill.className = "pill warn"; pill.textContent = "RECONNECTING"; };
 }

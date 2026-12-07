@@ -1,75 +1,19 @@
 //! Local, non-`@branchable` DefraDB schemas projecting Raft cluster status,
-//! committed KV/Lease views, and document-driven command intake.
+//! replicated per-group tuning config, committed KV/Lease/Task views,
+//! checkpoints, and document-driven command intake.
 //!
-//! Zero `@branchable` collections are used: Raft owns replication and log compaction.
+//! Single-sourced directly from `pack/schemas/raft.graphql`. Zero `@branchable`
+//! collections are used: Raft owns replication and log compaction.
+
+use std::collections::BTreeMap;
 
 use anyhow::{bail, Context, Result};
-use defra_raft_core::{sha256_hex, CheckpointNode, CoordState, Role, TaskStatus};
+use defra_raft_core::{sha256_hex, CheckpointNode, CoordState, GroupTuning, Role, TaskStatus};
 use serde::{Deserialize, Serialize};
 
 use crate::engine::GroupStatus;
 
-pub const RAFT_SCHEMA_SDL: &str = r#"
-type RaftGroupStatus {
-  group_id: String
-  self_did: String
-  role: String
-  term: Int
-  leader_did: String
-  commit_index: Int
-  applied_index: Int
-  voters_json: String
-  learners_json: String
-}
-
-type RaftKvView {
-  group_id: String
-  key: String
-  value: String
-  version: Int
-}
-
-type RaftLeaseView {
-  group_id: String
-  name: String
-  holder_did: String
-  fencing_token: Int
-  expires_at_tick: Int
-}
-
-type RaftTaskView {
-  group_id: String
-  task_id: String
-  queue: String
-  payload: String
-  status: String
-  holder_did: String
-  fencing_token: Int
-  lease_expires_at_tick: Int
-  attempts: Int
-  result: String
-}
-
-type RaftCommand {
-  group_id: String
-  request_id: String
-  principal_did: String
-  command_json: String
-  status: String
-  result_json: String
-}
-
-type RaftCheckpoint {
-  group_id: String
-  checkpoint_id: String
-  parent_checkpoint_id: String
-  term: Int
-  last_index: Int
-  voters_json: String
-  state_sha256: String
-  state_json: String
-}
-"#;
+const PACK_SCHEMA_SDL: &str = include_str!("../../../pack/schemas/raft.graphql");
 
 pub fn escape_gql(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -90,97 +34,34 @@ pub fn escape_gql(s: &str) -> String {
     out
 }
 
-const SCHEMA_PARTS: &[(&str, &str)] = &[
-    (
-        "RaftGroupStatus",
-        r#"
-type RaftGroupStatus {
-  group_id: String
-  self_did: String
-  role: String
-  term: Int
-  leader_did: String
-  commit_index: Int
-  applied_index: Int
-  voters_json: String
-  learners_json: String
+/// Split `pack/schemas/raft.graphql` into individual `(CollectionName, sdl)` blocks.
+fn schema_blocks() -> Vec<(&'static str, String)> {
+    let mut blocks = Vec::new();
+    let mut cur_name: Option<&'static str> = None;
+    let mut cur_sdl = String::new();
+    for line in PACK_SCHEMA_SDL.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("type ") {
+            if let Some(name) = cur_name.take() {
+                blocks.push((name, std::mem::take(&mut cur_sdl)));
+            }
+            cur_name = rest.split_whitespace().next();
+        }
+        if cur_name.is_some() {
+            cur_sdl.push_str(line);
+            cur_sdl.push('\n');
+        }
+    }
+    if let Some(name) = cur_name {
+        blocks.push((name, cur_sdl));
+    }
+    blocks
 }
-"#,
-    ),
-    (
-        "RaftKvView",
-        r#"
-type RaftKvView {
-  group_id: String
-  key: String
-  value: String
-  version: Int
-}
-"#,
-    ),
-    (
-        "RaftLeaseView",
-        r#"
-type RaftLeaseView {
-  group_id: String
-  name: String
-  holder_did: String
-  fencing_token: Int
-  expires_at_tick: Int
-}
-"#,
-    ),
-    (
-        "RaftTaskView",
-        r#"
-type RaftTaskView {
-  group_id: String
-  task_id: String
-  queue: String
-  payload: String
-  status: String
-  holder_did: String
-  fencing_token: Int
-  lease_expires_at_tick: Int
-  attempts: Int
-  result: String
-}
-"#,
-    ),
-    (
-        "RaftCommand",
-        r#"
-type RaftCommand {
-  group_id: String
-  request_id: String
-  principal_did: String
-  command_json: String
-  status: String
-  result_json: String
-}
-"#,
-    ),
-    (
-        "RaftCheckpoint",
-        r#"
-type RaftCheckpoint {
-  group_id: String
-  checkpoint_id: String
-  parent_checkpoint_id: String
-  term: Int
-  last_index: Int
-  voters_json: String
-  state_sha256: String
-  state_json: String
-}
-"#,
-    ),
-];
 
 pub async fn ensure_raft_schemas(node: &defra_node::Node) -> Result<()> {
-    for &(name, sdl) in SCHEMA_PARTS {
+    for (name, sdl) in schema_blocks() {
         if node.get_collection(name)?.is_none() {
-            node.add_collection(sdl).await?;
+            node.add_collection(&sdl).await?;
         }
     }
     Ok(())
@@ -204,254 +85,239 @@ fn role_str(role: Role) -> &'static str {
     }
 }
 
-/// Upsert local non-`@branchable` `RaftGroupStatus` document in DefraDB so
-/// agents, packs, and GraphQL clients observe live Raft status natively.
-pub async fn project_group_status(node: &defra_node::Node, status: &GroupStatus) -> Result<()> {
-    let gid = escape_gql(&status.group_id);
-    let query = format!(
-        r#"query {{ RaftGroupStatus(filter: {{ group_id: {{ _eq: "{gid}" }} }}) {{ _docID }} }}"#
+async fn upsert_group_singleton(
+    node: &defra_node::Node,
+    collection: &str,
+    group_id: &str,
+    fields_body: &str,
+) -> Result<()> {
+    let gid = escape_gql(group_id);
+    let q = format!(
+        r#"query {{ {collection}(filter: {{ group_id: {{ _eq: "{gid}" }} }}) {{ _docID }} }}"#
     );
-    let resp = node.execute(&query).await;
+    let resp = node.execute(&q).await;
     if resp.has_errors() {
-        bail!("query RaftGroupStatus failed: {:?}", resp.errors);
+        bail!("query {collection} failed: {:?}", resp.errors);
     }
     let existing_id = resp
         .data
         .as_ref()
-        .and_then(|d| d.get("RaftGroupStatus"))
+        .and_then(|d| d.get(collection))
         .and_then(|v| v.as_array())
         .and_then(|arr| arr.first())
         .and_then(|row| row.get("_docID"))
-        .and_then(|v| v.as_str())
-        .map(str::to_owned);
-
-    let voters_json = escape_gql(&serde_json::to_string(&status.voters)?);
-    let learners_json = escape_gql(&serde_json::to_string(&status.learners)?);
-    let leader_did = escape_gql(status.leader_did.as_deref().unwrap_or(""));
-    let self_did = escape_gql(&status.self_did);
-    let role = role_str(status.role);
-
+        .and_then(|v| v.as_str());
     let mutation = match existing_id {
         Some(doc_id) => format!(
-            r#"mutation {{ update_RaftGroupStatus(docID: "{doc_id}", input: {{
-                self_did: "{self_did}",
-                role: "{role}",
-                term: {term},
-                leader_did: "{leader_did}",
-                commit_index: {commit},
-                applied_index: {applied},
-                voters_json: "{voters_json}",
-                learners_json: "{learners_json}"
-            }}) {{ _docID }} }}"#,
-            term = status.term,
-            commit = status.commit_index,
-            applied = status.applied_index,
+            r#"mutation {{ update_{collection}(docID: "{doc_id}", input: {{ {fields_body} }}) {{ _docID }} }}"#
         ),
         None => format!(
-            r#"mutation {{ create_RaftGroupStatus(input: {{
-                group_id: "{gid}",
-                self_did: "{self_did}",
-                role: "{role}",
-                term: {term},
-                leader_did: "{leader_did}",
-                commit_index: {commit},
-                applied_index: {applied},
-                voters_json: "{voters_json}",
-                learners_json: "{learners_json}"
-            }}) {{ _docID }} }}"#,
-            term = status.term,
-            commit = status.commit_index,
-            applied = status.applied_index,
+            r#"mutation {{ create_{collection}(input: {{ group_id: "{gid}", {fields_body} }}) {{ _docID }} }}"#
         ),
     };
     let res = node.execute(&mutation).await;
     if res.has_errors() {
-        bail!("project RaftGroupStatus failed: {:?}", res.errors);
+        bail!("project {collection} failed: {:?}", res.errors);
     }
     Ok(())
 }
 
-/// Reconcile committed KV & Lease state into local non-`@branchable` DefraDB views,
-/// including deleting removed keys and released leases so stale rows never linger.
+/// Generic reconciler for per-group keyed view collections (`RaftKvView`, `RaftLeaseView`, `RaftTaskView`).
+/// Upserts every desired item, deletes duplicate rows for the same key, and removes stale keys.
+async fn reconcile_view_rows<T>(
+    node: &defra_node::Node,
+    (collection, key_field): (&str, &str),
+    group_id: &str,
+    items: &[T],
+    key_of: impl Fn(&T) -> &str,
+    update_fields: impl Fn(&T) -> String,
+    create_fields: impl Fn(&T) -> String,
+) {
+    let gid = escape_gql(group_id);
+    let q = format!(
+        r#"query {{ {collection}(filter: {{ group_id: {{ _eq: "{gid}" }} }}) {{ _docID {key_field} }} }}"#
+    );
+    let resp = node.execute(&q).await;
+    if resp.has_errors() {
+        return;
+    }
+    let mut existing: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    if let Some(rows) = resp
+        .data
+        .as_ref()
+        .and_then(|d| d.get(collection))
+        .and_then(|x| x.as_array())
+    {
+        for row in rows {
+            if let (Some(id), Some(k)) = (
+                row.get("_docID").and_then(|v| v.as_str()),
+                row.get(key_field).and_then(|v| v.as_str()),
+            ) {
+                existing.entry(k.to_owned()).or_default().push(id.to_owned());
+            }
+        }
+    }
+    for item in items {
+        let ids = existing.remove(key_of(item)).unwrap_or_default();
+        let mutation = match ids.first() {
+            Some(id) => format!(
+                r#"mutation {{ update_{collection}(docID: "{id}", input: {{ {} }}) {{ _docID }} }}"#,
+                update_fields(item)
+            ),
+            None => format!(
+                r#"mutation {{ create_{collection}(input: {{ group_id: "{gid}", {} }}) {{ _docID }} }}"#,
+                create_fields(item)
+            ),
+        };
+        let _ = node.execute(&mutation).await;
+        for dup_id in ids.into_iter().skip(1) {
+            let m = format!(r#"mutation {{ delete_{collection}(docID: "{dup_id}") {{ _docID }} }}"#);
+            let _ = node.execute(&m).await;
+        }
+    }
+    for stale_ids in existing.into_values() {
+        for stale_id in stale_ids {
+            let m = format!(r#"mutation {{ delete_{collection}(docID: "{stale_id}") {{ _docID }} }}"#);
+            let _ = node.execute(&m).await;
+        }
+    }
+}
+
+/// Upsert local non-`@branchable` `RaftGroupStatus` document in DefraDB so
+/// agents, packs, and GraphQL clients observe live Raft status natively.
+pub async fn project_group_status(node: &defra_node::Node, status: &GroupStatus) -> Result<()> {
+    let body = format!(
+        r#"self_did: "{}", role: "{}", term: {}, leader_did: "{}", commit_index: {}, applied_index: {}, voters_json: "{}", learners_json: "{}""#,
+        escape_gql(&status.self_did),
+        role_str(status.role),
+        status.term,
+        escape_gql(status.leader_did.as_deref().unwrap_or("")),
+        status.commit_index,
+        status.applied_index,
+        escape_gql(&serde_json::to_string(&status.voters)?),
+        escape_gql(&serde_json::to_string(&status.learners)?),
+    );
+    upsert_group_singleton(node, "RaftGroupStatus", &status.group_id, &body).await
+}
+
+/// Upsert local non-`@branchable` `RaftGroupConfig` document reflecting the group's
+/// replicated `GroupTuning`.
+pub async fn project_group_config(
+    node: &defra_node::Node,
+    group_id: &str,
+    tuning: &GroupTuning,
+) -> Result<()> {
+    let body = format!(
+        "tick_ms: {}, election_timeout_min_ticks: {}, election_timeout_max_ticks: {}, heartbeat_interval_ticks: {}, snapshot_threshold_entries: {}, max_entries_per_append: {}, max_append_bytes: {}, snapshot_chunk_bytes: {}",
+        tuning.tick_ms.min(i64::MAX as u64),
+        tuning.election_timeout_min_ticks.min(i64::MAX as u64),
+        tuning.election_timeout_max_ticks.min(i64::MAX as u64),
+        tuning.heartbeat_interval_ticks.min(i64::MAX as u64),
+        tuning.snapshot_threshold_entries.min(i64::MAX as u64),
+        tuning.max_entries_per_append.min(i64::MAX as u64),
+        tuning.max_append_bytes.min(i64::MAX as u64),
+        tuning.snapshot_chunk_bytes.min(i64::MAX as u64),
+    );
+    upsert_group_singleton(node, "RaftGroupConfig", group_id, &body).await
+}
+
+/// Reconcile committed tuning, KV, Lease, and Task state into local non-`@branchable`
+/// DefraDB views, deleting removed keys/leases/tasks so stale rows never linger.
 pub async fn project_coord_state(
     node: &defra_node::Node,
     group_id: &str,
     state: &CoordState,
 ) -> Result<()> {
-    let gid = escape_gql(group_id);
+    let _ = project_group_config(node, group_id, &state.tuning).await;
 
-    // Reconcile KV rows (upsert present keys, delete removed or duplicate keys).
-    let q_kv = format!(
-        r#"query {{ RaftKvView(filter: {{ group_id: {{ _eq: "{gid}" }} }}) {{ _docID key }} }}"#
-    );
-    let resp_kv = node.execute(&q_kv).await;
-    if !resp_kv.has_errors() {
-        let mut existing_kv: std::collections::BTreeMap<String, Vec<String>> =
-            std::collections::BTreeMap::new();
-        if let Some(rows) = resp_kv
-            .data
-            .as_ref()
-            .and_then(|d| d.get("RaftKvView"))
-            .and_then(|x| x.as_array())
-        {
-            for row in rows {
-                if let (Some(id), Some(k)) = (
-                    row.get("_docID").and_then(|v| v.as_str()),
-                    row.get("key").and_then(|v| v.as_str()),
-                ) {
-                    existing_kv.entry(k.to_owned()).or_default().push(id.to_owned());
-                }
-            }
-        }
-        for entry in &state.kv {
-            let k = escape_gql(&entry.key);
-            let v = escape_gql(&entry.value);
-            let ids = existing_kv.remove(&entry.key).unwrap_or_default();
-            let primary = ids.first().cloned();
-            let m = match primary {
-                Some(id) => format!(
-                    r#"mutation {{ update_RaftKvView(docID: "{id}", input: {{ value: "{v}", version: {ver} }}) {{ _docID }} }}"#,
-                    ver = entry.version.min(i64::MAX as u64)
-                ),
-                None => format!(
-                    r#"mutation {{ create_RaftKvView(input: {{ group_id: "{gid}", key: "{k}", value: "{v}", version: {ver} }}) {{ _docID }} }}"#,
-                    ver = entry.version.min(i64::MAX as u64)
-                ),
-            };
-            let _ = node.execute(&m).await;
-            for dup_id in ids.into_iter().skip(1) {
-                let m = format!(r#"mutation {{ delete_RaftKvView(docID: "{dup_id}") {{ _docID }} }}"#);
-                let _ = node.execute(&m).await;
-            }
-        }
-        for stale_ids in existing_kv.into_values() {
-            for stale_id in stale_ids {
-                let m = format!(r#"mutation {{ delete_RaftKvView(docID: "{stale_id}") {{ _docID }} }}"#);
-                let _ = node.execute(&m).await;
-            }
-        }
-    }
+    reconcile_view_rows(
+        node,
+        ("RaftKvView", "key"),
+        group_id,
+        &state.kv,
+        |e| &e.key,
+        |e| {
+            format!(
+                r#"value: "{}", version: {}"#,
+                escape_gql(&e.value),
+                e.version.min(i64::MAX as u64)
+            )
+        },
+        |e| {
+            format!(
+                r#"key: "{}", value: "{}", version: {}"#,
+                escape_gql(&e.key),
+                escape_gql(&e.value),
+                e.version.min(i64::MAX as u64)
+            )
+        },
+    )
+    .await;
 
-    // Reconcile Lease rows (upsert active leases, delete released or duplicate leases).
-    let q_lease = format!(
-        r#"query {{ RaftLeaseView(filter: {{ group_id: {{ _eq: "{gid}" }} }}) {{ _docID name }} }}"#
-    );
-    let resp_lease = node.execute(&q_lease).await;
-    if !resp_lease.has_errors() {
-        let mut existing_leases: std::collections::BTreeMap<String, Vec<String>> =
-            std::collections::BTreeMap::new();
-        if let Some(rows) = resp_lease
-            .data
-            .as_ref()
-            .and_then(|d| d.get("RaftLeaseView"))
-            .and_then(|x| x.as_array())
-        {
-            for row in rows {
-                if let (Some(id), Some(n)) = (
-                    row.get("_docID").and_then(|v| v.as_str()),
-                    row.get("name").and_then(|v| v.as_str()),
-                ) {
-                    existing_leases.entry(n.to_owned()).or_default().push(id.to_owned());
-                }
-            }
-        }
-        for lease in &state.leases {
-            let n = escape_gql(&lease.name);
-            let holder = escape_gql(&lease.holder_did);
-            let ids = existing_leases.remove(&lease.name).unwrap_or_default();
-            let primary = ids.first().cloned();
-            let m = match primary {
-                Some(id) => format!(
-                    r#"mutation {{ update_RaftLeaseView(docID: "{id}", input: {{ holder_did: "{holder}", fencing_token: {tok}, expires_at_tick: {exp} }}) {{ _docID }} }}"#,
-                    tok = lease.fencing_token.min(i64::MAX as u64),
-                    exp = lease.expires_at_tick.min(i64::MAX as u64),
-                ),
-                None => format!(
-                    r#"mutation {{ create_RaftLeaseView(input: {{ group_id: "{gid}", name: "{n}", holder_did: "{holder}", fencing_token: {tok}, expires_at_tick: {exp} }}) {{ _docID }} }}"#,
-                    tok = lease.fencing_token.min(i64::MAX as u64),
-                    exp = lease.expires_at_tick.min(i64::MAX as u64),
-                ),
-            };
-            let _ = node.execute(&m).await;
-            for dup_id in ids.into_iter().skip(1) {
-                let m = format!(r#"mutation {{ delete_RaftLeaseView(docID: "{dup_id}") {{ _docID }} }}"#);
-                let _ = node.execute(&m).await;
-            }
-        }
-        for stale_ids in existing_leases.into_values() {
-            for stale_id in stale_ids {
-                let m = format!(r#"mutation {{ delete_RaftLeaseView(docID: "{stale_id}") {{ _docID }} }}"#);
-                let _ = node.execute(&m).await;
-            }
-        }
-    }
+    reconcile_view_rows(
+        node,
+        ("RaftLeaseView", "name"),
+        group_id,
+        &state.leases,
+        |l| &l.name,
+        |l| {
+            format!(
+                r#"holder_did: "{}", fencing_token: {}, expires_at_tick: {}"#,
+                escape_gql(&l.holder_did),
+                l.fencing_token.min(i64::MAX as u64),
+                l.expires_at_tick.min(i64::MAX as u64),
+            )
+        },
+        |l| {
+            format!(
+                r#"name: "{}", holder_did: "{}", fencing_token: {}, expires_at_tick: {}"#,
+                escape_gql(&l.name),
+                escape_gql(&l.holder_did),
+                l.fencing_token.min(i64::MAX as u64),
+                l.expires_at_tick.min(i64::MAX as u64),
+            )
+        },
+    )
+    .await;
 
-    // Reconcile Durable Task Queue rows (upsert tasks, delete removed or duplicate tasks).
-    let q_tasks = format!(
-        r#"query {{ RaftTaskView(filter: {{ group_id: {{ _eq: "{gid}" }} }}) {{ _docID task_id }} }}"#
-    );
-    let resp_tasks = node.execute(&q_tasks).await;
-    if !resp_tasks.has_errors() {
-        let mut existing_tasks: std::collections::BTreeMap<String, Vec<String>> =
-            std::collections::BTreeMap::new();
-        if let Some(rows) = resp_tasks
-            .data
-            .as_ref()
-            .and_then(|d| d.get("RaftTaskView"))
-            .and_then(|x| x.as_array())
-        {
-            for row in rows {
-                if let (Some(id), Some(tid)) = (
-                    row.get("_docID").and_then(|v| v.as_str()),
-                    row.get("task_id").and_then(|v| v.as_str()),
-                ) {
-                    existing_tasks.entry(tid.to_owned()).or_default().push(id.to_owned());
-                }
-            }
-        }
-        for task in &state.tasks {
-            let tid = escape_gql(&task.task_id);
-            let queue = escape_gql(&task.queue);
-            let payload = escape_gql(&task.payload);
-            let status = task_status_str(task.status);
-            let holder = escape_gql(task.holder_did.as_deref().unwrap_or(""));
-            let result = escape_gql(&task.result);
-            let ids = existing_tasks.remove(&task.task_id).unwrap_or_default();
-            let primary = ids.first().cloned();
-            let m = match primary {
-                Some(id) => format!(
-                    r#"mutation {{ update_RaftTaskView(docID: "{id}", input: {{ status: "{status}", holder_did: "{holder}", fencing_token: {tok}, lease_expires_at_tick: {exp}, attempts: {att}, result: "{result}" }}) {{ _docID }} }}"#,
-                    tok = task.fencing_token.min(i64::MAX as u64),
-                    exp = task.lease_expires_at_tick.min(i64::MAX as u64),
-                    att = task.attempts.min(i64::MAX as u64),
-                ),
-                None => format!(
-                    r#"mutation {{ create_RaftTaskView(input: {{ group_id: "{gid}", task_id: "{tid}", queue: "{queue}", payload: "{payload}", status: "{status}", holder_did: "{holder}", fencing_token: {tok}, lease_expires_at_tick: {exp}, attempts: {att}, result: "{result}" }}) {{ _docID }} }}"#,
-                    tok = task.fencing_token.min(i64::MAX as u64),
-                    exp = task.lease_expires_at_tick.min(i64::MAX as u64),
-                    att = task.attempts.min(i64::MAX as u64),
-                ),
-            };
-            let _ = node.execute(&m).await;
-            for dup_id in ids.into_iter().skip(1) {
-                let m = format!(r#"mutation {{ delete_RaftTaskView(docID: "{dup_id}") {{ _docID }} }}"#);
-                let _ = node.execute(&m).await;
-            }
-        }
-        for stale_ids in existing_tasks.into_values() {
-            for stale_id in stale_ids {
-                let m = format!(r#"mutation {{ delete_RaftTaskView(docID: "{stale_id}") {{ _docID }} }}"#);
-                let _ = node.execute(&m).await;
-            }
-        }
-    }
+    reconcile_view_rows(
+        node,
+        ("RaftTaskView", "task_id"),
+        group_id,
+        &state.tasks,
+        |t| &t.task_id,
+        |t| {
+            format!(
+                r#"status: "{}", holder_did: "{}", fencing_token: {}, lease_expires_at_tick: {}, attempts: {}, result: "{}""#,
+                task_status_str(t.status),
+                escape_gql(t.holder_did.as_deref().unwrap_or("")),
+                t.fencing_token.min(i64::MAX as u64),
+                t.lease_expires_at_tick.min(i64::MAX as u64),
+                t.attempts.min(i64::MAX as u64),
+                escape_gql(&t.result),
+            )
+        },
+        |t| {
+            format!(
+                r#"task_id: "{}", queue: "{}", payload: "{}", status: "{}", holder_did: "{}", fencing_token: {}, lease_expires_at_tick: {}, attempts: {}, result: "{}""#,
+                escape_gql(&t.task_id),
+                escape_gql(&t.queue),
+                escape_gql(&t.payload),
+                task_status_str(t.status),
+                escape_gql(t.holder_did.as_deref().unwrap_or("")),
+                t.fencing_token.min(i64::MAX as u64),
+                t.lease_expires_at_tick.min(i64::MAX as u64),
+                t.attempts.min(i64::MAX as u64),
+                escape_gql(&t.result),
+            )
+        },
+    )
+    .await;
+
     Ok(())
 }
 
 /// Content-addressed Raft checkpoint anchored in DefraDB's Merkle-DAG.
-/// Checkpoints are immutable causal vertices (`checkpoint_id -> parent_id`)
-/// that expose exact fork lineage and lowest common ancestors across surviving
-/// peers in the event of catastrophic quorum loss or accidental dual recovery.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredCheckpoint {
     pub checkpoint_id: String,
@@ -465,6 +331,36 @@ pub struct StoredCheckpoint {
 }
 
 impl StoredCheckpoint {
+    pub fn build(
+        group_id: String,
+        parent_ids: Vec<String>,
+        term: u64,
+        last_index: u64,
+        voters: Vec<String>,
+        state: &CoordState,
+    ) -> Result<Self> {
+        let state_json = serde_json::to_string(state)?;
+        let state_sha256 = sha256_hex(state_json.as_bytes());
+        let checkpoint_id = compute_checkpoint_id(
+            &group_id,
+            &parent_ids,
+            term,
+            last_index,
+            &voters,
+            &state_sha256,
+        );
+        Ok(Self {
+            checkpoint_id,
+            parent_ids,
+            group_id,
+            term,
+            last_index,
+            voters,
+            state_sha256,
+            state_json,
+        })
+    }
+
     pub fn to_node(&self) -> CheckpointNode {
         CheckpointNode {
             checkpoint_id: self.checkpoint_id.clone(),
@@ -523,34 +419,24 @@ pub async fn anchor_checkpoint(node: &defra_node::Node, cp: &StoredCheckpoint) -
         r#"query {{ RaftCheckpoint(filter: {{ group_id: {{ _eq: "{gid}" }}, checkpoint_id: {{ _eq: "{cid}" }} }}) {{ _docID }} }}"#
     );
     let existing = node.execute(&q).await;
-    if !existing.has_errors() {
-        let already = existing
+    if !existing.has_errors()
+        && existing
             .data
             .as_ref()
             .and_then(|d| d.get("RaftCheckpoint"))
             .and_then(|v| v.as_array())
-            .is_some_and(|a| !a.is_empty());
-        if already {
-            return Ok(());
-        }
+            .is_some_and(|a| !a.is_empty())
+    {
+        return Ok(());
     }
-    let parent = escape_gql(&cp.parent_ids.join(","));
-    let voters_json = escape_gql(&serde_json::to_string(&cp.voters)?);
-    let sha = escape_gql(&cp.state_sha256);
-    let state_json = escape_gql(&cp.state_json);
     let m = format!(
-        r#"mutation {{ create_RaftCheckpoint(input: {{
-            group_id: "{gid}",
-            checkpoint_id: "{cid}",
-            parent_checkpoint_id: "{parent}",
-            term: {term},
-            last_index: {last_index},
-            voters_json: "{voters_json}",
-            state_sha256: "{sha}",
-            state_json: "{state_json}"
-        }}) {{ _docID }} }}"#,
-        term = cp.term.min(i64::MAX as u64),
-        last_index = cp.last_index.min(i64::MAX as u64),
+        r#"mutation {{ create_RaftCheckpoint(input: {{ group_id: "{gid}", checkpoint_id: "{cid}", parent_checkpoint_id: "{}", term: {}, last_index: {}, voters_json: "{}", state_sha256: "{}", state_json: "{}" }}) {{ _docID }} }}"#,
+        escape_gql(&cp.parent_ids.join(",")),
+        cp.term.min(i64::MAX as u64),
+        cp.last_index.min(i64::MAX as u64),
+        escape_gql(&serde_json::to_string(&cp.voters)?),
+        escape_gql(&cp.state_sha256),
+        escape_gql(&cp.state_json),
     );
     let res = node.execute(&m).await;
     if res.has_errors() {
@@ -573,8 +459,7 @@ pub async fn list_checkpoints(
     if res.has_errors() {
         bail!("query RaftCheckpoint failed: {:?}", res.errors);
     }
-    let mut by_id: std::collections::BTreeMap<String, StoredCheckpoint> =
-        std::collections::BTreeMap::new();
+    let mut by_id: BTreeMap<String, StoredCheckpoint> = BTreeMap::new();
     if let Some(rows) = res
         .data
         .as_ref()
@@ -585,42 +470,37 @@ pub async fn list_checkpoints(
             let Some(cid) = row.get("checkpoint_id").and_then(|v| v.as_str()) else {
                 continue;
             };
-            let parent_raw = row
+            let parent_ids = row
                 .get("parent_checkpoint_id")
                 .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let parent_ids: Vec<String> = parent_raw
+                .unwrap_or("")
                 .split(',')
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
                 .collect();
-            let term = row.get("term").and_then(|v| v.as_u64()).unwrap_or(0);
-            let last_index = row.get("last_index").and_then(|v| v.as_u64()).unwrap_or(0);
-            let voters: Vec<String> = row
+            let voters = row
                 .get("voters_json")
                 .and_then(|v| v.as_str())
                 .and_then(|s| serde_json::from_str(s).ok())
                 .unwrap_or_default();
-            let state_sha256 = row
-                .get("state_sha256")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_owned();
-            let state_json = row
-                .get("state_json")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_owned();
             by_id.entry(cid.to_owned()).or_insert(StoredCheckpoint {
                 checkpoint_id: cid.to_owned(),
                 parent_ids,
                 group_id: group_id.to_owned(),
-                term,
-                last_index,
+                term: row.get("term").and_then(|v| v.as_u64()).unwrap_or(0),
+                last_index: row.get("last_index").and_then(|v| v.as_u64()).unwrap_or(0),
                 voters,
-                state_sha256,
-                state_json,
+                state_sha256: row
+                    .get("state_sha256")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_owned(),
+                state_json: row
+                    .get("state_json")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_owned(),
             });
         }
     }

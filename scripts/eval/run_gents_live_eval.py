@@ -1,18 +1,6 @@
 #!/usr/bin/env python3
-"""Live-inference Gents eval driving the full `gents/defra_raft` lifecycle.
-
-Boots:
-  1. A real 3-process `defra-raft` Multi-Raft cluster (`N0`, `N1`, `N2`).
-  2. A real isolated `gents` node (`gents init` + `gents runtime server` in a
-     throwaway `--home`, never touching `~/.gents`) with our freshly built
-     `gents/defra_raft` `.pack` installed and wired to the default agent.
-  3. An authenticated DefraDB document bridge (`gents utils data query/write`)
-     forwarding `RaftCommand` docs written by the live Gents agent into the real
-     3-node Raft cluster and projecting `RaftGroupStatus`, `RaftKvView`,
-     `RaftLeaseView`, `RaftTaskView`, and `RaftCheckpoint` back into Gents.
-  4. Two live-inference turns (`gents -p ...`) grading real committed Raft
-     state, Gents cryptographic `principal_did` stamping, and DAG fork-lineage
-     diagnosis.
+"""Live-inference Gents eval driving the full `gents/defra_raft` lifecycle,
+plus shared process/bridge/boot helpers reused by `visualizer.py`.
 """
 
 import json
@@ -67,7 +55,6 @@ def parse_json_output(text: str):
     try:
         return json.loads(text)
     except json.JSONDecodeError:
-        # Some CLI commands print progress lines before the final JSON object.
         idx = text.rfind("\n{")
         if idx != -1:
             return json.loads(text[idx + 1 :])
@@ -77,24 +64,34 @@ def parse_json_output(text: str):
         raise
 
 
+def parse_parent_ids(raw) -> list[str]:
+    if not raw:
+        return []
+    if isinstance(raw, list):
+        return [str(x).strip() for x in raw if str(x).strip()]
+    return [p.strip() for p in str(raw).split(",") if p.strip()]
+
+
 class RaftNodeProc:
-    def __init__(self, bin_path: str, name: str, data_dir: Path):
+    """Real embedded `defra-raft-cli node` OS process (zero Raft protocol boot flags)."""
+
+    def __init__(self, bin_path: str, name: str, data_dir: Path, log_path: Path | None = None):
         self.name = name
         self.lock = threading.Lock()
+        self.log_fh = None
         env = os.environ.copy()
         env["RUST_MIN_STACK"] = "16777216"
+        stderr_target = subprocess.DEVNULL
+        if log_path is not None:
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            env.setdefault("RUST_LOG", "defra_raft_node=info,defra_raft_core=info")
+            self.log_fh = open(log_path, "a")
+            stderr_target = self.log_fh
         self.proc = subprocess.Popen(
-            [
-                bin_path,
-                "node",
-                "--data-dir",
-                str(data_dir),
-                "--tick-ms",
-                "40",
-            ],
+            [bin_path, "node", "--data-dir", str(data_dir)],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            stderr=stderr_target,
             text=True,
             env=env,
         )
@@ -127,6 +124,13 @@ class RaftNodeProc:
             self.proc.wait(timeout=5)
         except Exception:
             self.proc.kill()
+        finally:
+            if self.log_fh is not None:
+                try:
+                    self.log_fh.close()
+                except Exception:
+                    pass
+                self.log_fh = None
 
 
 class GentsDataClient:
@@ -173,13 +177,8 @@ class GentsDataClient:
         res = run_cmd(cmd, timeout=30)
         parsed = parse_json_output(res.stdout) or {}
         if isinstance(parsed, dict):
-            if "results" in parsed:
-                return parsed["results"]
-            if "rows" in parsed:
-                return parsed["rows"]
-        if isinstance(parsed, list):
-            return parsed
-        return []
+            return parsed.get("results") or parsed.get("rows") or []
+        return parsed if isinstance(parsed, list) else []
 
     def create(self, collection: str, inp: dict):
         cmd = [
@@ -201,22 +200,307 @@ class GentsDataClient:
         return parse_json_output(run_cmd(cmd, timeout=30).stdout)
 
 
+def read_leader_views(ldr: RaftNodeProc, group_id: str) -> dict:
+    """Read KV, Lease, Task, and replicated GroupConfig views from one Raft leader."""
+    kv = (
+        ldr.call_ok(
+            {
+                "op": "graphql",
+                "query": f'query {{ RaftKvView(filter: {{ group_id: {{ _eq: "{group_id}" }} }}) {{ key value version }} }}',
+            }
+        ).get("RaftKvView")
+        or []
+    )
+    leases = (
+        ldr.call_ok(
+            {
+                "op": "graphql",
+                "query": f'query {{ RaftLeaseView(filter: {{ group_id: {{ _eq: "{group_id}" }} }}) {{ name holder_did fencing_token expires_at_tick }} }}',
+            }
+        ).get("RaftLeaseView")
+        or []
+    )
+    tasks = ldr.call_ok({"argv": ["queue", "list", group_id]}).get("tasks") or []
+    config = ldr.call_ok({"argv": ["cluster", "config", group_id], "options": {"linearizable": False}})
+    return {"kv": kv, "leases": leases, "tasks": tasks, "config": config}
+
+
+def submit_leader_command(
+    ldr: RaftNodeProc,
+    group_id: str,
+    request_id: str,
+    principal: str,
+    cmd_raw: str,
+    timeout: float = 15.0,
+) -> tuple[str, dict]:
+    """Submit a pending `RaftCommand` into the leader's DefraDB and poll until committed/error."""
+    esc = lambda s: s.replace("\\", "\\\\").replace('"', '\\"')
+    ldr.call_ok(
+        {
+            "op": "graphql",
+            "query": (
+                f'mutation {{ create_RaftCommand(input: {{ group_id: "{group_id}", '
+                f'request_id: "{esc(request_id)}", principal_did: "{esc(principal)}", '
+                f'command_json: "{esc(cmd_raw)}", status: "pending", result_json: "" }}) {{ _docID }} }}'
+            ),
+        }
+    )
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        q = ldr.call_ok(
+            {
+                "op": "graphql",
+                "query": f'query {{ RaftCommand(filter: {{ request_id: {{ _eq: "{esc(request_id)}" }} }}) {{ status result_json }} }}',
+            }
+        )
+        rows = q.get("RaftCommand") or []
+        if rows and rows[0]["status"] != "pending":
+            raw_res = rows[0]["result_json"]
+            try:
+                parsed = json.loads(raw_res)
+            except Exception:
+                parsed = {"raw": raw_res}
+            return rows[0]["status"], parsed
+        time.sleep(0.05)
+    return "error", {"error": "timed out waiting for raft leader commit"}
+
+
+def project_group_views(
+    gents: GentsDataClient,
+    group_id: str,
+    ldr: RaftNodeProc,
+    all_nodes: list[RaftNodeProc],
+    caches: dict,
+) -> None:
+    """Delta-project status, config, KV, leases, tasks, and multi-parent checkpoints into Gents."""
+    st = ldr.call_ok({"argv": ["cluster", "status", group_id]})
+    st_fields = {
+        "group_id": group_id,
+        "self_did": st["self_did"],
+        "role": st["role"],
+        "term": st["term"],
+        "leader_did": st.get("leader_did") or "",
+        "commit_index": st["commit_index"],
+        "applied_index": st["applied_index"],
+        "voters_json": json.dumps(st["voters"]),
+        "learners_json": json.dumps(st["learners"]),
+    }
+    if caches.get("status") != st_fields:
+        gents.create("RaftGroupStatus", st_fields)
+        caches["status"] = st_fields
+
+    views = read_leader_views(ldr, group_id)
+    cfg_fields = {"group_id": group_id, **views["config"]}
+    if caches.get("config") != cfg_fields:
+        gents.create("RaftGroupConfig", cfg_fields)
+        caches["config"] = cfg_fields
+
+    last_kv = caches.setdefault("kv", {})
+    for r in views["kv"]:
+        sig = (r["value"], r["version"])
+        if last_kv.get(r["key"]) != sig:
+            gents.create("RaftKvView", {"group_id": group_id, "key": r["key"], "value": r["value"], "version": r["version"]})
+            last_kv[r["key"]] = sig
+
+    last_leases = caches.setdefault("leases", {})
+    current_names = set()
+    for r in views["leases"]:
+        current_names.add(r["name"])
+        sig = (r["holder_did"], r["fencing_token"], r["expires_at_tick"])
+        if last_leases.get(r["name"]) != sig:
+            gents.create(
+                "RaftLeaseView",
+                {
+                    "group_id": group_id,
+                    "name": r["name"],
+                    "holder_did": r["holder_did"],
+                    "fencing_token": r["fencing_token"],
+                    "expires_at_tick": r["expires_at_tick"],
+                },
+            )
+            last_leases[r["name"]] = sig
+    for released_name in list(last_leases.keys()):
+        if released_name not in current_names:
+            _, prev_tok, prev_exp = last_leases.pop(released_name)
+            gents.create(
+                "RaftLeaseView",
+                {
+                    "group_id": group_id,
+                    "name": released_name,
+                    "holder_did": "",
+                    "fencing_token": prev_tok,
+                    "expires_at_tick": prev_exp,
+                },
+            )
+
+    last_tasks = caches.setdefault("tasks", {})
+    for t in views["tasks"]:
+        sig = (t["status"], t["fencing_token"], t["attempts"], t["result"])
+        if last_tasks.get(t["task_id"]) != sig:
+            gents.create(
+                "RaftTaskView",
+                {
+                    "group_id": group_id,
+                    "task_id": t["task_id"],
+                    "queue": t["queue"],
+                    "payload": t["payload"],
+                    "status": t["status"],
+                    "holder_did": t.get("holder_did") or "",
+                    "fencing_token": t["fencing_token"],
+                    "lease_expires_at_tick": t["lease_expires_at_tick"],
+                    "attempts": t["attempts"],
+                    "result": t["result"],
+                },
+            )
+            last_tasks[t["task_id"]] = sig
+
+    seen_cps = caches.setdefault("checkpoints", set())
+    for n in all_nodes:
+        try:
+            insp = n.call_ok({"argv": ["recovery", "inspect", group_id]})
+            for cp in insp.get("checkpoints") or []:
+                cid = cp["checkpoint_id"]
+                if cid in seen_cps:
+                    continue
+                pids = parse_parent_ids(cp.get("parent_ids") or cp.get("parent_id"))
+                gents.create(
+                    "RaftCheckpoint",
+                    {
+                        "group_id": group_id,
+                        "checkpoint_id": cid,
+                        "parent_checkpoint_id": ",".join(pids),
+                        "term": cp["term"],
+                        "last_index": cp["last_index"],
+                        "voters_json": json.dumps(cp["voters"]),
+                        "state_sha256": cp["state_sha256"],
+                        "state_json": cp["state_json"],
+                    },
+                )
+                seen_cps.add(cid)
+        except Exception:
+            continue
+
+
+def boot_gents_node(
+    gents_home: Path,
+    pack_out: str,
+    backend: str,
+    model: str,
+    log_path: Path,
+) -> tuple[subprocess.Popen, object, int, str, str]:
+    """Initialize an isolated Gents home, start `gents runtime server`, discover the default
+    agent DID, and install/wire the built `gents/defra_raft` pack."""
+    http_port = free_port()
+    graphql_url = f"http://127.0.0.1:{http_port}/api/v0/graphql"
+    run_cmd(
+        [
+            GENTS_BIN,
+            "init",
+            "--home",
+            str(gents_home),
+            "--backend-preset",
+            backend,
+            "--model-name",
+            model,
+            "--tool-package",
+            "minimal",
+            "--identity-backend",
+            "file",
+        ]
+    )
+    server_log = open(log_path, "w")
+    server_proc = subprocess.Popen(
+        [
+            GENTS_BIN,
+            "runtime",
+            "server",
+            "--home",
+            str(gents_home),
+            "--http-addr",
+            "127.0.0.1",
+            "--http-port",
+            str(http_port),
+            "--p2p-transport",
+            "none",
+            "--no-keychain-prompts",
+        ],
+        stdout=server_log,
+        stderr=server_log,
+        env=os.environ.copy(),
+    )
+    try:
+        for _ in range(150):
+            if (gents_home / "runtime.json").is_file():
+                try:
+                    with socket.create_connection(("127.0.0.1", http_port), timeout=0.5):
+                        break
+                except OSError:
+                    pass
+            time.sleep(0.15)
+        else:
+            raise RuntimeError("gents runtime server failed to publish runtime.json")
+        time.sleep(0.4)
+
+        agents_out = run_cmd(
+            [
+                GENTS_BIN,
+                "config",
+                "agent",
+                "list",
+                "--home",
+                str(gents_home),
+                "--graphql",
+                graphql_url,
+                "--output",
+                "json",
+            ]
+        ).stdout
+        agents_json = parse_json_output(agents_out)
+        if isinstance(agents_json, dict):
+            agent_list = agents_json.get("items") or agents_json.get("agents") or []
+        elif isinstance(agents_json, list):
+            agent_list = agents_json
+        else:
+            raise RuntimeError(f"unexpected agent list output: {agents_out}")
+        agent_did = agent_list[0].get("agent_did") or agent_list[0].get("did") or agent_list[0].get("id")
+        assert agent_did, f"could not extract agent_did from {agent_list}"
+
+        run_cmd(
+            [
+                GENTS_BIN,
+                "config",
+                "pack",
+                "install",
+                pack_out,
+                "--home",
+                str(gents_home),
+                "--graphql",
+                graphql_url,
+                "--wire",
+                agent_did,
+                "--grant-authority",
+            ]
+        )
+        return server_proc, server_log, http_port, graphql_url, agent_did
+    except Exception:
+        server_proc.terminate()
+        try:
+            server_proc.wait(timeout=5)
+        except Exception:
+            server_proc.kill()
+        server_log.close()
+        raise
+
+
 class RaftGentsBridge:
-    """Watches pending `RaftCommand` docs in the Gents node, executes them on
-    the real 3-node `defra-raft` cluster, writes back results, and projects
-    `RaftGroupStatus`, `RaftKvView`, `RaftLeaseView`, `RaftTaskView`, and
-    `RaftCheckpoint` into the Gents node."""
+    """Watches pending `RaftCommand` docs in Gents and executes them on the 3-node Raft cluster."""
 
     def __init__(self, nodes: list[RaftNodeProc], gents: GentsDataClient):
         self.nodes = nodes
         self.gents = gents
         self.stop_event = threading.Event()
-        self.seen_checkpoints: set[str] = set()
+        self.caches: dict = {}
         self.processed_req_ids: set[str] = set()
-        self.last_status: dict | None = None
-        self.last_kv: dict[str, tuple[str, int]] = {}
-        self.last_leases: dict[str, tuple[str, int, int]] = {}
-        self.last_tasks: dict[str, tuple[str, int, int, str]] = {}
         self.commands_processed: list[dict] = []
         self.thread = threading.Thread(target=self._run, daemon=True)
 
@@ -228,172 +512,17 @@ class RaftGentsBridge:
         raise RuntimeError("no ready raft leader")
 
     def project_all(self):
-        ldr = self.leader()
-        st = ldr.call_ok({"argv": ["cluster", "status", GROUP_ID]})
-        st_fields = {
-            "group_id": GROUP_ID,
-            "self_did": st["self_did"],
-            "role": st["role"],
-            "term": st["term"],
-            "leader_did": st.get("leader_did") or "",
-            "commit_index": st["commit_index"],
-            "applied_index": st["applied_index"],
-            "voters_json": json.dumps(st["voters"]),
-            "learners_json": json.dumps(st["learners"]),
-        }
-        if self.last_status != st_fields:
-            self.gents.create("RaftGroupStatus", st_fields)
-            self.last_status = st_fields
-
-        # Project KV from leader's DefraDB RaftKvView -> Gents RaftKvView
-        kv_rows = (
-            ldr.call_ok(
-                {
-                    "op": "graphql",
-                    "query": f'query {{ RaftKvView(filter: {{ group_id: {{ _eq: "{GROUP_ID}" }} }}) {{ key value version }} }}',
-                }
-            ).get("RaftKvView")
-            or []
-        )
-        for r in kv_rows:
-            sig = (r["value"], r["version"])
-            if self.last_kv.get(r["key"]) != sig:
-                self.gents.create(
-                    "RaftKvView",
-                    {
-                        "group_id": GROUP_ID,
-                        "key": r["key"],
-                        "value": r["value"],
-                        "version": r["version"],
-                    },
-                )
-                self.last_kv[r["key"]] = sig
-
-        # Project Leases (with empty holder_did tombstone when released)
-        lease_rows = (
-            ldr.call_ok(
-                {
-                    "op": "graphql",
-                    "query": f'query {{ RaftLeaseView(filter: {{ group_id: {{ _eq: "{GROUP_ID}" }} }}) {{ name holder_did fencing_token expires_at_tick }} }}',
-                }
-            ).get("RaftLeaseView")
-            or []
-        )
-        current_names = set()
-        for r in lease_rows:
-            current_names.add(r["name"])
-            sig = (r["holder_did"], r["fencing_token"], r["expires_at_tick"])
-            if self.last_leases.get(r["name"]) != sig:
-                self.gents.create(
-                    "RaftLeaseView",
-                    {
-                        "group_id": GROUP_ID,
-                        "name": r["name"],
-                        "holder_did": r["holder_did"],
-                        "fencing_token": r["fencing_token"],
-                        "expires_at_tick": r["expires_at_tick"],
-                    },
-                )
-                self.last_leases[r["name"]] = sig
-        for released_name in list(self.last_leases.keys()):
-            if released_name not in current_names:
-                _, prev_tok, prev_exp = self.last_leases.pop(released_name)
-                self.gents.create(
-                    "RaftLeaseView",
-                    {
-                        "group_id": GROUP_ID,
-                        "name": released_name,
-                        "holder_did": "",
-                        "fencing_token": prev_tok,
-                        "expires_at_tick": prev_exp,
-                    },
-                )
-
-        # Project Durable Task Queue
-        tasks = ldr.call_ok({"argv": ["queue", "list", GROUP_ID]}).get("tasks") or []
-        for t in tasks:
-            sig = (t["status"], t["fencing_token"], t["attempts"], t["result"])
-            if self.last_tasks.get(t["task_id"]) != sig:
-                self.gents.create(
-                    "RaftTaskView",
-                    {
-                        "group_id": GROUP_ID,
-                        "task_id": t["task_id"],
-                        "queue": t["queue"],
-                        "payload": t["payload"],
-                        "status": t["status"],
-                        "holder_did": t.get("holder_did") or "",
-                        "fencing_token": t["fencing_token"],
-                        "lease_expires_at_tick": t["lease_expires_at_tick"],
-                        "attempts": t["attempts"],
-                        "result": t["result"],
-                    },
-                )
-                self.last_tasks[t["task_id"]] = sig
-
-        # Project Checkpoints
-        insp = ldr.call_ok({"argv": ["recovery", "inspect", GROUP_ID]})
-        for cp in insp.get("checkpoints") or []:
-            cid = cp["checkpoint_id"]
-            if cid in self.seen_checkpoints:
-                continue
-            self.gents.create(
-                "RaftCheckpoint",
-                {
-                    "group_id": GROUP_ID,
-                    "checkpoint_id": cid,
-                    "parent_checkpoint_id": cp.get("parent_id") or "",
-                    "term": cp["term"],
-                    "last_index": cp["last_index"],
-                    "voters_json": json.dumps(cp["voters"]),
-                    "state_sha256": cp["state_sha256"],
-                    "state_json": cp["state_json"],
-                },
-            )
-            self.seen_checkpoints.add(cid)
+        project_group_views(self.gents, GROUP_ID, self.leader(), self.nodes, self.caches)
 
     def _execute_command_doc(self, row: dict):
-        gid = row["group_id"]
-        req_id = row["request_id"]
+        gid, req_id = row["group_id"], row["request_id"]
         if req_id in self.processed_req_ids:
             return
         self.processed_req_ids.add(req_id)
         principal = row.get("principal_did") or ""
         cmd_raw = row["command_json"]
-        ldr = self.leader()
-        # Submit via leader's GraphQL RaftCommand so we exercise the exact
-        # production `process_pending_command_docs` path (including empty actor
-        # DID defaulting to Gents-stamped `principal_did`!).
-        esc_cmd = cmd_raw.replace("\\", "\\\\").replace('"', '\\"')
-        esc_req = req_id.replace("\\", "\\\\").replace('"', '\\"')
-        esc_p = principal.replace("\\", "\\\\").replace('"', '\\"')
-        ldr.call_ok(
-            {
-                "op": "graphql",
-                "query": (
-                    f'mutation {{ create_RaftCommand(input: {{ group_id: "{gid}", '
-                    f'request_id: "{esc_req}", principal_did: "{esc_p}", '
-                    f'command_json: "{esc_cmd}", status: "pending", result_json: "" }}) {{ _docID }} }}'
-                ),
-            }
-        )
-        deadline = time.time() + 15
-        final_status = "error"
-        final_result = json.dumps({"error": "timed out waiting for raft leader commit"})
-        while time.time() < deadline:
-            q = ldr.call_ok(
-                {
-                    "op": "graphql",
-                    "query": f'query {{ RaftCommand(filter: {{ request_id: {{ _eq: "{esc_req}" }} }}) {{ status result_json }} }}',
-                }
-            )
-            rows = q.get("RaftCommand") or []
-            if rows and rows[0]["status"] != "pending":
-                final_status = rows[0]["status"]
-                final_result = rows[0]["result_json"]
-                break
-            time.sleep(0.05)
-
+        final_status, parsed_res = submit_leader_command(self.leader(), gid, req_id, principal, cmd_raw)
+        final_result = json.dumps(parsed_res)
         self.gents.create(
             "RaftCommand",
             {
@@ -406,12 +535,7 @@ class RaftGentsBridge:
             },
         )
         self.commands_processed.append(
-            {
-                "request_id": req_id,
-                "principal_did": principal,
-                "status": final_status,
-                "result": final_result,
-            }
+            {"request_id": req_id, "principal_did": principal, "status": final_status, "result": final_result}
         )
         self.project_all()
 
@@ -455,13 +579,9 @@ def main():
     with tempfile.TemporaryDirectory(prefix="defra-raft-gents-eval-") as td:
         tmp = Path(td)
         gents_home = tmp / "gents-home"
-        http_port = free_port()
-        graphql_url = f"http://127.0.0.1:{http_port}/api/v0/graphql"
 
         print(f"==> Booting real 3-process defra-raft cluster ({GROUP_ID})...", flush=True)
-        raft_nodes = [
-            RaftNodeProc(cli_bin, f"n{i}", tmp / f"raft-n{i}") for i in range(3)
-        ]
+        raft_nodes = [RaftNodeProc(cli_bin, f"n{i}", tmp / f"raft-n{i}") for i in range(3)]
         voters = [[n.did, n.p2p_addr] for n in raft_nodes]
         for n in raft_nodes:
             n.call_ok({"argv": ["cluster", "create", GROUP_ID], "options": {"voters": voters}})
@@ -469,8 +589,8 @@ def main():
         deadline = time.time() + 15
         while time.time() < deadline:
             if any(
-                n.call_ok({"argv": ["cluster", "status", GROUP_ID]}).get("committed_in_current_term")
-                and n.call_ok({"argv": ["cluster", "status", GROUP_ID]}).get("role") == "leader"
+                (st := n.call_ok({"argv": ["cluster", "status", GROUP_ID]})).get("committed_in_current_term")
+                and st.get("role") == "leader"
                 for n in raft_nodes
             ):
                 break
@@ -478,121 +598,23 @@ def main():
         else:
             raise RuntimeError("3-node defra-raft cluster failed to elect leader")
 
-        print(
-            f"==> Initializing isolated Gents home ({BACKEND_PRESET}/{MODEL_NAME})...",
-            flush=True,
+        print(f"==> Initializing isolated Gents home ({BACKEND_PRESET}/{MODEL_NAME})...", flush=True)
+        server_proc, server_log, _port, graphql_url, agent_did = boot_gents_node(
+            gents_home, pack_out, BACKEND_PRESET, MODEL_NAME, tmp / "gents-server.log"
         )
-        run_cmd(
-            [
-                GENTS_BIN,
-                "init",
-                "--home",
-                str(gents_home),
-                "--backend-preset",
-                BACKEND_PRESET,
-                "--model-name",
-                MODEL_NAME,
-                "--tool-package",
-                "minimal",
-                "--identity-backend",
-                "file",
-            ]
-        )
-
-        # Boot Gents server in background
-        server_log = open(tmp / "gents-server.log", "w")
-        server_proc = subprocess.Popen(
-            [
-                GENTS_BIN,
-                "runtime",
-                "server",
-                "--home",
-                str(gents_home),
-                "--http-addr",
-                "127.0.0.1",
-                "--http-port",
-                str(http_port),
-                "--p2p-transport",
-                "none",
-                "--no-keychain-prompts",
-            ],
-            stdout=server_log,
-            stderr=server_log,
-            env=os.environ.copy(),
-        )
+        print(f"==> Default Gents agent DID: {agent_did}", flush=True)
         bridge = None
         try:
-            # Wait for Gents HTTP server AND runtime.json readiness
-            for _ in range(150):
-                if (gents_home / "runtime.json").is_file():
-                    try:
-                        with socket.create_connection(("127.0.0.1", http_port), timeout=0.5):
-                            break
-                    except OSError:
-                        pass
-                time.sleep(0.15)
-            else:
-                raise RuntimeError("gents runtime server failed to publish runtime.json")
-            time.sleep(0.5)
-
-            # Discover default agent DID
-            agents_out = run_cmd(
-                [
-                    GENTS_BIN,
-                    "config",
-                    "agent",
-                    "list",
-                    "--home",
-                    str(gents_home),
-                    "--graphql",
-                    graphql_url,
-                    "--output",
-                    "json",
-                ]
-            ).stdout
-            agents_json = parse_json_output(agents_out)
-            if isinstance(agents_json, dict) and "items" in agents_json:
-                agent_list = agents_json["items"]
-            elif isinstance(agents_json, dict) and "agents" in agents_json:
-                agent_list = agents_json["agents"]
-            elif isinstance(agents_json, list):
-                agent_list = agents_json
-            else:
-                raise RuntimeError(f"unexpected agent list output: {agents_out}")
-            agent_did = agent_list[0].get("agent_did") or agent_list[0].get("did") or agent_list[0].get("id")
-            assert agent_did, f"could not extract agent_did from {agent_list}"
-            print(f"==> Default Gents agent DID: {agent_did}", flush=True)
-
-            # Install & wire `gents/defra_raft` pack into the default agent
-            print("==> Installing & wiring gents/defra_raft pack...", flush=True)
-            run_cmd(
-                [
-                    GENTS_BIN,
-                    "config",
-                    "pack",
-                    "install",
-                    pack_out,
-                    "--home",
-                    str(gents_home),
-                    "--graphql",
-                    graphql_url,
-                    "--wire",
-                    agent_did,
-                    "--grant-authority",
-                ]
-            )
-
             gents_data = GentsDataClient(gents_home, graphql_url, tmp / "schemas")
             bridge = RaftGentsBridge(raft_nodes, gents_data)
             bridge.start()
 
-            # TURN 1: Drive the full Raft coordination lifecycle with live inference!
             prompt_1 = (
                 f"You have the `raft` coordination tool wired to Raft group `{GROUP_ID}`. "
                 "Execute the following full lifecycle step-by-step using the `raft` tool "
                 "(remember every write needs a unique `options.request_id`, and after each write "
                 "check `command status <request_id> eval-swarm` if needed to read its committed result/fencing_token):\n"
-                f"1. Inspect cluster status of `{GROUP_ID}`.\n"
+                f"1. Inspect cluster status of `{GROUP_ID}` and tune `tick_ms: 40` via `cluster tune {GROUP_ID}`.\n"
                 f"2. Use `kv cas` to create key `release` with value `v1` (`expected_version: 0`), then read it back with `kv get`.\n"
                 f"3. Acquire fenced lock `deploy-lock` (you may omit `holder_did` so it defaults to your DID), check its returned fencing_token, and release `deploy-lock` with that token.\n"
                 f"4. Enqueue task `job-eval-1` on queue `amygdala` with payload `eval-run`, claim it from `amygdala`, ack `job-eval-1` with the returned fencing_token and result `eval-ok`, and inspect `job-eval-1`.\n"
@@ -600,68 +622,47 @@ def main():
                 "Finally summarize the committed values, fencing tokens, task status, and checkpoint ID."
             )
             print("==> Running LIVE Gents inference Turn 1 (full Raft lifecycle)...", flush=True)
-            turn1 = run_cmd(
-                [GENTS_BIN, "--home", str(gents_home), "-p", prompt_1],
-                timeout=180,
-            )
+            turn1 = run_cmd([GENTS_BIN, "--home", str(gents_home), "-p", prompt_1], timeout=180)
             print("--- Turn 1 Agent Reply ---\n" + turn1.stdout.strip() + "\n--------------------------", flush=True)
 
-            # Give bridge a moment to settle final projection
             time.sleep(0.5)
             bridge.project_all()
 
-            # GRADE TURN 1 AGAINST REAL 3-NODE RAFT CLUSTER STATE!
             ldr = bridge.leader()
             kv_res = ldr.call_ok({"argv": ["kv", "get", GROUP_ID, "release"]})
             assert kv_res["entry"] and kv_res["entry"]["value"] == "v1", f"KV release check failed: {kv_res}"
-
             lock_res = ldr.call_ok({"argv": ["lock", "status", GROUP_ID, "deploy-lock"]})
             assert lock_res["lease"] is None, f"deploy-lock should be released: {lock_res}"
-
             task_res = ldr.call_ok({"argv": ["queue", "inspect", GROUP_ID, "job-eval-1"]})
-            assert task_res["task"] is not None, f"job-eval-1 missing: {task_res}"
-            assert task_res["task"]["status"] == "completed", f"job-eval-1 not completed: {task_res}"
-            assert task_res["task"]["result"], f"job-eval-1 empty result: {task_res}"
-            assert task_res["task"]["fencing_token"] >= 2, f"expected >=2 fencing tokens across lock+task: {task_res}"
+            assert task_res["task"] and task_res["task"]["status"] == "completed", f"job-eval-1 failed: {task_res}"
+            assert task_res["task"]["fencing_token"] >= 2, f"expected >=2 fencing tokens: {task_res}"
 
             insp = ldr.call_ok({"argv": ["recovery", "inspect", GROUP_ID]})
             assert insp["lineage"]["kind"] == "linear", f"expected linear checkpoint DAG: {insp}"
             base_cp_id = insp["lineage"]["head_ids"][0]
 
-            # Verify Gents cryptographically stamped principal_did == agent_did on every RaftCommand!
-            assert len(bridge.commands_processed) >= 6, f"expected >=6 RaftCommands, got {len(bridge.commands_processed)}"
+            assert len(bridge.commands_processed) >= 6
             for c in bridge.commands_processed:
                 assert c["principal_did"] == agent_did, f"expected principal_did={agent_did}, got {c}"
 
-            # TURN 2: Inject simulated dual force-recovery fork into Gents RaftCheckpoint DAG
-            # and verify the live Gents agent detects the exact fork heads & LCA!
             print(f"==> Injecting simulated forked checkpoints off LCA `{base_cp_id}`...", flush=True)
-            gents_data.create(
-                "RaftCheckpoint",
-                {
-                    "group_id": GROUP_ID,
-                    "checkpoint_id": "cp-fork-a",
-                    "parent_checkpoint_id": base_cp_id,
-                    "term": 9,
-                    "last_index": 50,
-                    "voters_json": json.dumps([raft_nodes[0].did]),
-                    "state_sha256": "sha-branch-a",
-                    "state_json": "{}",
-                },
-            )
-            gents_data.create(
-                "RaftCheckpoint",
-                {
-                    "group_id": GROUP_ID,
-                    "checkpoint_id": "cp-fork-b",
-                    "parent_checkpoint_id": base_cp_id,
-                    "term": 9,
-                    "last_index": 52,
-                    "voters_json": json.dumps([raft_nodes[1].did]),
-                    "state_sha256": "sha-branch-b",
-                    "state_json": "{}",
-                },
-            )
+            for cid, did, idx, sha in [
+                ("cp-fork-a", raft_nodes[0].did, 50, "sha-branch-a"),
+                ("cp-fork-b", raft_nodes[1].did, 52, "sha-branch-b"),
+            ]:
+                gents_data.create(
+                    "RaftCheckpoint",
+                    {
+                        "group_id": GROUP_ID,
+                        "checkpoint_id": cid,
+                        "parent_checkpoint_id": base_cp_id,
+                        "term": 9,
+                        "last_index": idx,
+                        "voters_json": json.dumps([did]),
+                        "state_sha256": sha,
+                        "state_json": "{}",
+                    },
+                )
 
             prompt_2 = (
                 f"Run `recovery inspect {GROUP_ID}` using the `raft` tool right now. "
@@ -669,16 +670,11 @@ def main():
                 "the exact `head_ids` and `lca_id` returned by the tool."
             )
             print("==> Running LIVE Gents inference Turn 2 (DAG fork-lineage diagnosis)...", flush=True)
-            turn2 = run_cmd(
-                [GENTS_BIN, "--home", str(gents_home), "-p", prompt_2],
-                timeout=120,
-            )
+            turn2 = run_cmd([GENTS_BIN, "--home", str(gents_home), "-p", prompt_2], timeout=120)
             print("--- Turn 2 Agent Reply ---\n" + turn2.stdout.strip() + "\n--------------------------", flush=True)
 
             reply2 = turn2.stdout
-            assert "forked" in reply2.lower(), f"Turn 2 missed forked status: {reply2}"
-            assert "cp-fork-a" in reply2 and "cp-fork-b" in reply2, f"Turn 2 missed fork heads: {reply2}"
-            assert base_cp_id in reply2, f"Turn 2 missed exact LCA `{base_cp_id}`: {reply2}"
+            assert "forked" in reply2.lower() and "cp-fork-a" in reply2 and "cp-fork-b" in reply2 and base_cp_id in reply2
 
             print(
                 json.dumps(
@@ -694,10 +690,7 @@ def main():
                             "amygdala_task_completed": True,
                             "principal_did_cryptographically_stamped": True,
                             "checkpoint_anchored_linear": base_cp_id,
-                            "fork_lineage_lca_diagnosed": {
-                                "heads": ["cp-fork-a", "cp-fork-b"],
-                                "lca_id": base_cp_id,
-                            },
+                            "fork_lineage_lca_diagnosed": {"heads": ["cp-fork-a", "cp-fork-b"], "lca_id": base_cp_id},
                         },
                     },
                     indent=2,

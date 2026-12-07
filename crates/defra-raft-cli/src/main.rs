@@ -1,14 +1,13 @@
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use crypto::{generate_ed25519, Key};
 use defra_node::{Node, PincConfig, SigningKey};
-use defra_raft_core::{ConfChangeAction, CoordCommand, DEFAULT_SNAPSHOT_CHUNK_BYTES};
-use defra_raft_node::{HostTiming, MultiRaftHost, RaftMount};
+use defra_raft_core::{ConfChangeAction, CoordCommand};
+use defra_raft_node::{GroupTuningPatch, HostOptions, MultiRaftHost, RaftMount};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -25,18 +24,13 @@ struct Cli {
 #[derive(Subcommand)]
 enum Cmd {
     /// Boot an embedded defra-node with Multi-Raft mounted on defra-pinc and
-    /// accept newline-delimited JSON commands on stdin (zero HTTP ports).
+    /// accept newline-delimited JSON commands on stdin (zero HTTP ports, zero
+    /// Raft protocol boot flags — all per-group tuning lives in document state).
     Node {
         #[arg(long)]
         data_dir: PathBuf,
         #[arg(long, default_value = "127.0.0.1:0")]
         bind: SocketAddr,
-        #[arg(long, default_value_t = 40)]
-        tick_ms: u64,
-        #[arg(long, default_value_t = 64)]
-        snapshot_threshold: u64,
-        #[arg(long, default_value_t = DEFAULT_SNAPSHOT_CHUNK_BYTES)]
-        snapshot_chunk_bytes: usize,
         /// Allow client-supplied logical `now_tick` values (for deterministic tests only;
         /// disabled by default in production so leaders own monotonic wall-ms lease clocks).
         #[arg(long, default_value_t = false)]
@@ -84,72 +78,39 @@ async fn main() -> Result<()> {
         )
         .init();
 
-    let cli = Cli::parse();
-    match cli.cmd {
+    match Cli::parse().cmd {
         Cmd::Node {
             data_dir,
             bind,
-            tick_ms,
-            snapshot_threshold,
-            snapshot_chunk_bytes,
             allow_client_ticks,
-        } => {
-            run_node(
-                data_dir,
-                bind,
-                tick_ms,
-                snapshot_threshold,
-                snapshot_chunk_bytes,
-                allow_client_ticks,
-            )
-            .await
-        }
+        } => run_node(data_dir, bind, allow_client_ticks).await,
     }
 }
 
-async fn run_node(
-    data_dir: PathBuf,
-    bind: SocketAddr,
-    tick_ms: u64,
-    snapshot_threshold: u64,
-    snapshot_chunk_bytes: usize,
-    allow_client_ticks: bool,
-) -> Result<()> {
+async fn run_node(data_dir: PathBuf, bind: SocketAddr, allow_client_ticks: bool) -> Result<()> {
     let key_bytes = load_or_create_ed25519_key(&data_dir)?;
-    let db_dir = data_dir.join("db");
-    let pinc_key = data_dir.join("pinc.key");
-
-    let mut pinc = PincConfig::default();
-    pinc.bind = bind;
-    pinc.secret_key_path = Some(pinc_key);
+    let pinc = PincConfig {
+        bind,
+        secret_key_path: Some(data_dir.join("pinc.key")),
+        ..PincConfig::default()
+    };
 
     let mount = RaftMount::new();
     let builder = Node::builder()
-        .data_path(&db_dir)
+        .data_path(data_dir.join("db"))
         .with_signing_key(SigningKey::Ed25519(key_bytes))
         .with_pinc(pinc);
     let node = Arc::new(mount.register_on(builder).build().await?);
 
-    let timing = HostTiming {
-        tick_interval: Duration::from_millis(tick_ms),
-        snapshot_threshold_entries: snapshot_threshold,
-        snapshot_chunk_bytes,
-        allow_client_ticks,
-        ..HostTiming::default()
-    };
-    let host = MultiRaftHost::start(Arc::clone(&node), mount, timing).await?;
+    let host = MultiRaftHost::start(Arc::clone(&node), mount, HostOptions { allow_client_ticks }).await?;
     host.start_command_watcher().await?;
 
-    let p2p_addr = host.listen_addr().await?;
-    let ready = json!({
-        "ready": true,
-        "did": host.self_did(),
-        "p2p_addr": p2p_addr,
-    });
     let mut stdout = tokio::io::stdout();
-    stdout.write_all(ready.to_string().as_bytes()).await?;
-    stdout.write_all(b"\n").await?;
-    stdout.flush().await?;
+    write_json(
+        &mut stdout,
+        json!({ "ready": true, "did": host.self_did(), "p2p_addr": host.listen_addr().await? }),
+    )
+    .await?;
 
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     while let Some(line) = lines.next_line().await? {
@@ -201,14 +162,8 @@ fn opt_str(req: &Value, field: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn opt_u64(req: &Value, field: &str, default: u64) -> u64 {
-    req.get(field).and_then(Value::as_u64).unwrap_or(default)
-}
-
-fn req_u64(req: &Value, field: &str) -> Result<u64> {
-    req.get(field)
-        .and_then(Value::as_u64)
-        .with_context(|| format!("missing u64 field `{field}`"))
+fn opt_bool(req: &Value, field: &str, default: bool) -> bool {
+    req.get(field).and_then(Value::as_bool).unwrap_or(default)
 }
 
 fn parse_peer_pairs(req: &Value, field: &str) -> Result<Vec<(String, String)>> {
@@ -222,214 +177,124 @@ fn parse_peer_pairs(req: &Value, field: &str) -> Result<Vec<(String, String)>> {
             .as_array()
             .filter(|a| a.len() == 2)
             .context("each peer entry must be [did, p2p_addr]")?;
-        let did = pair[0].as_str().context("peer did must be string")?.to_owned();
-        let addr = pair[1]
-            .as_str()
-            .context("peer addr must be string")?
-            .to_owned();
-        out.push((did, addr));
+        out.push((
+            pair[0].as_str().context("peer did must be string")?.to_owned(),
+            pair[1].as_str().context("peer addr must be string")?.to_owned(),
+        ));
     }
     Ok(out)
 }
 
-/// Normalize an `etcdctl`-style `{argv, options}` request (supporting both `<noun> <verb>`
-/// and `<verb> <noun>`, matching Gents `script` JS API `tools.raft.<noun>.<verb>(...)`)
-/// into the internal flat request format.
+type Route = (&'static [(&'static str, &'static str)], &'static str, &'static [&'static str]);
+
+const ARGV_ROUTES: &[Route] = &[
+    (&[("cluster", "create"), ("create", "cluster")], "cluster_init", &["group_id"]),
+    (&[("cluster", "join"), ("join", "cluster")], "cluster_join", &["group_id"]),
+    (&[("cluster", "rejoin"), ("rejoin", "cluster")], "cluster_rejoin", &["group_id"]),
+    (&[("cluster", "status"), ("cluster", "inspect"), ("inspect", "cluster")], "status", &["group_id"]),
+    (&[("cluster", "config"), ("config", "cluster")], "cluster_config", &["group_id"]),
+    (&[("cluster", "tune"), ("tune", "cluster")], "group_tune", &["group_id"]),
+    (&[("member", "add"), ("add", "member")], "member_add_learner", &["group_id", "target_did"]),
+    (&[("member", "promote"), ("promote", "member")], "member_promote", &["group_id", "target_did"]),
+    (&[("member", "remove"), ("remove", "member")], "member_remove", &["group_id", "target_did"]),
+    (&[("member", "move"), ("move", "member")], "update_peer_addr", &["group_id", "did", "addr"]),
+    (&[("leader", "transfer"), ("transfer", "leader")], "transfer_leader", &["group_id", "target_did"]),
+    (&[("log", "compact"), ("compact", "log")], "compact", &["group_id"]),
+    (&[("kv", "put"), ("put", "kv")], "kv_put", &["group_id", "key", "value"]),
+    (&[("kv", "cas"), ("cas", "kv")], "kv_cas", &["group_id", "key", "value"]),
+    (&[("kv", "get"), ("get", "kv")], "kv_get", &["group_id", "key"]),
+    (&[("kv", "del"), ("kv", "delete"), ("delete", "kv"), ("del", "kv")], "kv_delete", &["group_id", "key"]),
+    (&[("lock", "acquire"), ("acquire", "lock")], "lock_acquire", &["group_id", "name"]),
+    (&[("lock", "renew"), ("renew", "lock")], "lock_renew", &["group_id", "name"]),
+    (&[("lock", "release"), ("release", "lock")], "lock_release", &["group_id", "name"]),
+    (&[("lock", "status"), ("lock", "inspect"), ("inspect", "lock")], "lock_status", &["group_id", "name"]),
+    (&[("barrier", "arrive"), ("arrive", "barrier")], "barrier_arrive", &["group_id", "name"]),
+    (&[("vote", "propose"), ("propose", "vote")], "vote_propose", &["group_id", "proposal_id"]),
+    (&[("vote", "cast"), ("cast", "vote")], "vote_cast", &["group_id", "proposal_id"]),
+    (&[("queue", "enqueue"), ("enqueue", "task")], "queue_enqueue", &["group_id", "queue", "task_id"]),
+    (&[("queue", "claim"), ("claim", "task")], "queue_claim", &["group_id", "queue"]),
+    (&[("queue", "heartbeat"), ("heartbeat", "task")], "queue_heartbeat", &["group_id", "task_id"]),
+    (&[("queue", "ack"), ("ack", "task")], "queue_ack", &["group_id", "task_id"]),
+    (&[("queue", "nack"), ("nack", "task")], "queue_nack", &["group_id", "task_id"]),
+    (&[("queue", "fail"), ("fail", "task")], "queue_fail", &["group_id", "task_id"]),
+    (&[("queue", "inspect"), ("queue", "status"), ("inspect", "task")], "queue_inspect", &["group_id", "task_id"]),
+    (&[("queue", "list"), ("list", "tasks")], "queue_list", &["group_id", "queue"]),
+    (&[("recovery", "checkpoint"), ("checkpoint", "recovery"), ("anchor", "checkpoint")], "recovery_checkpoint", &["group_id"]),
+    (&[("recovery", "inspect"), ("inspect", "recovery")], "recovery_inspect", &["group_id"]),
+    (&[("recovery", "import"), ("import", "checkpoints")], "recovery_import", &["group_id"]),
+    (&[("recovery", "force"), ("force", "recovery")], "recovery_force", &["group_id"]),
+    (&[("recovery", "reconcile"), ("reconcile", "recovery")], "recovery_reconcile", &["group_id"]),
+];
+
+/// Normalize an `etcdctl`-style `{argv, options}` request into the internal flat request format.
 fn normalize_argv_request(req: &Value) -> Result<Value> {
     let Some(argv_val) = req.get("argv").and_then(Value::as_array) else {
         return Ok(req.clone());
     };
     let argv: Vec<&str> = argv_val.iter().filter_map(Value::as_str).collect();
-    let opts = req
+    let mut out = req
         .get("options")
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
     let a0 = argv.first().copied().unwrap_or("help");
     let a1 = argv.get(1).copied().unwrap_or("");
-    let args = if argv.len() >= 2 { &argv[2..] } else { &[] };
+    let args = argv.get(2..).unwrap_or(&[]);
 
-    let mut out = opts;
-    let mut set_pos = |idx: usize, field: &str| {
-        if !out.contains_key(field) {
+    let Some(&(_, op, pos_fields)) = ARGV_ROUTES
+        .iter()
+        .find(|(aliases, _, _)| aliases.contains(&(a0, a1)))
+    else {
+        bail!("unknown argv command `{}`", argv.join(" "));
+    };
+    for (idx, field) in pos_fields.iter().enumerate() {
+        if !out.contains_key(*field) {
             if let Some(v) = args.get(idx) {
-                out.insert(field.to_owned(), Value::String((*v).to_owned()));
+                out.insert((*field).to_owned(), Value::String((*v).to_owned()));
             }
         }
-    };
-
-    let op = match (a0, a1) {
-        ("cluster", "create") | ("create", "cluster") => {
-            set_pos(0, "group_id");
-            "cluster_init"
+    }
+    if op == "member_add_learner" {
+        if let Some(addr) = out.remove("addr") {
+            out.entry("target_addr".to_owned()).or_insert(addr);
         }
-        ("cluster", "join") | ("join", "cluster") => {
-            set_pos(0, "group_id");
-            "cluster_join"
-        }
-        ("cluster", "rejoin") | ("rejoin", "cluster") => {
-            set_pos(0, "group_id");
-            "cluster_rejoin"
-        }
-        ("cluster", "status") | ("cluster", "inspect") | ("inspect", "cluster") => {
-            set_pos(0, "group_id");
-            "status"
-        }
-        ("member", "add") | ("add", "member") => {
-            set_pos(0, "group_id");
-            set_pos(1, "target_did");
-            if let Some(addr) = out.remove("addr") {
-                out.entry("target_addr".to_owned()).or_insert(addr);
-            }
-            "member_add_learner"
-        }
-        ("member", "promote") | ("promote", "member") => {
-            set_pos(0, "group_id");
-            set_pos(1, "target_did");
-            "member_promote"
-        }
-        ("member", "remove") | ("remove", "member") => {
-            set_pos(0, "group_id");
-            set_pos(1, "target_did");
-            "member_remove"
-        }
-        ("member", "move") | ("move", "member") => {
-            set_pos(0, "group_id");
-            set_pos(1, "did");
-            set_pos(2, "addr");
-            "update_peer_addr"
-        }
-        ("leader", "transfer") | ("transfer", "leader") => {
-            set_pos(0, "group_id");
-            set_pos(1, "target_did");
-            "transfer_leader"
-        }
-        ("log", "compact") | ("compact", "log") => {
-            set_pos(0, "group_id");
-            "compact"
-        }
-        ("kv", "put") | ("put", "kv") => {
-            set_pos(0, "group_id");
-            set_pos(1, "key");
-            set_pos(2, "value");
-            "kv_put"
-        }
-        ("kv", "cas") | ("cas", "kv") => {
-            set_pos(0, "group_id");
-            set_pos(1, "key");
-            set_pos(2, "value");
-            "kv_cas"
-        }
-        ("kv", "get") | ("get", "kv") => {
-            set_pos(0, "group_id");
-            set_pos(1, "key");
-            "kv_get"
-        }
-        ("kv", "del") | ("kv", "delete") | ("delete", "kv") | ("del", "kv") => {
-            set_pos(0, "group_id");
-            set_pos(1, "key");
-            "kv_delete"
-        }
-        ("lock", "acquire") | ("acquire", "lock") => {
-            set_pos(0, "group_id");
-            set_pos(1, "name");
-            "lock_acquire"
-        }
-        ("lock", "renew") | ("renew", "lock") => {
-            set_pos(0, "group_id");
-            set_pos(1, "name");
-            "lock_renew"
-        }
-        ("lock", "release") | ("release", "lock") => {
-            set_pos(0, "group_id");
-            set_pos(1, "name");
-            "lock_release"
-        }
-        ("lock", "status") | ("lock", "inspect") | ("inspect", "lock") => {
-            set_pos(0, "group_id");
-            set_pos(1, "name");
-            "lock_status"
-        }
-        ("barrier", "arrive") | ("arrive", "barrier") => {
-            set_pos(0, "group_id");
-            set_pos(1, "name");
-            "barrier_arrive"
-        }
-        ("vote", "propose") | ("propose", "vote") => {
-            set_pos(0, "group_id");
-            set_pos(1, "proposal_id");
-            "vote_propose"
-        }
-        ("vote", "cast") | ("cast", "vote") => {
-            set_pos(0, "group_id");
-            set_pos(1, "proposal_id");
-            "vote_cast"
-        }
-        ("queue", "enqueue") | ("enqueue", "task") => {
-            set_pos(0, "group_id");
-            set_pos(1, "queue");
-            set_pos(2, "task_id");
-            "queue_enqueue"
-        }
-        ("queue", "claim") | ("claim", "task") => {
-            set_pos(0, "group_id");
-            set_pos(1, "queue");
-            "queue_claim"
-        }
-        ("queue", "heartbeat") | ("heartbeat", "task") => {
-            set_pos(0, "group_id");
-            set_pos(1, "task_id");
-            "queue_heartbeat"
-        }
-        ("queue", "ack") | ("ack", "task") => {
-            set_pos(0, "group_id");
-            set_pos(1, "task_id");
-            "queue_ack"
-        }
-        ("queue", "nack") | ("nack", "task") => {
-            set_pos(0, "group_id");
-            set_pos(1, "task_id");
-            "queue_nack"
-        }
-        ("queue", "fail") | ("fail", "task") => {
-            set_pos(0, "group_id");
-            set_pos(1, "task_id");
-            "queue_fail"
-        }
-        ("queue", "inspect") | ("queue", "status") | ("inspect", "task") => {
-            set_pos(0, "group_id");
-            set_pos(1, "task_id");
-            "queue_inspect"
-        }
-        ("queue", "list") | ("list", "tasks") => {
-            set_pos(0, "group_id");
-            set_pos(1, "queue");
-            "queue_list"
-        }
-        ("recovery", "checkpoint") | ("checkpoint", "recovery") | ("anchor", "checkpoint") => {
-            set_pos(0, "group_id");
-            "recovery_checkpoint"
-        }
-        ("recovery", "inspect") | ("inspect", "recovery") => {
-            set_pos(0, "group_id");
-            "recovery_inspect"
-        }
-        ("recovery", "import") | ("import", "checkpoints") => {
-            set_pos(0, "group_id");
-            "recovery_import"
-        }
-        ("recovery", "force") | ("force", "recovery") => {
-            set_pos(0, "group_id");
-            "recovery_force"
-        }
-        ("recovery", "reconcile") | ("reconcile", "recovery") => {
-            set_pos(0, "group_id");
-            "recovery_reconcile"
-        }
-        _ => bail!("unknown argv command `{}`", argv.join(" ")),
-    };
+    }
     out.insert("op".to_owned(), Value::String(op.to_owned()));
     Ok(Value::Object(out))
+}
+
+fn decode_coord_command(host: &MultiRaftHost, op: &str, req: &Value) -> Result<CoordCommand> {
+    let mut obj = req.as_object().cloned().unwrap_or_default();
+    let mapped_op = match op.strip_prefix("queue_") {
+        Some(rest) => format!("task_{rest}"),
+        None => op.to_owned(),
+    };
+    obj.insert("op".to_owned(), Value::String(mapped_op.clone()));
+    if matches!(
+        mapped_op.as_str(),
+        "task_claim" | "task_heartbeat" | "task_ack" | "task_nack" | "task_fail"
+    ) {
+        let missing = obj
+            .get("worker_did")
+            .and_then(Value::as_str)
+            .is_none_or(str::is_empty);
+        if missing {
+            obj.insert("worker_did".to_owned(), Value::String(host.self_did().to_owned()));
+        }
+    }
+    if matches!(mapped_op.as_str(), "task_claim" | "task_heartbeat") && !obj.contains_key("ttl_ticks") {
+        obj.insert("ttl_ticks".to_owned(), json!(30_000u64));
+    }
+    for field in ["payload", "result", "error"] {
+        if let Some(val) = obj.get(field).cloned() {
+            if !val.is_string() {
+                obj.insert(field.to_owned(), Value::String(val.to_string()));
+            }
+        } else if mapped_op == "task_enqueue" && field == "payload" {
+            obj.insert("payload".to_owned(), Value::String(String::new()));
+        }
+    }
+    serde_json::from_value(Value::Object(obj)).with_context(|| format!("invalid `{op}` command"))
 }
 
 async fn dispatch(host: &Arc<MultiRaftHost>, req: &Value) -> Result<Value> {
@@ -441,441 +306,132 @@ async fn dispatch(host: &Arc<MultiRaftHost>, req: &Value) -> Result<Value> {
     match op {
         "cluster_init" => {
             let group_id = req_str(req, "group_id")?;
-            let voters = parse_peer_pairs(req, "voters")?;
-            host.create_group(group_id, voters).await?;
+            host.create_group(group_id, parse_peer_pairs(req, "voters")?).await?;
             Ok(json!({ "group_id": group_id, "created": true }))
         }
         "cluster_join" => {
             let group_id = req_str(req, "group_id")?;
-            let peers = parse_peer_pairs(req, "peers")?;
-            host.join_group(group_id, peers).await?;
+            host.join_group(group_id, parse_peer_pairs(req, "peers")?).await?;
             Ok(json!({ "group_id": group_id, "joined": true }))
         }
         "cluster_rejoin" => {
             let group_id = req_str(req, "group_id")?;
-            let peers = parse_peer_pairs(req, "peers")?;
-            host.rejoin_group(group_id, peers).await?;
+            host.rejoin_group(group_id, parse_peer_pairs(req, "peers")?).await?;
             Ok(json!({ "group_id": group_id, "rejoined": true }))
         }
-        "status" => {
+        "status" => Ok(serde_json::to_value(host.status(req_str(req, "group_id")?).await?)?),
+        "cluster_config" => {
+            let cfg = host
+                .group_config(req_str(req, "group_id")?, opt_bool(req, "linearizable", true))
+                .await?;
+            Ok(serde_json::to_value(cfg)?)
+        }
+        "group_tune" => {
             let group_id = req_str(req, "group_id")?;
-            let st = host.status(group_id).await?;
-            Ok(serde_json::to_value(st)?)
+            let patch: GroupTuningPatch =
+                serde_json::from_value(req.clone()).context("invalid group_tune fields")?;
+            let (idx, out) = host.tune_group(group_id, req_id, principal, patch).await?;
+            Ok(json!({ "index": idx, "output": out }))
         }
         "member_add_learner" => {
-            let group_id = req_str(req, "group_id")?;
-            let target_did = req_str(req, "target_did")?;
-            let target_addr = req
-                .get("target_addr")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
             let idx = host
-                .propose_conf_change(group_id, ConfChangeAction::AddLearner, target_did, target_addr)
+                .propose_conf_change(
+                    req_str(req, "group_id")?,
+                    ConfChangeAction::AddLearner,
+                    req_str(req, "target_did")?,
+                    opt_str(req, "target_addr"),
+                )
                 .await?;
             Ok(json!({ "committed_index": idx }))
         }
         "member_promote" => {
-            let group_id = req_str(req, "group_id")?;
-            let target_did = req_str(req, "target_did")?;
             let idx = host
-                .propose_conf_change(group_id, ConfChangeAction::PromoteVoter, target_did, None)
+                .propose_conf_change(
+                    req_str(req, "group_id")?,
+                    ConfChangeAction::PromoteVoter,
+                    req_str(req, "target_did")?,
+                    None,
+                )
                 .await?;
             Ok(json!({ "committed_index": idx }))
         }
         "member_remove" => {
-            let group_id = req_str(req, "group_id")?;
-            let target_did = req_str(req, "target_did")?;
             let idx = host
-                .propose_conf_change(group_id, ConfChangeAction::RemoveMember, target_did, None)
+                .propose_conf_change(
+                    req_str(req, "group_id")?,
+                    ConfChangeAction::RemoveMember,
+                    req_str(req, "target_did")?,
+                    None,
+                )
                 .await?;
             Ok(json!({ "committed_index": idx }))
         }
         "update_peer_addr" => {
-            let group_id = req_str(req, "group_id")?;
-            let did = req_str(req, "did")?;
-            let addr = req_str(req, "addr")?;
-            host.update_peer_addr(group_id, did, addr).await?;
+            host.update_peer_addr(req_str(req, "group_id")?, req_str(req, "did")?, req_str(req, "addr")?)
+                .await?;
             Ok(json!({ "updated": true }))
         }
         "transfer_leader" => {
-            let group_id = req_str(req, "group_id")?;
-            let target_did = req_str(req, "target_did")?;
-            host.transfer_leader(group_id, target_did).await?;
+            host.transfer_leader(req_str(req, "group_id")?, req_str(req, "target_did")?)
+                .await?;
             Ok(json!({ "transferred": true }))
         }
-        "compact" => {
-            let group_id = req_str(req, "group_id")?;
-            let snap_idx = host.compact_now(group_id).await?;
-            Ok(json!({ "snapshot_index": snap_idx }))
-        }
-        "kv_put" => {
-            let group_id = req_str(req, "group_id")?;
-            let key = req_str(req, "key")?.to_owned();
-            let value = req_str(req, "value")?.to_owned();
-            let (idx, out) = host
-                .propose_idempotent(group_id, req_id, principal, CoordCommand::KvPut { key, value })
-                .await?;
-            Ok(json!({ "index": idx, "output": out }))
-        }
-        "kv_cas" => {
-            let group_id = req_str(req, "group_id")?;
-            let key = req_str(req, "key")?.to_owned();
-            let value = req_str(req, "value")?.to_owned();
-            let expected_version = req_u64(req, "expected_version")?;
-            let (idx, out) = host
-                .propose_idempotent(
-                    group_id,
-                    req_id,
-                    principal,
-                    CoordCommand::KvCas {
-                        key,
-                        value,
-                        expected_version,
-                    },
+        "compact" => Ok(json!({ "snapshot_index": host.compact_now(req_str(req, "group_id")?).await? })),
+        "kv_get" => {
+            let entry = host
+                .kv_get(
+                    req_str(req, "group_id")?,
+                    req_str(req, "key")?,
+                    opt_bool(req, "linearizable", true),
                 )
                 .await?;
-            Ok(json!({ "index": idx, "output": out }))
-        }
-        "kv_get" => {
-            let group_id = req_str(req, "group_id")?;
-            let key = req_str(req, "key")?;
-            let linearizable = req
-                .get("linearizable")
-                .and_then(Value::as_bool)
-                .unwrap_or(true);
-            let entry = host.kv_get(group_id, key, linearizable).await?;
             Ok(json!({ "entry": entry }))
         }
-        "kv_delete" => {
-            let group_id = req_str(req, "group_id")?;
-            let key = req_str(req, "key")?.to_owned();
-            let expected_version = match req.get("expected_version") {
-                None | Some(Value::Null) => None,
-                Some(v) => Some(
-                    v.as_u64()
-                        .context("`expected_version` must be a non-negative integer")?,
-                ),
-            };
-            let (idx, out) = host
-                .propose_idempotent(
-                    group_id,
-                    req_id,
-                    principal,
-                    CoordCommand::KvDelete {
-                        key,
-                        expected_version,
-                    },
-                )
-                .await?;
-            Ok(json!({ "index": idx, "output": out }))
-        }
-        "lock_acquire" => {
-            let group_id = req_str(req, "group_id")?;
-            let name = req_str(req, "name")?.to_owned();
-            let holder_did = req_str(req, "holder_did")?.to_owned();
-            let ttl_ticks = req_u64(req, "ttl_ticks")?;
-            let now_tick = opt_u64(req, "now_tick", 0);
-            let (idx, out) = host
-                .propose_idempotent(
-                    group_id,
-                    req_id,
-                    principal,
-                    CoordCommand::LockAcquire {
-                        name,
-                        holder_did,
-                        ttl_ticks,
-                        now_tick,
-                    },
-                )
-                .await?;
-            Ok(json!({ "index": idx, "output": out }))
-        }
-        "lock_renew" => {
-            let group_id = req_str(req, "group_id")?;
-            let name = req_str(req, "name")?.to_owned();
-            let holder_did = req_str(req, "holder_did")?.to_owned();
-            let fencing_token = req_u64(req, "fencing_token")?;
-            let ttl_ticks = req_u64(req, "ttl_ticks")?;
-            let now_tick = opt_u64(req, "now_tick", 0);
-            let (idx, out) = host
-                .propose_idempotent(
-                    group_id,
-                    req_id,
-                    principal,
-                    CoordCommand::LockRenew {
-                        name,
-                        holder_did,
-                        fencing_token,
-                        ttl_ticks,
-                        now_tick,
-                    },
-                )
-                .await?;
-            Ok(json!({ "index": idx, "output": out }))
-        }
-        "lock_release" => {
-            let group_id = req_str(req, "group_id")?;
-            let name = req_str(req, "name")?.to_owned();
-            let holder_did = req_str(req, "holder_did")?.to_owned();
-            let fencing_token = req_u64(req, "fencing_token")?;
-            let (idx, out) = host
-                .propose_idempotent(
-                    group_id,
-                    req_id,
-                    principal,
-                    CoordCommand::LockRelease {
-                        name,
-                        holder_did,
-                        fencing_token,
-                    },
-                )
-                .await?;
-            Ok(json!({ "index": idx, "output": out }))
-        }
         "lock_status" => {
-            let group_id = req_str(req, "group_id")?;
-            let name = req_str(req, "name")?;
-            let linearizable = req
-                .get("linearizable")
-                .and_then(Value::as_bool)
-                .unwrap_or(true);
-            let lease = host.lease_get(group_id, name, linearizable).await?;
+            let lease = host
+                .lease_get(
+                    req_str(req, "group_id")?,
+                    req_str(req, "name")?,
+                    opt_bool(req, "linearizable", true),
+                )
+                .await?;
             Ok(json!({ "lease": lease }))
         }
-        "queue_enqueue" => {
-            let group_id = req_str(req, "group_id")?;
-            let queue = req_str(req, "queue")?.to_owned();
-            let task_id = req_str(req, "task_id")?.to_owned();
-            let payload = req
-                .get("payload")
-                .map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_owned))
-                .unwrap_or_default();
-            let (idx, out) = host
-                .propose_idempotent(
-                    group_id,
-                    req_id,
-                    principal,
-                    CoordCommand::TaskEnqueue {
-                        task_id,
-                        queue,
-                        payload,
-                    },
-                )
-                .await?;
-            Ok(json!({ "index": idx, "output": out }))
-        }
-        "queue_claim" => {
-            let group_id = req_str(req, "group_id")?;
-            let queue = req_str(req, "queue")?.to_owned();
-            let worker_did = opt_str(req, "worker_did").unwrap_or_else(|| host.self_did().to_owned());
-            let ttl_ticks = opt_u64(req, "ttl_ticks", 30_000);
-            let now_tick = opt_u64(req, "now_tick", 0);
-            let (idx, out) = host
-                .propose_idempotent(
-                    group_id,
-                    req_id,
-                    principal,
-                    CoordCommand::TaskClaim {
-                        queue,
-                        worker_did,
-                        ttl_ticks,
-                        now_tick,
-                    },
-                )
-                .await?;
-            Ok(json!({ "index": idx, "output": out }))
-        }
-        "queue_heartbeat" => {
-            let group_id = req_str(req, "group_id")?;
-            let task_id = req_str(req, "task_id")?.to_owned();
-            let worker_did = opt_str(req, "worker_did").unwrap_or_else(|| host.self_did().to_owned());
-            let fencing_token = req_u64(req, "fencing_token")?;
-            let ttl_ticks = opt_u64(req, "ttl_ticks", 30_000);
-            let now_tick = opt_u64(req, "now_tick", 0);
-            let (idx, out) = host
-                .propose_idempotent(
-                    group_id,
-                    req_id,
-                    principal,
-                    CoordCommand::TaskHeartbeat {
-                        task_id,
-                        worker_did,
-                        fencing_token,
-                        ttl_ticks,
-                        now_tick,
-                    },
-                )
-                .await?;
-            Ok(json!({ "index": idx, "output": out }))
-        }
-        "queue_ack" => {
-            let group_id = req_str(req, "group_id")?;
-            let task_id = req_str(req, "task_id")?.to_owned();
-            let worker_did = opt_str(req, "worker_did").unwrap_or_else(|| host.self_did().to_owned());
-            let fencing_token = req_u64(req, "fencing_token")?;
-            let now_tick = opt_u64(req, "now_tick", 0);
-            let result = req
-                .get("result")
-                .map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_owned))
-                .unwrap_or_default();
-            let (idx, out) = host
-                .propose_idempotent(
-                    group_id,
-                    req_id,
-                    principal,
-                    CoordCommand::TaskAck {
-                        task_id,
-                        worker_did,
-                        fencing_token,
-                        now_tick,
-                        result,
-                    },
-                )
-                .await?;
-            Ok(json!({ "index": idx, "output": out }))
-        }
-        "queue_nack" => {
-            let group_id = req_str(req, "group_id")?;
-            let task_id = req_str(req, "task_id")?.to_owned();
-            let worker_did = opt_str(req, "worker_did").unwrap_or_else(|| host.self_did().to_owned());
-            let fencing_token = req_u64(req, "fencing_token")?;
-            let now_tick = opt_u64(req, "now_tick", 0);
-            let (idx, out) = host
-                .propose_idempotent(
-                    group_id,
-                    req_id,
-                    principal,
-                    CoordCommand::TaskNack {
-                        task_id,
-                        worker_did,
-                        fencing_token,
-                        now_tick,
-                    },
-                )
-                .await?;
-            Ok(json!({ "index": idx, "output": out }))
-        }
-        "queue_fail" => {
-            let group_id = req_str(req, "group_id")?;
-            let task_id = req_str(req, "task_id")?.to_owned();
-            let worker_did = opt_str(req, "worker_did").unwrap_or_else(|| host.self_did().to_owned());
-            let fencing_token = req_u64(req, "fencing_token")?;
-            let now_tick = opt_u64(req, "now_tick", 0);
-            let error = req
-                .get("error")
-                .map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_owned))
-                .unwrap_or_default();
-            let (idx, out) = host
-                .propose_idempotent(
-                    group_id,
-                    req_id,
-                    principal,
-                    CoordCommand::TaskFail {
-                        task_id,
-                        worker_did,
-                        fencing_token,
-                        now_tick,
-                        error,
-                    },
-                )
-                .await?;
-            Ok(json!({ "index": idx, "output": out }))
-        }
         "queue_inspect" => {
-            let group_id = req_str(req, "group_id")?;
-            let task_id = req_str(req, "task_id")?;
-            let linearizable = req
-                .get("linearizable")
-                .and_then(Value::as_bool)
-                .unwrap_or(true);
-            let task = host.task_get(group_id, task_id, linearizable).await?;
+            let task = host
+                .task_get(
+                    req_str(req, "group_id")?,
+                    req_str(req, "task_id")?,
+                    opt_bool(req, "linearizable", true),
+                )
+                .await?;
             Ok(json!({ "task": task }))
         }
         "queue_list" => {
-            let group_id = req_str(req, "group_id")?;
-            let queue = opt_str(req, "queue");
-            let linearizable = req
-                .get("linearizable")
-                .and_then(Value::as_bool)
-                .unwrap_or(true);
             let tasks = host
-                .task_list(group_id, queue.as_deref(), linearizable)
+                .task_list(
+                    req_str(req, "group_id")?,
+                    opt_str(req, "queue").as_deref(),
+                    opt_bool(req, "linearizable", true),
+                )
                 .await?;
             Ok(json!({ "tasks": tasks }))
         }
-        "barrier_arrive" => {
+        "kv_put" | "kv_cas" | "kv_delete" | "lock_acquire" | "lock_renew" | "lock_release"
+        | "queue_enqueue" | "queue_claim" | "queue_heartbeat" | "queue_ack" | "queue_nack"
+        | "queue_fail" | "barrier_arrive" | "vote_propose" | "vote_cast" => {
             let group_id = req_str(req, "group_id")?;
-            let name = req_str(req, "name")?.to_owned();
-            let participant_did = req_str(req, "participant_did")?.to_owned();
-            let payload = req_str(req, "payload")?.to_owned();
-            let required_count = req_u64(req, "required_count")?;
+            let cmd = decode_coord_command(host, op, req)?;
             let (idx, out) = host
-                .propose_idempotent(
-                    group_id,
-                    req_id,
-                    principal,
-                    CoordCommand::BarrierArrive {
-                        name,
-                        participant_did,
-                        payload,
-                        required_count,
-                    },
-                )
-                .await?;
-            Ok(json!({ "index": idx, "output": out }))
-        }
-        "vote_propose" => {
-            let group_id = req_str(req, "group_id")?;
-            let proposal_id = req_str(req, "proposal_id")?.to_owned();
-            let proposer_did = req_str(req, "proposer_did")?.to_owned();
-            let threshold = req_u64(req, "threshold")?;
-            let payload = req_str(req, "payload")?.to_owned();
-            let (idx, out) = host
-                .propose_idempotent(
-                    group_id,
-                    req_id,
-                    principal,
-                    CoordCommand::VotePropose {
-                        proposal_id,
-                        proposer_did,
-                        threshold,
-                        payload,
-                    },
-                )
-                .await?;
-            Ok(json!({ "index": idx, "output": out }))
-        }
-        "vote_cast" => {
-            let group_id = req_str(req, "group_id")?;
-            let proposal_id = req_str(req, "proposal_id")?.to_owned();
-            let voter_did = req_str(req, "voter_did")?.to_owned();
-            let approve = req
-                .get("approve")
-                .and_then(Value::as_bool)
-                .context("missing bool field `approve`")?;
-            let (idx, out) = host
-                .propose_idempotent(
-                    group_id,
-                    req_id,
-                    principal,
-                    CoordCommand::VoteCast {
-                        proposal_id,
-                        voter_did,
-                        approve,
-                    },
-                )
+                .propose_idempotent(group_id, req_id, principal, cmd)
                 .await?;
             Ok(json!({ "index": idx, "output": out }))
         }
         "recovery_checkpoint" => {
-            let group_id = req_str(req, "group_id")?;
-            let cp = host.anchor_checkpoint(group_id).await?;
-            Ok(serde_json::to_value(cp)?)
+            Ok(serde_json::to_value(host.anchor_checkpoint(req_str(req, "group_id")?).await?)?)
         }
         "recovery_inspect" => {
-            let group_id = req_str(req, "group_id")?;
-            let inspection = host.inspect_recovery(group_id).await?;
-            Ok(serde_json::to_value(inspection)?)
+            Ok(serde_json::to_value(host.inspect_recovery(req_str(req, "group_id")?).await?)?)
         }
         "recovery_import" => {
             let cps_val = req
@@ -883,29 +439,31 @@ async fn dispatch(host: &Arc<MultiRaftHost>, req: &Value) -> Result<Value> {
                 .context("missing array field `checkpoints`")?;
             let cps: Vec<defra_raft_node::StoredCheckpoint> =
                 serde_json::from_value(cps_val.clone())?;
-            let imported = host.import_checkpoints(&cps).await?;
-            Ok(json!({ "imported": imported }))
+            Ok(json!({ "imported": host.import_checkpoints(&cps).await? }))
         }
         "recovery_force" => {
-            let group_id = req_str(req, "group_id")?;
-            let voters = parse_peer_pairs(req, "voters")?;
-            let from_cp = opt_str(req, "from_checkpoint_id");
-            let cp = host.force_recover_group(group_id, voters, from_cp).await?;
+            let cp = host
+                .force_recover_group(
+                    req_str(req, "group_id")?,
+                    parse_peer_pairs(req, "voters")?,
+                    opt_str(req, "from_checkpoint_id"),
+                )
+                .await?;
             Ok(serde_json::to_value(cp)?)
         }
         "recovery_reconcile" => {
-            let group_id = req_str(req, "group_id")?;
-            let voters = parse_peer_pairs(req, "voters")?;
-            let head_a = opt_str(req, "head_a_id");
-            let head_b = opt_str(req, "head_b_id");
             let report = host
-                .reconcile_forked_recovery(group_id, voters, head_a, head_b)
+                .reconcile_forked_recovery(
+                    req_str(req, "group_id")?,
+                    parse_peer_pairs(req, "voters")?,
+                    opt_str(req, "head_a_id"),
+                    opt_str(req, "head_b_id"),
+                )
                 .await?;
             Ok(serde_json::to_value(report)?)
         }
         "graphql" => {
-            let query = req_str(req, "query")?;
-            let resp = host.node().execute(query).await;
+            let resp = host.node().execute(req_str(req, "query")?).await;
             if resp.has_errors() {
                 bail!("graphql errors: {:?}", resp.errors);
             }

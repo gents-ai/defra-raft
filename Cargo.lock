@@ -1360,11 +1360,9 @@ dependencies = [
  "defra-node",
  "defra-raft-core",
  "defra-raft-node",
- "serde",
  "serde_json",
  "tempfile",
  "tokio",
- "tracing",
  "tracing-subscriber",
 ]
 
@@ -1393,23 +1391,17 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
- "bytes",
- "crypto",
  "defra-core",
  "defra-node",
  "defra-p2p-adapter",
  "defra-raft-core",
- "events",
- "identity",
  "rand 0.9.5",
  "serde",
  "serde_json",
  "storage",
- "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
- "tracing-subscriber",
  "workers",
 ]
 

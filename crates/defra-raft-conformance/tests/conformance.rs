@@ -6,15 +6,20 @@ use defra_raft_conformance::tla::{
     checked_in_modules, generated_dir, named_owners, render_modules, tla_dir, FamilyView,
 };
 use defra_raft_core::{
-    append_decision, apply_barrier_arrive, apply_kv_cas, apply_lock_acquire, apply_lock_release,
-    apply_lock_renew, apply_task_ack, apply_task_claim, apply_task_enqueue, apply_task_fail,
-    apply_task_heartbeat, apply_task_nack, compare_log, compute_commit_index, inspect_checkpoints,
-    may_advance_commit, may_propose_conf_change, may_serve_read_index, reconcile_forked_state,
-    term_action, vote_decision, AppendVerdict, BarrierArrival, BarrierEntry, CheckpointNode,
-    ConfChangeAction, ConfState, CoordState, DedupEntry, KvCasOutcome, KvEntry, LeaseEntry,
-    LeaseOutcome, LineageKind, LogEntry, LogOrder, LogState, MemberKind, Ord, Role, TaskEntry,
-    TaskOutcome, TaskStatus, TermAction, VoteBallot, VoteGrant, VoteProposal, VoteState,
+    append_decision, apply_barrier_arrive, apply_group_tune, apply_kv_cas, apply_lock_acquire,
+    apply_lock_release, apply_lock_renew, apply_task_ack, apply_task_claim, apply_task_enqueue,
+    apply_task_fail, apply_task_heartbeat, apply_task_nack, compare_log, compute_commit_index,
+    inspect_checkpoints, may_advance_commit, may_propose_conf_change, may_serve_read_index,
+    reconcile_forked_state, term_action, vote_decision, AppendVerdict, CheckpointNode,
+    ConfChangeAction, ConfState, CoordState, GroupTuneOutcome, GroupTuning, KvCasOutcome,
+    LeaseOutcome, LineageKind, LogEntry, LogOrder, LogState, MemberKind, Ord, Role, TaskOutcome,
+    TaskStatus, TermAction, VoteGrant, VoteState,
 };
+use serde::{de::DeserializeOwned, Serialize};
+
+fn recode<A: Serialize, B: DeserializeOwned>(v: &A) -> B {
+    serde_json::from_value(serde_json::to_value(v).expect("encode")).expect("decode")
+}
 
 #[test]
 fn family_schema_is_current() {
@@ -65,6 +70,7 @@ fn every_emitted_family_has_a_conformance_test() {
         "raft_core_conf_change_family",
         "raft_core_install_snapshot_family",
         "coordination_sm_barrier_arrive_family",
+        "coordination_sm_group_tune_family",
         "coordination_sm_kv_cas_family",
         "coordination_sm_lock_acquire_family",
         "coordination_sm_lock_release_family",
@@ -148,46 +154,12 @@ fn raft_decisions_may_serve_read_index_conforms_to_lean() {
     });
 }
 
-fn to_core_log(
-    snap_idx: u64,
-    snap_term: u64,
-    entries: impl IntoIterator<Item = (u64, u64, String)>,
-) -> LogState {
-    LogState {
-        snapshot_index: snap_idx,
-        snapshot_term: snap_term,
-        entries: entries
-            .into_iter()
-            .map(|(index, term, command)| LogEntry {
-                index,
-                term,
-                command,
-            })
-            .collect(),
-    }
-}
-
 #[test]
 fn raft_core_append_log_conforms_to_lean() {
-    use families::raft_core_append_log_family::{AppendLogOutput, LogEntry as FEntry, LogState as FLog};
+    use families::raft_core_append_log_family::AppendLogOutput;
     families::raft_core_append_log_family::replay(|i| {
-        let log = to_core_log(
-            i.log.snapshot_index,
-            i.log.snapshot_term,
-            i.log
-                .entries
-                .iter()
-                .map(|e| (e.index, e.term, e.command.clone())),
-        );
-        let incoming: Vec<LogEntry> = i
-            .incoming
-            .iter()
-            .map(|e| LogEntry {
-                index: e.index,
-                term: e.term,
-                command: e.command.clone(),
-            })
-            .collect();
+        let log: LogState = recode(&i.log);
+        let incoming: Vec<LogEntry> = recode(&i.incoming);
         let matched = log.prev_log_matches(i.prev_index, i.prev_term);
         let resulting = if matched {
             log.apply_append(&incoming)
@@ -196,19 +168,7 @@ fn raft_core_append_log_conforms_to_lean() {
         };
         AppendLogOutput {
             matched,
-            resulting_log: FLog {
-                snapshot_index: resulting.snapshot_index,
-                snapshot_term: resulting.snapshot_term,
-                entries: resulting
-                    .entries
-                    .into_iter()
-                    .map(|e| FEntry {
-                        index: e.index,
-                        term: e.term,
-                        command: e.command,
-                    })
-                    .collect(),
-            },
+            resulting_log: recode(&resulting),
         }
     });
 }
@@ -216,82 +176,44 @@ fn raft_core_append_log_conforms_to_lean() {
 #[test]
 fn raft_core_commit_index_conforms_to_lean() {
     families::raft_core_commit_index_family::replay(|i| {
-        let log = to_core_log(
-            i.log.snapshot_index,
-            i.log.snapshot_term,
-            i.log
-                .entries
-                .iter()
-                .map(|e| (e.index, e.term, e.command.clone())),
-        );
+        let log: LogState = recode(&i.log);
         compute_commit_index(i.current_term, i.commit_index, &log, &i.voter_match_indices)
     });
 }
 
 #[test]
 fn raft_core_conf_change_conforms_to_lean() {
-    use families::raft_core_conf_change_family::ConfState as FConf;
     families::raft_core_conf_change_family::replay::<ConfChangeAction>(|i| {
-        let conf = ConfState {
-            voters: i.conf.voters.clone(),
-            learners: i.conf.learners.clone(),
-        };
-        let next = conf.apply_change(i.action, &i.did);
-        FConf {
-            voters: next.voters,
-            learners: next.learners,
-        }
+        let conf: ConfState = recode(&i.conf);
+        recode(&conf.apply_change(i.action, &i.did))
     });
 }
 
 #[test]
 fn raft_core_install_snapshot_conforms_to_lean() {
-    use families::raft_core_install_snapshot_family::{LogEntry as FEntry, LogState as FLog};
     families::raft_core_install_snapshot_family::replay(|i| {
-        let log = to_core_log(
-            i.log.snapshot_index,
-            i.log.snapshot_term,
-            i.log
-                .entries
-                .iter()
-                .map(|e| (e.index, e.term, e.command.clone())),
-        );
-        let next = log.install_snapshot(i.snap_index, i.snap_term);
-        FLog {
-            snapshot_index: next.snapshot_index,
-            snapshot_term: next.snapshot_term,
-            entries: next
-                .entries
-                .into_iter()
-                .map(|e| FEntry {
-                    index: e.index,
-                    term: e.term,
-                    command: e.command,
-                })
-                .collect(),
-        }
+        let log: LogState = recode(&i.log);
+        recode(&log.install_snapshot(i.snap_index, i.snap_term))
     });
 }
 
-fn decode_coord_state(val: &serde_json::Value) -> CoordState {
-    serde_json::from_value(val.clone()).expect("decode CoordState")
-}
-
-fn encode_coord_state<T: serde::de::DeserializeOwned>(state: &CoordState) -> T {
-    let val = serde_json::to_value(state).expect("encode CoordState");
-    serde_json::from_value(val).expect("recode CoordState")
+#[test]
+fn raft_core_compare_log_conforms_to_lean() {
+    families::raft_core_compare_log_family::replay::<LogOrder>(|i| {
+        compare_log(i.cand_term, i.cand_index, i.voter_term, i.voter_index)
+    });
 }
 
 #[test]
 fn coordination_kv_cas_conforms_to_lean() {
     use families::coordination_sm_kv_cas_family::KvCasResult;
     families::coordination_sm_kv_cas_family::replay::<KvCasOutcome, TaskStatus>(|i| {
-        let state = decode_coord_state(&serde_json::to_value(&i.state).unwrap());
+        let state: CoordState = recode(&i.state);
         let (next, outcome) =
             apply_kv_cas(&state, i.commit_index, &i.key, &i.value, i.expected_version);
         KvCasResult {
             outcome,
-            new_state: encode_coord_state(&next),
+            new_state: recode(&next),
         }
     });
 }
@@ -300,7 +222,7 @@ fn coordination_kv_cas_conforms_to_lean() {
 fn coordination_lock_acquire_conforms_to_lean() {
     use families::coordination_sm_lock_acquire_family::LockAcquireResult;
     families::coordination_sm_lock_acquire_family::replay::<LeaseOutcome, TaskStatus>(|i| {
-        let state = decode_coord_state(&serde_json::to_value(&i.state).unwrap());
+        let state: CoordState = recode(&i.state);
         let (next, outcome, fencing_token) = apply_lock_acquire(
             &state,
             i.commit_index,
@@ -312,7 +234,7 @@ fn coordination_lock_acquire_conforms_to_lean() {
         LockAcquireResult {
             outcome,
             fencing_token,
-            new_state: encode_coord_state(&next),
+            new_state: recode(&next),
         }
     });
 }
@@ -321,7 +243,7 @@ fn coordination_lock_acquire_conforms_to_lean() {
 fn coordination_task_claim_conforms_to_lean() {
     use families::coordination_sm_task_claim_family::TaskClaimResult;
     families::coordination_sm_task_claim_family::replay::<TaskOutcome, TaskStatus>(|i| {
-        let state = decode_coord_state(&serde_json::to_value(&i.state).unwrap());
+        let state: CoordState = recode(&i.state);
         let (next, outcome, task_id, fencing_token) = apply_task_claim(
             &state,
             i.commit_index,
@@ -334,15 +256,8 @@ fn coordination_task_claim_conforms_to_lean() {
             outcome,
             task_id,
             fencing_token,
-            new_state: encode_coord_state(&next),
+            new_state: recode(&next),
         }
-    });
-}
-
-#[test]
-fn raft_core_compare_log_conforms_to_lean() {
-    families::raft_core_compare_log_family::replay::<LogOrder>(|i| {
-        compare_log(i.cand_term, i.cand_index, i.voter_term, i.voter_index)
     });
 }
 
@@ -350,7 +265,7 @@ fn raft_core_compare_log_conforms_to_lean() {
 fn coordination_lock_renew_conforms_to_lean() {
     use families::coordination_sm_lock_renew_family::LockSimpleResult;
     families::coordination_sm_lock_renew_family::replay::<LeaseOutcome, TaskStatus>(|i| {
-        let state = decode_coord_state(&serde_json::to_value(&i.state).unwrap());
+        let state: CoordState = recode(&i.state);
         let (next, outcome) = apply_lock_renew(
             &state,
             i.commit_index,
@@ -362,7 +277,7 @@ fn coordination_lock_renew_conforms_to_lean() {
         );
         LockSimpleResult {
             outcome,
-            new_state: encode_coord_state(&next),
+            new_state: recode(&next),
         }
     });
 }
@@ -371,12 +286,12 @@ fn coordination_lock_renew_conforms_to_lean() {
 fn coordination_lock_release_conforms_to_lean() {
     use families::coordination_sm_lock_release_family::LockSimpleResult;
     families::coordination_sm_lock_release_family::replay::<LeaseOutcome, TaskStatus>(|i| {
-        let state = decode_coord_state(&serde_json::to_value(&i.state).unwrap());
+        let state: CoordState = recode(&i.state);
         let (next, outcome) =
             apply_lock_release(&state, i.commit_index, &i.name, &i.holder_did, i.fencing_token);
         LockSimpleResult {
             outcome,
-            new_state: encode_coord_state(&next),
+            new_state: recode(&next),
         }
     });
 }
@@ -385,12 +300,12 @@ fn coordination_lock_release_conforms_to_lean() {
 fn coordination_task_enqueue_conforms_to_lean() {
     use families::coordination_sm_task_enqueue_family::TaskSimpleResult;
     families::coordination_sm_task_enqueue_family::replay::<TaskOutcome, TaskStatus>(|i| {
-        let state = decode_coord_state(&serde_json::to_value(&i.state).unwrap());
+        let state: CoordState = recode(&i.state);
         let (next, outcome) =
             apply_task_enqueue(&state, i.commit_index, &i.task_id, &i.queue, &i.payload);
         TaskSimpleResult {
             outcome,
-            new_state: encode_coord_state(&next),
+            new_state: recode(&next),
         }
     });
 }
@@ -399,7 +314,7 @@ fn coordination_task_enqueue_conforms_to_lean() {
 fn coordination_task_ack_conforms_to_lean() {
     use families::coordination_sm_task_ack_family::TaskSimpleResult;
     families::coordination_sm_task_ack_family::replay::<TaskOutcome, TaskStatus>(|i| {
-        let state = decode_coord_state(&serde_json::to_value(&i.state).unwrap());
+        let state: CoordState = recode(&i.state);
         let (next, outcome) = apply_task_ack(
             &state,
             i.commit_index,
@@ -411,7 +326,7 @@ fn coordination_task_ack_conforms_to_lean() {
         );
         TaskSimpleResult {
             outcome,
-            new_state: encode_coord_state(&next),
+            new_state: recode(&next),
         }
     });
 }
@@ -420,7 +335,7 @@ fn coordination_task_ack_conforms_to_lean() {
 fn coordination_task_nack_conforms_to_lean() {
     use families::coordination_sm_task_nack_family::TaskSimpleResult;
     families::coordination_sm_task_nack_family::replay::<TaskOutcome, TaskStatus>(|i| {
-        let state = decode_coord_state(&serde_json::to_value(&i.state).unwrap());
+        let state: CoordState = recode(&i.state);
         let (next, outcome) = apply_task_nack(
             &state,
             i.commit_index,
@@ -431,7 +346,7 @@ fn coordination_task_nack_conforms_to_lean() {
         );
         TaskSimpleResult {
             outcome,
-            new_state: encode_coord_state(&next),
+            new_state: recode(&next),
         }
     });
 }
@@ -440,7 +355,7 @@ fn coordination_task_nack_conforms_to_lean() {
 fn coordination_task_heartbeat_conforms_to_lean() {
     use families::coordination_sm_task_heartbeat_family::TaskHeartbeatResult;
     families::coordination_sm_task_heartbeat_family::replay::<TaskOutcome, TaskStatus>(|i| {
-        let state = decode_coord_state(&serde_json::to_value(&i.state).unwrap());
+        let state: CoordState = recode(&i.state);
         let (next, outcome, expires_at_tick) = apply_task_heartbeat(
             &state,
             i.commit_index,
@@ -453,7 +368,7 @@ fn coordination_task_heartbeat_conforms_to_lean() {
         TaskHeartbeatResult {
             outcome,
             expires_at_tick,
-            new_state: encode_coord_state(&next),
+            new_state: recode(&next),
         }
     });
 }
@@ -462,7 +377,7 @@ fn coordination_task_heartbeat_conforms_to_lean() {
 fn coordination_task_fail_conforms_to_lean() {
     use families::coordination_sm_task_fail_family::TaskSimpleResult;
     families::coordination_sm_task_fail_family::replay::<TaskOutcome, TaskStatus>(|i| {
-        let state = decode_coord_state(&serde_json::to_value(&i.state).unwrap());
+        let state: CoordState = recode(&i.state);
         let (next, outcome) = apply_task_fail(
             &state,
             i.commit_index,
@@ -474,7 +389,7 @@ fn coordination_task_fail_conforms_to_lean() {
         );
         TaskSimpleResult {
             outcome,
-            new_state: encode_coord_state(&next),
+            new_state: recode(&next),
         }
     });
 }
@@ -483,7 +398,7 @@ fn coordination_task_fail_conforms_to_lean() {
 fn coordination_barrier_arrive_conforms_to_lean() {
     use families::coordination_sm_barrier_arrive_family::BarrierArriveResult;
     families::coordination_sm_barrier_arrive_family::replay::<TaskStatus>(|i| {
-        let state = decode_coord_state(&serde_json::to_value(&i.state).unwrap());
+        let state: CoordState = recode(&i.state);
         let (next, released) = apply_barrier_arrive(
             &state,
             i.commit_index,
@@ -494,90 +409,39 @@ fn coordination_barrier_arrive_conforms_to_lean() {
         );
         BarrierArriveResult {
             released,
-            new_state: encode_coord_state(&next),
+            new_state: recode(&next),
+        }
+    });
+}
+
+#[test]
+fn coordination_group_tune_conforms_to_lean() {
+    use families::coordination_sm_group_tune_family::GroupTuneResult;
+    families::coordination_sm_group_tune_family::replay::<GroupTuneOutcome, TaskStatus>(|i| {
+        let state: CoordState = recode(&i.state);
+        let tuning: GroupTuning = recode(&i.tuning);
+        let (next, outcome) = apply_group_tune(&state, i.commit_index, &tuning);
+        GroupTuneResult {
+            outcome,
+            new_state: recode(&next),
         }
     });
 }
 
 #[test]
 fn recovery_inspect_checkpoints_conforms_to_lean() {
-    use families::defra_raft_recovery_recovery_inspect_checkpoints_family::LineageReport;
     families::defra_raft_recovery_recovery_inspect_checkpoints_family::replay::<LineageKind>(|i| {
-        let nodes: Vec<CheckpointNode> = i
-            .nodes
-            .iter()
-            .map(|n| CheckpointNode {
-                checkpoint_id: n.checkpoint_id.clone(),
-                parent_ids: n.parent_ids.clone(),
-                term: n.term,
-                last_index: n.last_index,
-                state_sha256: n.state_sha256.clone(),
-            })
-            .collect();
-        let report = inspect_checkpoints(&nodes);
-        LineageReport {
-            kind: report.kind,
-            head_ids: report.head_ids,
-            lca_id: report.lca_id,
-        }
+        let nodes: Vec<CheckpointNode> = recode(&i.nodes);
+        recode(&inspect_checkpoints(&nodes))
     });
 }
 
 #[test]
 fn recovery_reconcile_forked_state_conforms_to_lean() {
-    use families::defra_raft_recovery_recovery_reconcile_forked_state_family::{
-        KvConflict, ReconcileResult, TaskConflict,
-    };
     families::defra_raft_recovery_recovery_reconcile_forked_state_family::replay::<TaskStatus>(|i| {
-        let lca = i
-            .lca
-            .as_ref()
-            .map(|s| decode_coord_state(&serde_json::to_value(s).unwrap()));
-        let branch_a = decode_coord_state(&serde_json::to_value(&i.branch_a).unwrap());
-        let branch_b = decode_coord_state(&serde_json::to_value(&i.branch_b).unwrap());
-        let res = reconcile_forked_state(lca.as_ref(), &branch_a, &branch_b);
-        ReconcileResult {
-            merged: encode_coord_state(&res.merged),
-            kv_conflicts: res
-                .kv_conflicts
-                .into_iter()
-                .map(|c| KvConflict {
-                    key: c.key,
-                    value_a: c.value_a,
-                    version_a: c.version_a,
-                    value_b: c.value_b,
-                    version_b: c.version_b,
-                })
-                .collect(),
-            task_conflicts: res
-                .task_conflicts
-                .into_iter()
-                .map(|c| TaskConflict {
-                    task_id: c.task_id,
-                    status_a: c.status_a,
-                    result_a: c.result_a,
-                    status_b: c.status_b,
-                    result_b: c.result_b,
-                })
-                .collect(),
-            invalidated_lease_count: res.invalidated_lease_count as u64,
-        }
+        let lca: Option<CoordState> = i.lca.as_ref().map(recode);
+        let branch_a: CoordState = recode(&i.branch_a);
+        let branch_b: CoordState = recode(&i.branch_b);
+        recode(&reconcile_forked_state(lca.as_ref(), &branch_a, &branch_b))
     });
-}
-
-// Keep unused imports checked when CoordState evolves
-#[allow(dead_code)]
-fn _assert_coord_types(
-    _: (
-        BarrierArrival,
-        BarrierEntry,
-        DedupEntry,
-        KvEntry,
-        LeaseEntry,
-        TaskEntry,
-        TaskStatus,
-        VoteBallot,
-        VoteProposal,
-    ),
-) {
 }

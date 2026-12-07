@@ -25,10 +25,11 @@ pub use recovery::{
     KvConflict, LineageKind, LineageReport, ReconcileResult, TaskConflict,
 };
 pub use state_machine::{
-    advance_clock, apply_barrier_arrive, apply_kv_cas, apply_lock_acquire, apply_lock_release,
-    apply_lock_renew, apply_task_ack, apply_task_claim, apply_task_enqueue, apply_task_fail,
-    apply_task_heartbeat, apply_task_nack, next_token, BarrierArrival, BarrierEntry, CoordCommand,
-    CoordOutput, CoordState, CoordinationStateMachine, DedupEntry, KvCasOutcome, KvEntry,
-    LeaseEntry, LeaseOutcome, ReplicatedCommand, StateMachine, TaskEntry, TaskOutcome, TaskStatus,
-    VoteBallot, VoteProposal, MAX_DEDUP_ENTRIES, MAX_TTL_TICKS,
+    advance_clock, apply_barrier_arrive, apply_group_tune, apply_kv_cas, apply_lock_acquire,
+    apply_lock_release, apply_lock_renew, apply_task_ack, apply_task_claim, apply_task_enqueue,
+    apply_task_fail, apply_task_heartbeat, apply_task_nack, next_token, validate_group_tuning,
+    BarrierArrival, BarrierEntry, CoordCommand, CoordOutput, CoordState, CoordinationStateMachine,
+    DedupEntry, GroupTuneOutcome, GroupTuning, KvCasOutcome, KvEntry, LeaseEntry, LeaseOutcome,
+    ReplicatedCommand, StateMachine, TaskEntry, TaskOutcome, TaskStatus, VoteBallot, VoteProposal,
+    MAX_DEDUP_ENTRIES, MAX_TTL_TICKS,
 };

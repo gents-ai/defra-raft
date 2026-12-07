@@ -17,6 +17,18 @@ type RaftGroupStatus {
   learners_json: String
 }
 
+type RaftGroupConfig {
+  group_id: String
+  tick_ms: Int
+  election_timeout_min_ticks: Int
+  election_timeout_max_ticks: Int
+  heartbeat_interval_ticks: Int
+  snapshot_threshold_entries: Int
+  max_entries_per_append: Int
+  max_append_bytes: Int
+  snapshot_chunk_bytes: Int
+}
+
 type RaftKvView {
   group_id: String
   key: String
