@@ -119,16 +119,21 @@ jobs:
           name: gents-cli-Linux-X64
           path: gents-bin
 
-      - name: Install build tools
+      - name: Install build tools and Lean 4
         run: |
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends zstd jq
           rustup target add wasm32-wasip1
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
+            | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
 
-      - name: Run Rust workspace and actor tests
+      - name: Build Lean 4 models and run Rust + actor tests
         run: |
           set -euo pipefail
+          make lean-check-sorry
+          make lean-build
           cargo test --workspace
           cargo test --manifest-path crates/raft-actor/Cargo.toml
 
