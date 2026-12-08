@@ -27,16 +27,17 @@ pub use transitions::{
 pub const MAX_DEDUP_ENTRIES: usize = 1_024;
 
 /// Maximum terminal (`Completed` / `Failed`) tasks retained in `CoordState` snapshots.
-pub const MAX_TERMINAL_TASKS: usize = 512;
+/// Kept below the host's 256-row view query page so snapshot reconciliation sees all rows in one scan.
+pub const MAX_TERMINAL_TASKS: usize = 128;
 
 /// Maximum expired leases retained in `CoordState` snapshots (`max_fencing_token` is never pruned).
-pub const MAX_EXPIRED_LEASES: usize = 512;
+pub const MAX_EXPIRED_LEASES: usize = 128;
 
 /// Maximum released barriers retained in `CoordState` snapshots.
-pub const MAX_RELEASED_BARRIERS: usize = 256;
+pub const MAX_RELEASED_BARRIERS: usize = 128;
 
 /// Maximum decided vote proposals retained in `CoordState` snapshots.
-pub const MAX_DECIDED_VOTES: usize = 256;
+pub const MAX_DECIDED_VOTES: usize = 128;
 
 /// View keys evicted by deterministic state-machine lifecycle pruning since the last drain.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

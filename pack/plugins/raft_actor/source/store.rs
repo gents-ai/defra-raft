@@ -467,6 +467,7 @@ fn reconcile_view<H, T, FK, FF>(
     ) else {
         return;
     };
+    let truncated = rows.len() >= 256;
     let mut existing: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for row in rows {
         if let (Some(id), Some(k)) = (
@@ -478,7 +479,24 @@ fn reconcile_view<H, T, FK, FF>(
     }
     for item in items {
         let key = key_of(item);
-        let ids = existing.remove(key).unwrap_or_default();
+        let mut ids = existing.remove(key).unwrap_or_default();
+        if ids.is_empty() && truncated {
+            if let Ok(found) = host.doc_query(
+                collection,
+                &["_docID"],
+                Some(json!({
+                    "group_id": { "_eq": group_id },
+                    key_field: { "_eq": key }
+                })),
+                Some(4),
+            ) {
+                for row in found {
+                    if let Some(id) = row.get("_docID").and_then(Value::as_str) {
+                        ids.push(id.to_owned());
+                    }
+                }
+            }
+        }
         if let Some(id) = ids.first() {
             let mut fields = fields_of(item, false);
             fields.insert("updated_at_index".into(), json!(gql_i64(applied_index)));

@@ -1014,13 +1014,13 @@ impl MultiRaftActor {
                     let _ = host.kv_batch(vec![op]);
                 }
             }
-            for (doc_id, val) in completed_docs {
-                self.complete_command_doc(host, &doc_id, "committed", &val);
-            }
             if !dirty_views.is_empty() {
                 if let Some(g) = self.groups.get_mut(group_id) {
                     project_dirty_views(host, group_id, g.sm.state(), &dirty_views, &mut g.view_cache);
                 }
+            }
+            for (doc_id, val) in completed_docs {
+                self.complete_command_doc(host, &doc_id, "committed", &val);
             }
             if should_compact {
                 self.compact_group(host, group_id, 16);

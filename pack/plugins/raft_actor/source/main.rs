@@ -876,5 +876,47 @@ mod tests {
             cp_rows <= 8,
             "RaftCheckpoint rows must be pruned <= 8 (got {cp_rows})"
         );
+
+        // Enqueue, claim, and ack MAX_TERMINAL_TASKS + 20 tasks -> RaftTaskView must stay <= 128!
+        for t in 0..148u64 {
+            let tid = format!("pt-{t}");
+            c.submit_cmd(
+                leader,
+                "prune",
+                &format!("enq-{t}"),
+                "did:key:op",
+                json!({ "op": "task_enqueue", "task_id": tid, "queue": "pq", "payload": "p" }),
+            );
+            c.drive(4);
+            let claim_id = c.submit_cmd(
+                leader,
+                "prune",
+                &format!("clm-{t}"),
+                "did:key:w",
+                json!({ "op": "task_claim", "queue": "pq", "worker_did": "did:key:w", "ttl_ticks": 5000 }),
+            );
+            c.drive(4);
+            let res: Value = serde_json::from_str(
+                c.cmd_row(leader, &claim_id)["result_json"].as_str().unwrap(),
+            )
+            .unwrap();
+            let tok = res["output"]["fencing_token"].as_u64().unwrap();
+            let ack_id = c.submit_cmd(
+                leader,
+                "prune",
+                &format!("ack-{t}"),
+                "did:key:w",
+                json!({ "op": "task_ack", "task_id": format!("pt-{t}"), "worker_did": "did:key:w", "fencing_token": tok, "result": "ok" }),
+            );
+            c.drive(4);
+            assert_eq!(c.cmd_row(leader, &ack_id)["status"], "committed");
+        }
+        for i in 0..3 {
+            let tv = c.hosts[i].docs.get("RaftTaskView").map_or(0, Vec::len);
+            assert!(
+                tv <= 128,
+                "node {i} RaftTaskView must be pruned <= 128 (got {tv})"
+            );
+        }
     }
 }
