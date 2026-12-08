@@ -134,6 +134,7 @@ jobs:
           set -euo pipefail
           make lean-check-sorry
           make lean-build
+          python3 -c "import sys; sys.path.insert(0, 'proofs/tla/scripts'); import tla_check; print(tla_check.ensure_tla2tools())"
           cargo test --workspace
           cargo test --manifest-path crates/raft-actor/Cargo.toml
 
