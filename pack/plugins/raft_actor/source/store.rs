@@ -783,8 +783,9 @@ where
     }
 }
 
-/// Prunes leftover terminal (`committed` / `error`) `RaftCommand` rows beyond `max_keep` on boot.
-pub fn prune_terminal_commands<H>(host: &mut H, max_keep: usize)
+/// Prunes leftover terminal (`committed` / `error`) `RaftCommand` rows beyond `max_keep` on boot
+/// and returns the retained terminal doc IDs so the actor's FIFO queue tracks them across restarts.
+pub fn prune_terminal_commands<H>(host: &mut H, max_keep: usize) -> Vec<String>
 where
     H: HostClient,
 {
@@ -804,12 +805,13 @@ where
         }
     }
     if terminal_ids.len() <= max_keep {
-        return;
+        return terminal_ids;
     }
     let excess = terminal_ids.len() - max_keep;
-    for doc_id in terminal_ids.into_iter().take(excess) {
+    for doc_id in terminal_ids.drain(0..excess) {
         let _ = host.doc_delete("RaftCommand", &doc_id);
     }
+    terminal_ids
 }
 
 pub fn update_command_doc<H>(host: &mut H, doc_id: &str, status: &str, result: &Value)

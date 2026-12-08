@@ -253,13 +253,13 @@ impl MultiRaftActor {
             groups.insert(gid, rt);
         }
 
-        prune_terminal_commands(host, MAX_RETAINED_COMMAND_DOCS);
+        let retained_terminal = prune_terminal_commands(host, MAX_RETAINED_COMMAND_DOCS);
 
         let mut actor = Self {
             self_did,
             known_peers,
             groups,
-            terminal_cmd_docs: VecDeque::new(),
+            terminal_cmd_docs: VecDeque::from(retained_terminal),
             rng,
             last_now_ms: 1,
         };
