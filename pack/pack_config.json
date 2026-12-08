@@ -1,5 +1,4 @@
 {
-  "node": {},
   "tools": [
     {
       "tools_id": "raft-coordination",
@@ -13,7 +12,7 @@
   ],
   "eval_definitions": [
     {
-      "definition_id": "defra-raft-coordination",
+      "definition_id": "raft-coordination",
       "comparability_version": 1,
       "subject": { "kind": "agent" },
       "cases": [

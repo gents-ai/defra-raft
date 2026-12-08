@@ -1,5 +1,6 @@
 /target/
 **/target/
+/dist/
 /proofs/lean/.lake/
 /proofs/tla/states/
 **/*.dot

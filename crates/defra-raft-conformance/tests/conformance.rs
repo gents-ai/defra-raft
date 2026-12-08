@@ -196,7 +196,7 @@ fn crate_dependencies_follow_the_layers() {
     };
 
     let core_deps = parse_deps("crates/defra-raft-core/Cargo.toml");
-    let actor_deps = parse_deps("pack/plugins/raft_actor/Cargo.toml");
+    let actor_deps = parse_deps("crates/raft-actor/Cargo.toml");
     for (label, deps) in [("defra-raft-core", &core_deps), ("raft_actor", &actor_deps)] {
         for forbidden in [
             "tokio",

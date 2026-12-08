@@ -1,0 +1,230 @@
+name: Build, test, and publish gents/raft pack
+
+on:
+  push:
+    branches: [main]
+    tags:
+      - "v*"
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      gents_ref:
+        description: "gents branch to build against (default: main)"
+        required: false
+        default: main
+
+concurrency:
+  group: pack-publish-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  RUST_MIN_STACK: "16777216"
+  REGISTRY: https://registry.dev.gents.xyz
+
+jobs:
+  resolve:
+    name: Resolve gents ref
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.main.outputs.sha }}
+    steps:
+      - name: Resolve gents ref
+        id: main
+        env:
+          GENTS_REF: ${{ inputs.gents_ref || 'main' }}
+        run: |
+          set -euo pipefail
+          ref="$GENTS_REF"
+          git check-ref-format --branch "$ref" >/dev/null || { echo "::error::Invalid gents ref '$ref'."; exit 1; }
+          sha="$(git ls-remote https://github.com/gents-ai/gents.git "refs/heads/$ref" | cut -f1)"
+          [[ -n "$sha" ]] || { echo "::error::Could not resolve gents ref '$ref'."; exit 1; }
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "gents $ref is $sha"
+
+  gents:
+    name: Build gents CLI
+    needs: resolve
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Restore gents CLI
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: gents-bin
+          key: gents-cli-ci-o3-${{ runner.os }}-${{ runner.arch }}-${{ needs.resolve.outputs.sha }}
+
+      - name: Check out gents
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: gents-ai/gents
+          ref: ${{ needs.resolve.outputs.sha }}
+          path: gents
+          persist-credentials: false
+
+      - name: Free disk space
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+
+      - name: Install Linux build dependencies
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang cmake libclang-dev libssl-dev pkg-config protobuf-compiler
+
+      - name: Configure Rust toolchain
+        if: steps.cache.outputs.cache-hit != 'true'
+        working-directory: gents
+        run: |
+          set -euo pipefail
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add wasm32-unknown-unknown
+
+      - name: Build gents CLI
+        if: steps.cache.outputs.cache-hit != 'true'
+        working-directory: gents
+        env:
+          GENTS_BUILD_GIT_SHA: ${{ needs.resolve.outputs.sha }}
+        run: |
+          set -euo pipefail
+          mkdir -p ../gents-bin
+          cargo build --locked -p gents-cli --bin gents --release
+          cp target/release/gents ../gents-bin/gents
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gents-cli-Linux-X64
+          path: gents-bin/gents
+          retention-days: 7
+
+  pack:
+    name: Build and verify gents/raft pack
+    needs: [resolve, gents]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: gents-cli-Linux-X64
+          path: gents-bin
+
+      - name: Install build tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends zstd jq
+          rustup target add wasm32-wasip1
+
+      - name: Run Rust workspace and actor tests
+        run: |
+          set -euo pipefail
+          cargo test --workspace
+          cargo test --manifest-path crates/raft-actor/Cargo.toml
+
+      - name: Build and verify gents/raft .pack
+        env:
+          GENTS: ${{ github.workspace }}/gents-bin/gents
+        run: |
+          set -euo pipefail
+          chmod +x "$GENTS"
+          make actor-build
+          mkdir -p dist
+          "$GENTS" config pack build pack --out dist/gents.raft.pack
+          "$GENTS" config pack verify dist/gents.raft.pack
+          "$GENTS" config pack check pack
+          "$GENTS" config pack test pack
+          TMPHOME="$(mktemp -d)"
+          PORT=19873
+          trap 'kill "${SPID:-}" 2>/dev/null || true; wait "${SPID:-}" 2>/dev/null || true; rm -rf "$TMPHOME"' EXIT
+          GENTS_DESKTOP_HOME="$TMPHOME/desktop" "$GENTS" init --home "$TMPHOME/home" --desktop-home "$TMPHOME/desktop" </dev/null >/dev/null
+          GENTS_DESKTOP_HOME="$TMPHOME/desktop" "$GENTS" runtime server --home "$TMPHOME/home" --http-port "$PORT" >"$TMPHOME/server.log" 2>&1 &
+          SPID=$!
+          for _ in $(seq 1 60); do
+            curl -fsS "http://127.0.0.1:$PORT/api/v0/graphql/status" >/dev/null 2>&1 && break
+            sleep 0.25
+          done
+          GENTS_DESKTOP_HOME="$TMPHOME/desktop" "$GENTS" config pack install dist/gents.raft.pack \
+            --graphql "http://127.0.0.1:$PORT/api/v0/graphql" \
+            --home "$TMPHOME/home" \
+            --grant-authority
+          (cd dist && sha256sum gents.raft.pack > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pack-raft-Linux
+          path: |
+            dist/gents.raft.pack
+            dist/SHA256SUMS.txt
+          retention-days: 30
+
+  publish:
+    name: Publish gents/raft to registry
+    needs: [pack]
+    if: >-
+      (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))) ||
+      github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GENTS_REGISTRY_TOKEN: ${{ secrets.GENTS_REGISTRY_TOKEN }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: gents-cli-Linux-X64
+          path: gents-bin
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: pack-raft-Linux
+          path: dist
+
+      - name: Verify and publish unpublished version
+        run: |
+          set -euo pipefail
+          chmod +x gents-bin/gents
+          gents-bin/gents config pack verify dist/gents.raft.pack
+          version="$(tar -xzOf dist/gents.raft.pack pack.json | jq -r .version)"
+          if [[ -z "$GENTS_REGISTRY_TOKEN" ]]; then
+            echo "::notice::GENTS_REGISTRY_TOKEN is not configured; built and verified gents/raft@$version without publishing."
+            exit 0
+          fi
+          status="$(curl -sS -o /dev/null -w '%{http_code}' "$REGISTRY/api/v1/packs/gents/raft/$version")"
+          case "$status" in
+            200) echo "gents/raft@$version is already published; bump pack/manifest.json version to publish a new release." ;;
+            404)
+              gents-bin/gents config pack publish dist/gents.raft.pack --registry "$REGISTRY"
+              echo "::notice::Published gents/raft@$version to $REGISTRY." ;;
+            *)
+              echo "::error::Checking gents/raft@$version on $REGISTRY returned HTTP $status." >&2
+              exit 1 ;;
+          esac
+
+      - name: Attach pack to GitHub release on v* tags
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          cd dist
+          sha256sum -c SHA256SUMS.txt
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" \
+              --verify-tag \
+              --title "$tag" \
+              --notes "Prebuilt gents/raft pack archive and SHA256SUMS."
+          fi
+          gh release upload "$tag" gents.raft.pack SHA256SUMS.txt --clobber

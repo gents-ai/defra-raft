@@ -1,4 +1,4 @@
-//! Pure document-driven Afterburner (`.afb`) WASM plugin for `gents/defra_raft`.
+//! Pure document-driven Afterburner (`.afb`) WASM plugin for `gents/raft`.
 //! Uses the `{argv, options}` command-tool contract so Gents's `script` JS API
 //! automatically exposes chained calls:
 //!   await tools.raft.kv.cas("swarm-a", "release", "v2", {request_id, expected_version: 1})

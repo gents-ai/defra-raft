@@ -14,23 +14,27 @@ tla-check:
 	python3 proofs/tla/scripts/tla_check.py run --all
 
 actor-build:
-	cargo build --manifest-path pack/plugins/raft_actor/Cargo.toml --target wasm32-wasip1 --release
+	cargo build --manifest-path crates/raft-actor/Cargo.toml --target wasm32-wasip1 --release
 	@STAGE=$$(mktemp -d) && \
-		cp pack/plugins/raft_actor/afb.toml pack/plugins/raft_actor/manifold.json "$$STAGE/" && \
+		cp crates/raft-actor/afb.toml crates/raft-actor/manifold.json "$$STAGE/" && \
 		mkdir -p "$$STAGE/source" "$$STAGE/precompiled/wasm32-wasip1" && \
-		cp pack/plugins/raft_actor/source/*.rs "$$STAGE/source/" && \
-		cp pack/plugins/raft_actor/target/wasm32-wasip1/release/raft_actor.wasm "$$STAGE/precompiled/wasm32-wasip1/main.wasm" && \
+		cp crates/raft-actor/source/*.rs "$$STAGE/source/" && \
+		cp crates/raft-actor/target/wasm32-wasip1/release/raft_actor.wasm "$$STAGE/precompiled/wasm32-wasip1/main.wasm" && \
 		(cd "$$STAGE" && COPYFILE_DISABLE=1 tar -cf - afb.toml manifold.json precompiled/wasm32-wasip1/main.wasm source/main.rs source/host.rs source/store.rs source/groups.rs) | zstd -q -f -o pack/plugins/raft_actor.afb && \
 		rm -rf "$$STAGE"
 
 test:
 	RUST_MIN_STACK=16777216 cargo test --workspace
-	cargo test --manifest-path pack/plugins/raft_actor/Cargo.toml
+	cargo test --manifest-path crates/raft-actor/Cargo.toml
+
+GENTS ?= gents
 
 pack-build: actor-build
-	gents config pack build pack --out /tmp/gents.defra_raft-0.1.0.pack
-	gents config pack check pack
-	gents config pack test pack
+	mkdir -p dist
+	$(GENTS) config pack build pack --out dist/gents.raft.pack
+	$(GENTS) config pack verify dist/gents.raft.pack
+	$(GENTS) config pack check pack
+	$(GENTS) config pack test pack
 
 MAELSTROM ?= $(HOME)/.cache/maelstrom/maelstrom/maelstrom
 

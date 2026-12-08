@@ -18,7 +18,7 @@ Install the `gents/defra_raft` pack on any P2P-enabled Gents nodes and Gents's `
 | `crates/defra-raft-core` | Pure, zero-IO, `wasm32-wasip1`-ready Multi-Raft state machine, chunked SHA-256 snapshot transfer, bounded `AppendEntries` batching, `request_id` dedup, monotonic leader clocks, coordination SM (`KV/CAS`, fenced leases, durable task queue, barriers, quorum votes), and DAG checkpoint recovery |
 | `crates/defra-raft-conformance` | 1:1 Lean -> Rust conformance harness + schema/TLA freshness + zero-`tokio` dependency checks |
 | `pack/plugins/raft/` | Stateless `etcdctl`-style agent CLI/tool WASM plugin (`raft.afb`, `{argv, options}` / `tools.raft.*`) + 6 pack tests (`tests/*.json`) |
-| `pack/plugins/raft_actor/` | Persistent `wasm32-wasip1` Multi-Raft background actor (`raft_actor.afb`, 209 KB, sealed manifold) speaking Gents's `gents::host_call` seam |
+| `crates/raft-actor/` | Persistent `wasm32-wasip1` Multi-Raft background actor (`pack/plugins/raft_actor.afb`, sealed manifold) speaking Gents's `gents::host_call` seam |
 | `pack/cases/` | Native Gents `eval_definitions` sidecars (`cluster_kv_cas.json`, `fenced_lease_and_queue.json`, `checkpoint_recovery_lineage.json`) asserting committed documents and behavior |
 
 ## Usage (`script` JS API)
@@ -47,6 +47,6 @@ await tools.raft.queue.ack("amygdala-jobs", "job-001", {
 ```bash
 make verify      # Lean zero-sorry + lake build + 27 TLA+ Green/Red TLC configs + live TLC trace validation + 31 conformance & zero-tokio checks + 141-seed WGL chaos + 15k-step wire & CoordSM fuzzer + 15 etcd-io/raft edge cases + raft_actor tests + wasm32-wasip1 .afb build
 make maelstrom   # Runs Jepsen Maelstrom lin-kv (Knossos linearizable) and txn-rw-register (Elle strict-serializable) under 3-node & 5-node --nemesis partition chaos
-make actor-build # Compiles pack/plugins/raft_actor -> pack/plugins/raft_actor.afb (wasm32-wasip1, LTO-stripped)
+make actor-build # Compiles crates/raft-actor -> pack/plugins/raft_actor.afb (wasm32-wasip1, LTO-stripped)
 make pack-build  # Builds and checks the gents/defra_raft pack archive
 ```
