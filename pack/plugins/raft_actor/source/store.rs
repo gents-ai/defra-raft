@@ -432,6 +432,8 @@ fn reconcile_view<H, T, FK, FF>(
     collection: &str,
     key_field: &str,
     group_id: &str,
+    applied_index: u64,
+    prune_stale: bool,
     items: &[T],
     key_of: FK,
     fields_of: FF,
@@ -463,7 +465,9 @@ fn reconcile_view<H, T, FK, FF>(
         let key = key_of(item);
         let ids = existing.remove(key).unwrap_or_default();
         if let Some(id) = ids.first() {
-            let _ = host.doc_update(collection, id, fields_of(item, false));
+            let mut fields = fields_of(item, false);
+            fields.insert("updated_at_index".into(), json!(gql_i64(applied_index)));
+            let _ = host.doc_update(collection, id, fields);
             doc_cache.insert(key.to_owned(), id.clone());
             for dup in ids.iter().skip(1) {
                 let _ = host.doc_delete(collection, dup);
@@ -472,13 +476,19 @@ fn reconcile_view<H, T, FK, FF>(
             let mut fields = fields_of(item, true);
             fields.insert("group_id".into(), json!(group_id));
             fields.insert(key_field.into(), json!(key));
+            // Stamp Raft log index on create so recreating a previously deleted key
+            // mints a distinct content-addressed DefraDB _docID and never collides
+            // with the tombstoned docID.
+            fields.insert("updated_at_index".into(), json!(gql_i64(applied_index)));
             if let Ok(Some(id)) = host.doc_create(collection, fields) {
                 doc_cache.insert(key.to_owned(), id);
             }
         }
     }
-    for stale in existing.into_values().flatten() {
-        let _ = host.doc_delete(collection, &stale);
+    if prune_stale {
+        for stale in existing.into_values().flatten() {
+            let _ = host.doc_delete(collection, &stale);
+        }
     }
 }
 
@@ -487,6 +497,7 @@ struct ViewTarget<'a> {
     key_field: &'a str,
     group_id: &'a str,
     key: &'a str,
+    applied_index: u64,
 }
 
 fn upsert_single_view<H, T, FF>(
@@ -499,11 +510,13 @@ fn upsert_single_view<H, T, FF>(
     H: HostClient,
     FF: Fn(&T, bool) -> Map<String, Value>,
 {
-    let ViewTarget { collection, key_field, group_id, key } = target;
+    let ViewTarget { collection, key_field, group_id, key, applied_index } = target;
     match item {
         Some(val) => {
             if let Some(doc_id) = doc_cache.get(key).cloned() {
-                if host.doc_update(collection, &doc_id, fields_of(val, false)).is_ok() {
+                let mut fields = fields_of(val, false);
+                fields.insert("updated_at_index".into(), json!(gql_i64(applied_index)));
+                if host.doc_update(collection, &doc_id, fields).is_ok() {
                     return;
                 }
                 doc_cache.remove(key);
@@ -518,7 +531,9 @@ fn upsert_single_view<H, T, FF>(
                 Some(1),
             ) {
                 if let Some(doc_id) = rows.first().and_then(|r| r.get("_docID")).and_then(Value::as_str) {
-                    let _ = host.doc_update(collection, doc_id, fields_of(val, false));
+                    let mut fields = fields_of(val, false);
+                    fields.insert("updated_at_index".into(), json!(gql_i64(applied_index)));
+                    let _ = host.doc_update(collection, doc_id, fields);
                     doc_cache.insert(key.to_owned(), doc_id.to_owned());
                     return;
                 }
@@ -526,6 +541,7 @@ fn upsert_single_view<H, T, FF>(
             let mut fields = fields_of(val, true);
             fields.insert("group_id".into(), json!(group_id));
             fields.insert(key_field.into(), json!(key));
+            fields.insert("updated_at_index".into(), json!(gql_i64(applied_index)));
             if let Ok(Some(id)) = host.doc_create(collection, fields) {
                 doc_cache.insert(key.to_owned(), id);
             }
@@ -554,21 +570,26 @@ fn upsert_single_view<H, T, FF>(
     }
 }
 
-/// Full view reconciliation used ONLY on cold boot, group creation, or snapshot install.
+/// Full view reconciliation used on group creation, snapshot install (`prune_stale = true`),
+/// and snapshot-backed boot recovery (`prune_stale = false` so post-snapshot WAL views stay live).
 pub fn project_coord_state<H>(
     host: &mut H,
     group_id: &str,
     state: &CoordState,
     cache: &mut ViewDocCache,
+    prune_stale: bool,
 ) where
     H: HostClient,
 {
+    let idx = state.last_applied_index;
     project_group_config(host, group_id, &state.tuning, cache);
     reconcile_view(
         host,
         "RaftKvView",
         "key",
         group_id,
+        idx,
+        prune_stale,
         &state.kv,
         |e| &e.key,
         |e, _| kv_fields(e),
@@ -579,6 +600,8 @@ pub fn project_coord_state<H>(
         "RaftLeaseView",
         "name",
         group_id,
+        idx,
+        prune_stale,
         &state.leases,
         |l| &l.name,
         |l, _| lease_fields(l),
@@ -589,6 +612,8 @@ pub fn project_coord_state<H>(
         "RaftTaskView",
         "task_id",
         group_id,
+        idx,
+        prune_stale,
         &state.tasks,
         |t| &t.task_id,
         task_fields,
@@ -606,6 +631,7 @@ pub fn project_dirty_views<H>(
 ) where
     H: HostClient,
 {
+    let applied_index = state.last_applied_index;
     if dirty.tuning {
         project_group_config(host, group_id, &state.tuning, cache);
     }
@@ -613,7 +639,7 @@ pub fn project_dirty_views<H>(
         let item = state.kv.iter().find(|e| e.key == *key);
         upsert_single_view(
             host,
-            ViewTarget { collection: "RaftKvView", key_field: "key", group_id, key },
+            ViewTarget { collection: "RaftKvView", key_field: "key", group_id, key, applied_index },
             item,
             |e, _| kv_fields(e),
             &mut cache.kv_doc_ids,
@@ -623,7 +649,7 @@ pub fn project_dirty_views<H>(
         let item = state.leases.iter().find(|l| l.name == *name);
         upsert_single_view(
             host,
-            ViewTarget { collection: "RaftLeaseView", key_field: "name", group_id, key: name },
+            ViewTarget { collection: "RaftLeaseView", key_field: "name", group_id, key: name, applied_index },
             item,
             |l, _| lease_fields(l),
             &mut cache.lease_doc_ids,
@@ -633,7 +659,7 @@ pub fn project_dirty_views<H>(
         let item = state.tasks.iter().find(|t| t.task_id == *tid);
         upsert_single_view(
             host,
-            ViewTarget { collection: "RaftTaskView", key_field: "task_id", group_id, key: tid },
+            ViewTarget { collection: "RaftTaskView", key_field: "task_id", group_id, key: tid, applied_index },
             item,
             task_fields,
             &mut cache.task_doc_ids,

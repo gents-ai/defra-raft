@@ -21,8 +21,8 @@ pub use node::{
     sha256_hex, AppendReq, AppendResp, EntryPayload, HardState, InstallSnapReq, InstallSnapResp,
     ProposeError, RaftAction, RaftConfig, RaftEntry, RaftMessage, RaftNode, SnapshotData,
     SnapshotMeta, VoteReq, VoteResp, DEFAULT_MAX_APPEND_BYTES, DEFAULT_MAX_ENTRIES_PER_APPEND,
-    DEFAULT_SNAPSHOT_CHUNK_BYTES, MAX_COMMAND_BYTES, MAX_SNAPSHOT_CHUNK_BYTES,
-    MAX_SNAPSHOT_REASSEMBLY_BYTES,
+    DEFAULT_MAX_INFLIGHT_MSGS, DEFAULT_SNAPSHOT_CHUNK_BYTES, MAX_COMMAND_BYTES,
+    MAX_SNAPSHOT_CHUNK_BYTES, MAX_SNAPSHOT_REASSEMBLY_BYTES,
 };
 pub use recovery::{
     ancestors, dag_head_ids, find_lca, inspect_checkpoints, reconcile_forked_state, CheckpointNode,

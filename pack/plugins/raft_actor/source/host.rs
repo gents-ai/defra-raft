@@ -179,10 +179,18 @@ pub trait HostClient {
             "fields": fields,
         }))?;
         ensure_ok(&resp)?;
-        Ok(resp
-            .get("doc_id")
-            .and_then(Value::as_str)
-            .map(str::to_owned))
+        let direct = resp.get("doc_id").and_then(Value::as_str);
+        let create_key = format!("create_{collection}");
+        let add_key = format!("add_{collection}");
+        let gql_root = resp
+            .get("data")
+            .and_then(|d| d.get("data").or(Some(d)));
+        let from_gql = gql_root
+            .and_then(|d| d.get(&create_key).or_else(|| d.get(&add_key)))
+            .and_then(|v| v.as_array().and_then(|a| a.first()).or(Some(v)))
+            .and_then(|row| row.get("_docID"))
+            .and_then(Value::as_str);
+        Ok(direct.or(from_gql).map(str::to_owned))
     }
 
     fn doc_update(

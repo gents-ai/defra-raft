@@ -48,13 +48,15 @@ mod tests {
     use base64::engine::general_purpose::STANDARD as B64;
     use base64::Engine as _;
     use serde_json::{json, Map, Value};
-    use std::collections::{BTreeMap, VecDeque};
+    use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
     struct SimNode {
         did: String,
         addr: String,
         kv: BTreeMap<Vec<u8>, Vec<u8>>,
         docs: BTreeMap<String, Vec<Map<String, Value>>>,
+        tombstones: BTreeSet<String>,
+        enforce_tombstones: bool,
         next_doc_id: u64,
         outbox: VecDeque<(String, String, Vec<u8>)>,
         kv_batches: usize,
@@ -71,6 +73,8 @@ mod tests {
                 addr: addr.to_owned(),
                 kv: BTreeMap::new(),
                 docs: BTreeMap::new(),
+                tombstones: BTreeSet::new(),
+                enforce_tombstones: false,
                 next_doc_id: 1,
                 outbox: VecDeque::new(),
                 kv_batches: 0,
@@ -191,6 +195,26 @@ mod tests {
                     let fields = req["fields"].as_object().cloned().unwrap_or_default();
                     match action {
                         "create" => {
+                            if self.enforce_tombstones
+                                && matches!(col, "RaftKvView" | "RaftLeaseView" | "RaftTaskView")
+                            {
+                                let content_id = format!(
+                                    "bae-{}",
+                                    defra_raft_core::sha256_hex(
+                                        format!("{col}:{}", Value::Object(fields.clone())).as_bytes()
+                                    )
+                                );
+                                if self.tombstones.contains(&content_id) {
+                                    return Ok(json!({
+                                        "ok": false,
+                                        "error": format!("tombstoned content-addressed docID {content_id}")
+                                    }));
+                                }
+                                let mut row = fields;
+                                row.insert("_docID".into(), json!(content_id));
+                                self.docs.entry(col.to_owned()).or_default().push(row);
+                                return Ok(json!({ "ok": true, "doc_id": content_id }));
+                            }
                             let id = self.insert_doc(col, fields);
                             return Ok(json!({ "ok": true, "doc_id": id }));
                         }
@@ -209,6 +233,9 @@ mod tests {
                         }
                         "delete" => {
                             let id = req["doc_id"].as_str().unwrap();
+                            if self.enforce_tombstones {
+                                self.tombstones.insert(id.to_owned());
+                            }
                             if let Some(rows) = self.docs.get_mut(col) {
                                 rows.retain(|r| r.get("_docID").and_then(Value::as_str) != Some(id));
                             }
@@ -675,5 +702,117 @@ mod tests {
             "updating 1 key out of 40 must NOT rewrite the other 39 view rows (got {} doc_mutates)",
             c.hosts[leader].doc_mutates
         );
+    }
+
+    #[test]
+    fn crash_reboot_and_delete_recreate_never_collide_with_defradb_tombstones() {
+        let mut c = SimCluster::new(3);
+        for h in &mut c.hosts {
+            h.enforce_tombstones = true;
+        }
+        c.create_group("tomb");
+        let leader = c.wait_leader("tomb");
+
+        // Lower snapshot_threshold_entries to 16 so failover + writes trigger InstallSnapshot.
+        let tune_id = c.submit_cmd(
+            leader,
+            "tomb",
+            "tune",
+            "did:key:op",
+            json!({
+                "op": "group_tune",
+                "tuning": {
+                    "tick_ms": 50,
+                    "election_timeout_min_ticks": 6,
+                    "election_timeout_max_ticks": 12,
+                    "heartbeat_interval_ticks": 2,
+                    "snapshot_threshold_entries": 16,
+                    "max_entries_per_append": 32,
+                    "max_append_bytes": 65536,
+                    "snapshot_chunk_bytes": 512
+                }
+            }),
+        );
+        c.drive(10);
+        assert_eq!(c.cmd_row(leader, &tune_id)["status"], "committed");
+
+        // Commit 10 KV entries (below compaction threshold 16).
+        for k in 0..10u64 {
+            let id = c.submit_cmd(
+                leader,
+                "tomb",
+                &format!("pre-{k}"),
+                "did:key:op",
+                json!({ "op": "kv_put", "key": format!("k{k}"), "value": format!("v{k}") }),
+            );
+            c.drive(6);
+            assert_eq!(c.cmd_row(leader, &id)["status"], "committed");
+        }
+
+        // Delete k3 and recreate k3 with the EXACT same value: must mint a fresh docID via updated_at_index!
+        let del_id = c.submit_cmd(
+            leader,
+            "tomb",
+            "del-k3",
+            "did:key:op",
+            json!({ "op": "kv_delete", "key": "k3" }),
+        );
+        c.drive(6);
+        assert_eq!(c.cmd_row(leader, &del_id)["status"], "committed");
+
+        let rec_id = c.submit_cmd(
+            leader,
+            "tomb",
+            "recreate-k3",
+            "did:key:op",
+            json!({ "op": "kv_put", "key": "k3", "value": "v3" }),
+        );
+        c.drive(6);
+        assert_eq!(c.cmd_row(leader, &rec_id)["status"], "committed");
+
+        // Crash & isolate the old leader BEFORE compaction (preserving its DefraDB docs & WAL).
+        c.isolated.insert(leader);
+        let new_leader = c.wait_leader("tomb");
+        assert_ne!(new_leader, leader);
+
+        // Commit 10 more KV writes on surviving majority to cross snapshot_threshold_entries=16.
+        for k in 10..20u64 {
+            let id = c.submit_cmd(
+                new_leader,
+                "tomb",
+                &format!("post-{k}"),
+                "did:key:op",
+                json!({ "op": "kv_put", "key": format!("k{k}"), "value": format!("v{k}") }),
+            );
+            c.drive(6);
+            assert_eq!(c.cmd_row(new_leader, &id)["status"], "committed");
+        }
+
+        // Reboot crashed former leader with its existing DefraDB docs intact + WAL intact, then reconnect!
+        c.actors[leader] = MultiRaftActor::boot(&mut c.hosts[leader]).expect("reboot crashed leader");
+        assert_eq!(
+            c.hosts[leader].docs.get("RaftKvView").map_or(0, Vec::len),
+            10,
+            "cold boot before WAL replay must NOT delete & tombstone existing RaftKvView rows"
+        );
+        c.isolated.remove(&leader);
+        c.drive(80);
+
+        // All 3 nodes MUST project all 20 KV entries with zero tombstone collisions!
+        for i in 0..3 {
+            let rows = c.hosts[i].docs.get("RaftKvView").expect("RaftKvView");
+            assert_eq!(rows.len(), 20, "node {i} must project all 20 keys (got {})", rows.len());
+            for k in 0..20u64 {
+                let key = format!("k{k}");
+                let val = format!("v{k}");
+                assert!(
+                    rows.iter().any(|r| {
+                        r.get("key").and_then(Value::as_str) == Some(key.as_str())
+                            && r.get("value").and_then(Value::as_str) == Some(val.as_str())
+                    }),
+                    "node {i} missing {key}={val} after tombstone-checked delete+recreate and crash recovery"
+                );
+            }
+        }
     }
 }

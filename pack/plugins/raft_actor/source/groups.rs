@@ -14,8 +14,9 @@ use crate::host::{HostClient, KvWriteOp};
 use crate::store::{
     anchor_checkpoint, announce_self_peer, cbor_decode, cbor_encode, load_all_groups,
     load_known_peers, persist_entries_ops, persist_snapshot_ops, project_coord_state,
-    project_dirty_views, project_group_status, put_hard_state_op, put_meta_op, update_command_doc,
-    DirtyViews, GroupMeta, GroupStatusSnapshot, LoadedGroup, ViewDocCache,
+    project_dirty_views, project_group_config, project_group_status, put_hard_state_op,
+    put_meta_op, update_command_doc, DirtyViews, GroupMeta, GroupStatusSnapshot, LoadedGroup,
+    ViewDocCache,
 };
 
 pub const RAFT_RPC_PROTOCOL: &str = "raft/rpc/1";
@@ -194,7 +195,12 @@ impl MultiRaftActor {
             }
             let status = rt.status_snapshot();
             project_group_status(host, &status, &mut rt.view_cache);
-            project_coord_state(host, &gid, rt.sm.state(), &mut rt.view_cache);
+            if rt.sm.last_applied() > 0 {
+                // Upsert snapshot views without pruning post-snapshot rows that WAL replay will cover.
+                project_coord_state(host, &gid, rt.sm.state(), &mut rt.view_cache, false);
+            } else {
+                project_group_config(host, &gid, &rt.sm.state().tuning, &mut rt.view_cache);
+            }
             groups.insert(gid, rt);
         }
 
@@ -522,7 +528,7 @@ impl MultiRaftActor {
         let mut rt = GroupRuntime::from_loaded(&self.self_did, loaded, &mut self.rng);
         let status = rt.status_snapshot();
         project_group_status(host, &status, &mut rt.view_cache);
-        project_coord_state(host, group_id, rt.sm.state(), &mut rt.view_cache);
+        project_coord_state(host, group_id, rt.sm.state(), &mut rt.view_cache, true);
         self.groups.insert(group_id.to_owned(), rt);
         Ok(json!({ "group_id": group_id, "voters": voters }))
     }
@@ -830,7 +836,7 @@ impl MultiRaftActor {
                 }
                 g.sm.restore(coord);
                 Self::sync_tuning(g);
-                project_coord_state(host, group_id, g.sm.state(), &mut g.view_cache);
+                project_coord_state(host, group_id, g.sm.state(), &mut g.view_cache, true);
             }
         }
 

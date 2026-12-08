@@ -863,3 +863,75 @@ fn crash_restart_preserves_voted_for_term_and_rejects_second_vote_in_same_term()
         } if to_did == "n1" && r.granted && r.term == 5
     )));
 }
+
+/// Pipelined `AppendEntries` inflight window (etcd-io/raft `StateReplicate` + `Inflights`):
+/// once followers confirm initial log match, proposing 10 commands back-to-back BEFORE any
+/// ack returns MUST pipeline 10 distinct single-entry appends per follower with ZERO duplicate
+/// entry retransmissions, and MUST recover cleanly if one pipelined packet is dropped mid-flight.
+#[test]
+fn pipelined_append_entries_avoids_duplicate_retransmission_and_recovers_from_packet_drop() {
+    let mut c = EdgeCluster::new(&["n1", "n2", "n3"], true);
+    let leader = c.elect_healthy_leader();
+    let follower = ["n1", "n2", "n3"]
+        .into_iter()
+        .find(|d| *d != leader)
+        .unwrap()
+        .to_owned();
+
+    // Propose 10 commands back-to-back without delivering any replies in between!
+    let mut entries_sent_to_follower = 0usize;
+    let mut last_idx = 0u64;
+    for k in 0..10u64 {
+        let (idx, actions) = c
+            .nodes
+            .get_mut(&leader)
+            .unwrap()
+            .propose_command(format!("pipe-{k}").into_bytes())
+            .unwrap();
+        last_idx = idx;
+        for a in &actions {
+            if let RaftAction::Send {
+                to_did,
+                msg: RaftMessage::AppendEntriesReq(req),
+            } = a
+            {
+                if to_did == &follower {
+                    entries_sent_to_follower += req.entries.len();
+                }
+            }
+        }
+        c.process_actions(&leader, actions);
+    }
+
+    // Without pipelining, 10 unacked proposals would send 1+2+...+10 = 55 entries to `follower`!
+    // With pipelining, it MUST send exactly 10 entries (1 per proposal, ZERO duplicates!).
+    assert_eq!(
+        entries_sent_to_follower, 10,
+        "pipelined leader must send each entry once without quadratic retransmission"
+    );
+
+    // Deliberately drop the 4th pipelined AppendEntriesReq headed to `follower`!
+    let mut dropped = false;
+    let mut seen_to_follower = 0usize;
+    let mut kept = VecDeque::new();
+    while let Some(item) = c.queue.pop_front() {
+        if item.0 == follower && matches!(item.1, RaftMessage::AppendEntriesReq(_)) {
+            seen_to_follower += 1;
+            if seen_to_follower == 4 && !dropped {
+                dropped = true;
+                continue;
+            }
+        }
+        kept.push_back(item);
+    }
+    assert!(dropped);
+    c.queue = kept;
+
+    // Deliver remaining packets and tick a few heartbeats -> conflict recovery MUST fill the gap!
+    c.deliver_all();
+    c.tick_all(6);
+
+    assert_eq!(c.nodes[&leader].commit_index(), last_idx);
+    assert_eq!(c.nodes[&follower].commit_index(), last_idx);
+    assert_eq!(c.nodes[&follower].last_index(), last_idx);
+}

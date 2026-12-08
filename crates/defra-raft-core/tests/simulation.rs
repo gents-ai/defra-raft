@@ -434,16 +434,23 @@ fn chunked_snapshot_checksum_rejection_and_batched_append_entries() {
     for _ in 0..6 {
         for act in a.tick() {
             if let RaftAction::Send { to_did, msg } = act {
-                if let RaftMessage::AppendEntriesReq(ref req) = msg {
-                    assert!(req.entries.len() <= 2, "must respect max_entries_per_append=2");
-                    if req.entries.len() == 2 {
-                        saw_batched_append = true;
-                    }
-                }
                 queue.push_back((to_did, msg));
             }
         }
-        drain(&mut a, &mut b, &mut queue);
+        while let Some((to, msg)) = queue.pop_front() {
+            if let RaftMessage::AppendEntriesReq(ref req) = msg {
+                assert!(req.entries.len() <= 2, "must respect max_entries_per_append=2");
+                if req.entries.len() == 2 {
+                    saw_batched_append = true;
+                }
+            }
+            let target = if to == "did:key:A" { &mut a } else { &mut b };
+            for act in target.step_message(msg) {
+                if let RaftAction::Send { to_did, msg } = act {
+                    queue.push_back((to_did, msg));
+                }
+            }
+        }
     }
     assert!(saw_batched_append, "expected batched AppendEntries of size 2");
     assert_eq!(b.commit_index(), a.commit_index());

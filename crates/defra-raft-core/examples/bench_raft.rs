@@ -206,4 +206,45 @@ fn main() {
         2048.0 / b_secs,
         rpcs
     );
+
+    // Pipelined window test: 32 sequential proposals emitted BEFORE any RTT ack arrives.
+    let (mut nodes, leader) = make_3node_cluster();
+    let mut q: VecDeque<(String, RaftMessage)> = VecDeque::new();
+    // Deliver initial Noop so followers enter pipelined Replicate state.
+    let mut entries_on_wire = 0usize;
+    let start = Instant::now();
+    for _round in 0..64 {
+        for _ in 0..32 {
+            let (_, actions) = nodes
+                .get_mut(&leader)
+                .unwrap()
+                .propose_command(payload.clone())
+                .expect("propose");
+            for a in actions {
+                if let RaftAction::Send { to_did, msg } = a {
+                    if let RaftMessage::AppendEntriesReq(ref r) = msg {
+                        entries_on_wire += r.entries.len();
+                    }
+                    q.push_back((to_did, msg));
+                }
+            }
+        }
+        while let Some((to, m)) = q.pop_front() {
+            for a in nodes.get_mut(&to).unwrap().step_message(m) {
+                if let RaftAction::Send { to_did, msg } = a {
+                    if let RaftMessage::AppendEntriesReq(ref r) = msg {
+                        entries_on_wire += r.entries.len();
+                    }
+                    q.push_back((to_did, msg));
+                }
+            }
+        }
+    }
+    let p_secs = start.elapsed().as_secs_f64();
+    println!(
+        "3-node Raft pipelined/32 (2,048 cmds):  {:.1} ms ({:.0} commits/s, {} entries on wire vs 67584 unpipelined)",
+        p_secs * 1000.0,
+        2048.0 / p_secs,
+        entries_on_wire
+    );
 }

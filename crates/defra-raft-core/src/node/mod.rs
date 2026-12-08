@@ -6,7 +6,7 @@
 mod election;
 mod replication;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -21,6 +21,7 @@ use crate::state_machine::GroupTuning;
 pub const MAX_COMMAND_BYTES: usize = 256 * 1024;
 pub const DEFAULT_MAX_ENTRIES_PER_APPEND: usize = 64;
 pub const DEFAULT_MAX_APPEND_BYTES: usize = 12 * 1024;
+pub const DEFAULT_MAX_INFLIGHT_MSGS: usize = 32;
 pub const DEFAULT_SNAPSHOT_CHUNK_BYTES: usize = 32 * 1024;
 /// Upper bound on a single snapshot chunk so its JSON-encoded wire frame stays well
 /// below the transport's 2 MiB bulk frame ceiling.
@@ -212,6 +213,7 @@ pub struct RaftConfig {
     pub pre_vote: bool,
     pub max_entries_per_append: usize,
     pub max_append_bytes: usize,
+    pub max_inflight_msgs: usize,
     pub snapshot_chunk_bytes: usize,
 }
 
@@ -224,6 +226,7 @@ impl RaftConfig {
             pre_vote: true,
             max_entries_per_append: DEFAULT_MAX_ENTRIES_PER_APPEND,
             max_append_bytes: DEFAULT_MAX_APPEND_BYTES,
+            max_inflight_msgs: DEFAULT_MAX_INFLIGHT_MSGS,
             snapshot_chunk_bytes: DEFAULT_SNAPSHOT_CHUNK_BYTES,
         }
     }
@@ -280,6 +283,8 @@ pub struct RaftNode {
     pub(super) pre_votes_granted: BTreeSet<String>,
     pub(super) next_index: BTreeMap<String, u64>,
     pub(super) match_index: BTreeMap<String, u64>,
+    pub(super) replicate_peers: BTreeSet<String>,
+    pub(super) inflights: BTreeMap<String, VecDeque<u64>>,
     pub(super) snap_progress: BTreeMap<String, SnapTransfer>,
     pub(super) lead_transferee: Option<String>,
     pub(super) lead_transferee_elapsed: u64,
@@ -323,6 +328,8 @@ impl RaftNode {
             pre_votes_granted: BTreeSet::new(),
             next_index: BTreeMap::new(),
             match_index: BTreeMap::new(),
+            replicate_peers: BTreeSet::new(),
+            inflights: BTreeMap::new(),
             snap_progress: BTreeMap::new(),
             lead_transferee: None,
             lead_transferee_elapsed: 0,
@@ -487,6 +494,8 @@ impl RaftNode {
         self.role = Role::Follower;
         self.votes_granted.clear();
         self.pre_votes_granted.clear();
+        self.replicate_peers.clear();
+        self.inflights.clear();
         self.snap_progress.clear();
         self.lead_transferee = None;
         self.lead_transferee_elapsed = 0;
@@ -559,7 +568,7 @@ impl RaftNode {
                 self.heartbeat_elapsed += 1;
                 if self.heartbeat_elapsed >= self.cfg.heartbeat_interval_ticks {
                     self.heartbeat_elapsed = 0;
-                    self.broadcast_append_entries(self.max_read_ctx(), &mut actions);
+                    self.broadcast_append_entries(self.max_read_ctx(), true, &mut actions);
                 }
             }
             Role::Follower | Role::PreCandidate | Role::Candidate => {
@@ -626,7 +635,7 @@ impl RaftNode {
             entries: appended,
         });
         self.maybe_advance_commit(&mut actions);
-        self.broadcast_append_entries(None, &mut actions);
+        self.broadcast_append_entries(None, false, &mut actions);
         Ok((indices, actions))
     }
 
@@ -691,6 +700,8 @@ impl RaftNode {
             self.next_index.entry(target_did.clone()).or_insert(next_for_learner);
             self.match_index.entry(target_did).or_insert(0);
         } else if matches!(action, ConfChangeAction::RemoveMember) {
+            self.replicate_peers.remove(&target_did);
+            self.inflights.remove(&target_did);
             self.snap_progress.remove(&target_did);
             self.next_index.remove(&target_did);
             self.match_index.remove(&target_did);
@@ -700,7 +711,7 @@ impl RaftNode {
             }
         }
         self.maybe_advance_commit(&mut actions);
-        self.broadcast_append_entries(None, &mut actions);
+        self.broadcast_append_entries(None, false, &mut actions);
         Ok((index, actions))
     }
 

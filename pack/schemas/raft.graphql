@@ -34,6 +34,7 @@ type RaftKvView {
   key: String
   value: String
   version: Int
+  updated_at_index: Int
 }
 
 type RaftLeaseView {
@@ -42,6 +43,7 @@ type RaftLeaseView {
   holder_did: String
   fencing_token: Int
   expires_at_tick: Int
+  updated_at_index: Int
 }
 
 type RaftTaskView {
@@ -55,6 +57,7 @@ type RaftTaskView {
   lease_expires_at_tick: Int
   attempts: Int
   result: String
+  updated_at_index: Int
 }
 
 type RaftCommand {

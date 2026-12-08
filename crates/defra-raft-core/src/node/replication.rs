@@ -44,7 +44,7 @@ impl RaftNode {
             voters_snapshot,
             acks,
         });
-        self.broadcast_append_entries(Some(ctx), &mut actions);
+        self.broadcast_append_entries(Some(ctx), false, &mut actions);
         Ok(actions)
     }
 
@@ -177,17 +177,26 @@ impl RaftNode {
         let prev_match = self.match_index.get(from_did).copied().unwrap_or(0);
         let new_match = reported_index.min(self.last_index()).max(prev_match);
         self.match_index.insert(from_did.to_owned(), new_match);
-        self.next_index.insert(from_did.to_owned(), new_match.saturating_add(1));
+        // Peer confirmed log match -> promote to pipelined Replicate state and drain acked inflights.
+        self.replicate_peers.insert(from_did.to_owned());
+        if let Some(q) = self.inflights.get_mut(from_did) {
+            while q.front().is_some_and(|&last_sent| last_sent <= new_match) {
+                q.pop_front();
+            }
+        }
+        let cur_next = self.next_index.get(from_did).copied().unwrap_or(1);
+        let next_idx = cur_next.max(new_match.saturating_add(1));
+        self.next_index.insert(from_did.to_owned(), next_idx);
         self.maybe_advance_commit(actions);
         if self.role != Role::Leader {
             return;
         }
         if self.lead_transferee.as_deref() == Some(from_did) && new_match >= self.last_index() {
             self.send_timeout_now(from_did.to_owned(), actions);
-        } else if new_match < self.last_index()
+        } else if next_idx <= self.last_index()
             && (always_followup_if_behind || new_match > prev_match)
         {
-            self.send_append_or_snapshot(from_did, self.max_read_ctx(), actions);
+            self.send_append_or_snapshot(from_did, self.max_read_ctx(), false, actions);
         }
     }
 
@@ -348,6 +357,9 @@ impl RaftNode {
                 return;
             }
         } else {
+            // Conflict or dropped pipelined packet: drop peer back to Probe mode and rewind next_index.
+            self.replicate_peers.remove(&resp.from_did);
+            self.inflights.remove(&resp.from_did);
             let prev_match = self.match_index.get(&resp.from_did).copied().unwrap_or(0);
             let current_next = self.next_index.get(&resp.from_did).copied().unwrap_or(1);
             // Zero-clone fast-backup matching Lean `RaftCore.computeNextIndexOnConflict`.
@@ -370,7 +382,7 @@ impl RaftNode {
             };
             let next_idx = raw_next.max(prev_match.saturating_add(1));
             self.next_index.insert(resp.from_did.clone(), next_idx);
-            self.send_append_or_snapshot(&resp.from_did, self.max_read_ctx(), actions);
+            self.send_append_or_snapshot(&resp.from_did, self.max_read_ctx(), false, actions);
         }
 
         if let Some(resp_ctx) = resp.read_ctx {
@@ -544,7 +556,7 @@ impl RaftNode {
                 self.snap_progress.remove(&resp.from_did);
             }
             if !resp.rejected {
-                self.send_append_or_snapshot(&resp.from_did, self.max_read_ctx(), actions);
+                self.send_append_or_snapshot(&resp.from_did, self.max_read_ctx(), false, actions);
             }
         }
     }
@@ -592,6 +604,7 @@ impl RaftNode {
     pub(super) fn broadcast_append_entries(
         &mut self,
         read_ctx: Option<u64>,
+        is_heartbeat: bool,
         actions: &mut Vec<RaftAction>,
     ) {
         let peers: Vec<String> = self
@@ -601,7 +614,7 @@ impl RaftNode {
             .map(str::to_owned)
             .collect();
         for peer in peers {
-            self.send_append_or_snapshot(&peer, read_ctx, actions);
+            self.send_append_or_snapshot(&peer, read_ctx, is_heartbeat, actions);
         }
     }
 
@@ -609,6 +622,7 @@ impl RaftNode {
         &mut self,
         peer: &str,
         read_ctx: Option<u64>,
+        is_heartbeat: bool,
         actions: &mut Vec<RaftAction>,
     ) {
         let next_idx = self
@@ -617,6 +631,8 @@ impl RaftNode {
             .copied()
             .unwrap_or_else(|| self.last_index().saturating_add(1));
         if next_idx <= self.snapshot_meta.index {
+            self.replicate_peers.remove(peer);
+            self.inflights.remove(peer);
             if let Some(snapshot) = self.latest_snapshot.as_ref() {
                 let total_bytes = snapshot.bytes.len() as u64;
                 if self
@@ -666,8 +682,34 @@ impl RaftNode {
                 return;
             }
         }
+        let is_replicate = self.replicate_peers.contains(peer);
+        let max_inflight = self.cfg.max_inflight_msgs.max(1);
+        let inflight_full =
+            is_replicate && self.inflights.get(peer).is_some_and(|q| q.len() >= max_inflight);
         let prev_log_index = next_idx.saturating_sub(1);
         let prev_log_term = self.term_at(prev_log_index).unwrap_or(0);
+
+        if inflight_full {
+            if !is_heartbeat && read_ctx.is_none() {
+                return;
+            }
+            // Empty probe serves ReadIndex / CheckQuorum and triggers fast Conflict recovery on drops.
+            self.send(
+                peer.to_owned(),
+                RaftMessage::AppendEntriesReq(AppendReq {
+                    term: self.hard_state.current_term,
+                    leader_did: self.cfg.self_did.clone(),
+                    prev_log_index,
+                    prev_log_term,
+                    entries: Vec::new(),
+                    leader_commit: self.commit_index,
+                    read_ctx,
+                }),
+                actions,
+            );
+            return;
+        }
+
         let max_entries = self.cfg.max_entries_per_append.max(1);
         let max_bytes = self.cfg.max_append_bytes.max(1);
         let mut entries = Vec::new();
@@ -693,6 +735,16 @@ impl RaftNode {
             }
             approx_bytes += entry_bytes;
             entries.push(e.clone());
+        }
+        if is_replicate {
+            if let Some(last_sent) = entries.last().map(|e| e.index) {
+                self.next_index
+                    .insert(peer.to_owned(), last_sent.saturating_add(1));
+                self.inflights
+                    .entry(peer.to_owned())
+                    .or_default()
+                    .push_back(last_sent);
+            }
         }
         self.send(
             peer.to_owned(),

@@ -80,6 +80,8 @@ impl RaftNode {
         let next_idx = self.last_index().saturating_add(1);
         self.next_index.clear();
         self.match_index.clear();
+        self.replicate_peers.clear();
+        self.inflights.clear();
         self.snap_progress.clear();
         self.lead_transferee = None;
         self.lead_transferee_elapsed = 0;
@@ -95,7 +97,7 @@ impl RaftNode {
         // Current-term Noop barrier (Ongaro §5.4.2 / §6.4).
         self.append_local_entry(EntryPayload::Noop, actions);
         self.maybe_advance_commit(actions);
-        self.broadcast_append_entries(None, actions);
+        self.broadcast_append_entries(None, false, actions);
     }
 
     /// Gracefully transfer leadership to another up-to-date voter via `TimeoutNow`.
@@ -112,7 +114,7 @@ impl RaftNode {
         if self.match_index(target_did) >= self.last_index() {
             self.send_timeout_now(target_did.to_owned(), &mut actions);
         } else {
-            self.send_append_or_snapshot(target_did, None, &mut actions);
+            self.send_append_or_snapshot(target_did, None, false, &mut actions);
         }
         Ok(actions)
     }
