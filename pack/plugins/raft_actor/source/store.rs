@@ -110,13 +110,24 @@ pub struct GroupStatusSnapshot {
     pub learners: Vec<String>,
 }
 
-pub fn group_key(group_id: &str, suffix: &[u8]) -> Vec<u8> {
-    let enc = format!("{:08x}:{group_id}", group_id.len());
-    [b"g/".as_slice(), enc.as_bytes(), suffix].concat()
+fn encoded_group_id(group_id: &str) -> String {
+    format!("{:08x}:{group_id}", group_id.len())
+}
+
+pub fn meta_key(group_id: &str) -> Vec<u8> {
+    [b"g/0_meta/".as_slice(), encoded_group_id(group_id).as_bytes()].concat()
+}
+
+pub fn hard_state_key(group_id: &str) -> Vec<u8> {
+    [b"g/1_hs/".as_slice(), encoded_group_id(group_id).as_bytes()].concat()
+}
+
+pub fn snap_key(group_id: &str) -> Vec<u8> {
+    [b"g/2_snap/".as_slice(), encoded_group_id(group_id).as_bytes()].concat()
 }
 
 pub fn log_prefix(group_id: &str) -> Vec<u8> {
-    group_key(group_id, b"/log/")
+    [b"g/3_log/".as_slice(), encoded_group_id(group_id).as_bytes(), b"/"].concat()
 }
 
 pub fn log_key(group_id: &str, index: u64) -> Vec<u8> {
@@ -127,12 +138,12 @@ pub fn log_key(group_id: &str, index: u64) -> Vec<u8> {
 
 pub fn put_meta_op(meta: &GroupMeta) -> Result<KvWriteOp, String> {
     let val = cbor_encode(meta)?;
-    Ok(KvWriteOp::put(&group_key(&meta.group_id, b"/meta"), &val))
+    Ok(KvWriteOp::put(&meta_key(&meta.group_id), &val))
 }
 
 pub fn put_hard_state_op(group_id: &str, hs: &HardState) -> Result<KvWriteOp, String> {
     let val = cbor_encode(hs)?;
-    Ok(KvWriteOp::put(&group_key(group_id, b"/hs"), &val))
+    Ok(KvWriteOp::put(&hard_state_key(group_id), &val))
 }
 
 pub fn persist_entries_ops(
@@ -161,7 +172,7 @@ pub fn persist_snapshot_ops(
     clear_all_entries: bool,
 ) -> Result<Vec<KvWriteOp>, String> {
     let val = cbor_encode(snapshot)?;
-    let mut ops = vec![KvWriteOp::put(&group_key(group_id, b"/snap"), &val)];
+    let mut ops = vec![KvWriteOp::put(&snap_key(group_id), &val)];
     if clear_all_entries {
         ops.push(KvWriteOp::delete_prefix(&log_prefix(group_id)));
     } else if snapshot.meta.index > 0 {
@@ -191,41 +202,45 @@ pub fn load_all_groups<H>(host: &mut H) -> Result<Vec<LoadedGroup>, String>
 where
     H: HostClient,
 {
-    let pairs = host.kv_scan(b"g/", None)?;
+    // Keep metadata (`g/0_meta/`), hard state (`g/1_hs/`), and snapshots (`g/2_snap/`)
+    // on prefixes disjoint from WAL entries (`g/3_log/`) so a large uncompacted log can
+    // never push meta/snap past the host's scan limit.
     let mut metas: BTreeMap<String, GroupMeta> = BTreeMap::new();
-    let mut hard_states: BTreeMap<String, HardState> = BTreeMap::new();
-    let mut snapshots: BTreeMap<String, SnapshotData> = BTreeMap::new();
-    let mut logs: BTreeMap<String, Vec<RaftEntry>> = BTreeMap::new();
-
-    for (key, val) in pairs {
-        let Some(rest) = key.strip_prefix(b"g/") else {
-            continue;
-        };
-        let Some((gid, suffix)) = decode_group_prefix(rest) else {
-            continue;
-        };
-        if suffix == b"/meta" {
+    for (key, val) in host.kv_scan(b"g/0_meta/", None)? {
+        if let Some((gid, b"")) = key.strip_prefix(b"g/0_meta/").and_then(decode_group_prefix) {
             let meta: GroupMeta =
                 cbor_decode(&val).map_err(|e| format!("decode meta for {gid}: {e}"))?;
             metas.insert(gid.to_owned(), meta);
-        } else if suffix == b"/hs" {
+        }
+    }
+
+    let mut hard_states: BTreeMap<String, HardState> = BTreeMap::new();
+    for (key, val) in host.kv_scan(b"g/1_hs/", None)? {
+        if let Some((gid, b"")) = key.strip_prefix(b"g/1_hs/").and_then(decode_group_prefix) {
             let hs: HardState =
                 cbor_decode(&val).map_err(|e| format!("decode hs for {gid}: {e}"))?;
             hard_states.insert(gid.to_owned(), hs);
-        } else if suffix == b"/snap" {
+        }
+    }
+
+    let mut snapshots: BTreeMap<String, SnapshotData> = BTreeMap::new();
+    for (key, val) in host.kv_scan(b"g/2_snap/", None)? {
+        if let Some((gid, b"")) = key.strip_prefix(b"g/2_snap/").and_then(decode_group_prefix) {
             let snap: SnapshotData =
                 cbor_decode(&val).map_err(|e| format!("decode snap for {gid}: {e}"))?;
             snapshots.insert(gid.to_owned(), snap);
-        } else if suffix.starts_with(b"/log/") {
-            let entry: RaftEntry =
-                cbor_decode(&val).map_err(|e| format!("decode log entry for {gid}: {e}"))?;
-            logs.entry(gid.to_owned()).or_default().push(entry);
         }
     }
 
     let mut groups = Vec::with_capacity(metas.len());
     for (gid, meta) in metas {
-        let mut entries = logs.remove(&gid).unwrap_or_default();
+        let lp = log_prefix(&gid);
+        let mut entries = Vec::new();
+        for (_, val) in host.kv_scan(&lp, None)? {
+            let entry: RaftEntry =
+                cbor_decode(&val).map_err(|e| format!("decode log entry for {gid}: {e}"))?;
+            entries.push(entry);
+        }
         entries.sort_by_key(|e| e.index);
         groups.push(LoadedGroup {
             meta,

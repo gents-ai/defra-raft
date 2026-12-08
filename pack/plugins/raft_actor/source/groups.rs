@@ -166,7 +166,7 @@ impl GroupRuntime {
     fn from_loaded(self_did: &str, loaded: LoadedGroup, rng: &mut Rng64) -> Self {
         let mut sm = CoordinationStateMachine::new();
         if let Some(snap) = &loaded.snapshot {
-            if let Ok(coord) = serde_json::from_slice::<CoordState>(&snap.bytes) {
+            if let Ok(coord) = cbor_decode::<CoordState>(&snap.bytes) {
                 if coord.last_applied_index == snap.meta.index {
                     sm.restore(coord);
                 }
@@ -365,7 +365,7 @@ impl MultiRaftActor {
                     .or_insert_with(|| peer_id.to_owned());
             }
             g.raft.step_message_with_validator(env.msg, |snap| {
-                serde_json::from_slice::<CoordState>(&snap.bytes)
+                cbor_decode::<CoordState>(&snap.bytes)
                     .is_ok_and(|c| c.last_applied_index == snap.meta.index)
             })
         };
@@ -841,7 +841,7 @@ impl MultiRaftActor {
                         snapshot,
                         clear_all_entries,
                     } => {
-                        let coord = match serde_json::from_slice::<CoordState>(&snapshot.bytes) {
+                        let coord = match cbor_decode::<CoordState>(&snapshot.bytes) {
                             Ok(c) if c.last_applied_index == snapshot.meta.index => c,
                             _ => {
                                 Self::halt_group(host, g, "corrupt snapshot payload");
@@ -1075,7 +1075,7 @@ impl MultiRaftActor {
             {
                 return;
             }
-            let Ok(bytes) = serde_json::to_vec(g.sm.state()) else {
+            let Ok(bytes) = cbor_encode(g.sm.state()) else {
                 return;
             };
             let Some(snap) = g.raft.prepare_snapshot(applied, bytes) else {

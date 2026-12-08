@@ -246,6 +246,7 @@ pub(super) struct SnapTransfer {
     pub snap_index: u64,
     pub next_offset: u64,
     pub wait_ticks: u64,
+    pub idle_ticks: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -541,9 +542,12 @@ impl RaftNode {
         let mut actions = Vec::new();
         match self.role {
             Role::Leader => {
-                for st in self.snap_progress.values_mut() {
+                let snap_idle_limit = self.cfg.election_timeout_ticks.saturating_mul(3).max(16);
+                self.snap_progress.retain(|_, st| {
                     st.wait_ticks = st.wait_ticks.saturating_sub(1);
-                }
+                    st.idle_ticks = st.idle_ticks.saturating_add(1);
+                    st.idle_ticks < snap_idle_limit
+                });
                 if self.lead_transferee.is_some() {
                     self.lead_transferee_elapsed += 1;
                     if self.lead_transferee_elapsed >= self.cfg.election_timeout_ticks {

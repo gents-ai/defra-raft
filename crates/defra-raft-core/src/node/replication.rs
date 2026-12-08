@@ -550,6 +550,7 @@ impl RaftNode {
                         snap_index: resp.snap_index,
                         next_offset: resp.next_offset.min(snap.bytes.len() as u64),
                         wait_ticks: if resp.rejected { 4 } else { 0 },
+                        idle_ticks: 0,
                     },
                 );
             } else {
@@ -657,12 +658,18 @@ impl RaftNode {
                 let meta = snapshot.meta.clone();
                 let data = snapshot.bytes[start..end].to_vec();
                 let done = end == snapshot.bytes.len();
+                let prev_idle = self
+                    .snap_progress
+                    .get(peer)
+                    .filter(|st| st.snap_index == meta.index)
+                    .map_or(0, |st| st.idle_ticks);
                 self.snap_progress.insert(
                     peer.to_owned(),
                     SnapTransfer {
                         snap_index: meta.index,
                         next_offset: offset,
                         wait_ticks: self.cfg.heartbeat_interval_ticks.max(2),
+                        idle_ticks: prev_idle,
                     },
                 );
                 self.send(

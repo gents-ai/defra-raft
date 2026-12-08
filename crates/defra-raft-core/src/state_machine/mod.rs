@@ -23,7 +23,8 @@ pub use transitions::{
 };
 
 /// Maximum deduplication receipts retained in `CoordState` (snapshotted across failover).
-pub const MAX_DEDUP_ENTRIES: usize = 16_384;
+/// Bounded so CBOR snapshots stay comfortably below the 1 MiB host_call payload ceiling.
+pub const MAX_DEDUP_ENTRIES: usize = 1_024;
 
 /// Maximum terminal (`Completed` / `Failed`) tasks retained in `CoordState` snapshots.
 pub const MAX_TERMINAL_TASKS: usize = 512;
