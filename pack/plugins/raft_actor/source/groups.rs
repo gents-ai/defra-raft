@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
@@ -14,13 +14,26 @@ use crate::host::{HostClient, KvWriteOp};
 use crate::store::{
     anchor_checkpoint, announce_self_peer, cbor_decode, cbor_encode, load_all_groups,
     load_known_peers, persist_entries_ops, persist_snapshot_ops, project_coord_state,
-    project_dirty_views, project_group_config, project_group_status, put_hard_state_op,
-    put_meta_op, update_command_doc, DirtyViews, GroupMeta, GroupStatusSnapshot, LoadedGroup,
-    ViewDocCache,
+    project_dirty_views, project_group_config, project_group_status, prune_old_checkpoints,
+    prune_terminal_commands, put_hard_state_op, put_meta_op, update_command_doc, DirtyViews,
+    GroupMeta, GroupStatusSnapshot, LoadedGroup, ViewDocCache,
 };
 
 pub const RAFT_RPC_PROTOCOL: &str = "raft/rpc/1";
 const BULK_THRESHOLD_BYTES: usize = 48 * 1024;
+const MAX_RETAINED_COMMAND_DOCS: usize = 256;
+const MAX_RETAINED_CHECKPOINTS: usize = 8;
+const CHECKPOINT_EVERY_COMPACTIONS: u64 = 16;
+const STATUS_HEARTBEAT_MS: u64 = 1_000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StatusHeader {
+    role: Role,
+    term: u64,
+    leader_did: Option<String>,
+    voters: Vec<String>,
+    learners: Vec<String>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RaftEnvelope {
@@ -70,6 +83,10 @@ struct GroupRuntime {
     active_tuning: GroupTuning,
     last_stamped_tick: u64,
     uncompacted_applied: u64,
+    compactions_since_checkpoint: u64,
+    last_status_header: Option<StatusHeader>,
+    last_status_ms: u64,
+    status_dirty: bool,
     pending_cmd_docs: BTreeMap<(u64, u64), String>,
     pending_conf_docs: BTreeMap<(u64, u64), String>,
     in_flight_doc_ids: BTreeSet<String>,
@@ -78,6 +95,34 @@ struct GroupRuntime {
 }
 
 impl GroupRuntime {
+    fn status_header(&self) -> StatusHeader {
+        StatusHeader {
+            role: self.raft.role(),
+            term: self.raft.current_term(),
+            leader_did: self.raft.leader_did().map(str::to_owned),
+            voters: self.raft.conf().voters.clone(),
+            learners: self.raft.conf().learners.clone(),
+        }
+    }
+
+    fn maybe_project_status<H>(&mut self, host: &mut H, now_ms: u64, force: bool)
+    where
+        H: HostClient,
+    {
+        let header = self.status_header();
+        let structural_change = self.last_status_header.as_ref() != Some(&header);
+        let heartbeat_due = now_ms.saturating_sub(self.last_status_ms) >= STATUS_HEARTBEAT_MS;
+        if force || structural_change || heartbeat_due {
+            let status = self.status_snapshot();
+            project_group_status(host, &status, &mut self.view_cache);
+            self.last_status_header = Some(header);
+            self.last_status_ms = now_ms;
+            self.status_dirty = false;
+        } else {
+            self.status_dirty = true;
+        }
+    }
+
     fn status_snapshot(&self) -> GroupStatusSnapshot {
         GroupStatusSnapshot {
             group_id: self.meta.group_id.clone(),
@@ -150,6 +195,10 @@ impl GroupRuntime {
             active_tuning: tuning,
             last_stamped_tick,
             uncompacted_applied: 0,
+            compactions_since_checkpoint: 0,
+            last_status_header: None,
+            last_status_ms: 0,
+            status_dirty: false,
             pending_cmd_docs: BTreeMap::new(),
             pending_conf_docs: BTreeMap::new(),
             in_flight_doc_ids: BTreeSet::new(),
@@ -163,6 +212,7 @@ pub struct MultiRaftActor {
     self_did: String,
     known_peers: BTreeMap<String, String>,
     groups: BTreeMap<String, GroupRuntime>,
+    terminal_cmd_docs: VecDeque<String>,
     rng: Rng64,
     last_now_ms: u64,
 }
@@ -193,8 +243,7 @@ impl MultiRaftActor {
                     .entry(did.clone())
                     .or_insert_with(|| addr.clone());
             }
-            let status = rt.status_snapshot();
-            project_group_status(host, &status, &mut rt.view_cache);
+            rt.maybe_project_status(host, 1, true);
             if rt.sm.last_applied() > 0 {
                 // Upsert snapshot views without pruning post-snapshot rows that WAL replay will cover.
                 project_coord_state(host, &gid, rt.sm.state(), &mut rt.view_cache, false);
@@ -204,10 +253,13 @@ impl MultiRaftActor {
             groups.insert(gid, rt);
         }
 
+        prune_terminal_commands(host, MAX_RETAINED_COMMAND_DOCS);
+
         let mut actor = Self {
             self_did,
             known_peers,
             groups,
+            terminal_cmd_docs: VecDeque::new(),
             rng,
             last_now_ms: 1,
         };
@@ -237,8 +289,26 @@ impl MultiRaftActor {
                 _ => continue,
             };
             self.execute_actions(host, &gid, actions);
+            if let Some(g) = self.groups.get_mut(&gid) {
+                if g.status_dirty {
+                    g.maybe_project_status(host, self.last_now_ms, false);
+                }
+            }
         }
         self.scan_pending_commands(host);
+    }
+
+    fn complete_command_doc<H>(&mut self, host: &mut H, doc_id: &str, status: &str, result: &Value)
+    where
+        H: HostClient,
+    {
+        update_command_doc(host, doc_id, status, result);
+        self.terminal_cmd_docs.push_back(doc_id.to_owned());
+        while self.terminal_cmd_docs.len() > MAX_RETAINED_COMMAND_DOCS {
+            if let Some(old_id) = self.terminal_cmd_docs.pop_front() {
+                let _ = host.doc_delete("RaftCommand", &old_id);
+            }
+        }
     }
 
     pub fn on_collection_changed<H>(&mut self, host: &mut H, collection: &str)
@@ -390,22 +460,22 @@ impl MultiRaftActor {
         let parsed: Value = match serde_json::from_str(cmd_json) {
             Ok(v) => v,
             Err(e) => {
-                update_command_doc(host, doc_id, "error", &json!({ "error": format!("invalid command_json: {e}") }));
+                self.complete_command_doc(host, doc_id, "error", &json!({ "error": format!("invalid command_json: {e}") }));
                 return None;
             }
         };
         match parsed.get("op").and_then(Value::as_str) {
             Some("cluster_create") => {
                 match self.handle_cluster_create(host, group_id, &parsed) {
-                    Ok(res) => update_command_doc(host, doc_id, "committed", &res),
-                    Err(err) => update_command_doc(host, doc_id, "error", &json!({ "error": err })),
+                    Ok(res) => self.complete_command_doc(host, doc_id, "committed", &res),
+                    Err(err) => self.complete_command_doc(host, doc_id, "error", &json!({ "error": err })),
                 }
                 None
             }
             Some("recovery_checkpoint") => {
                 match self.anchor_group_checkpoint(host, group_id) {
-                    Ok(res) => update_command_doc(host, doc_id, "committed", &res),
-                    Err(err) => update_command_doc(host, doc_id, "error", &json!({ "error": err })),
+                    Ok(res) => self.complete_command_doc(host, doc_id, "committed", &res),
+                    Err(err) => self.complete_command_doc(host, doc_id, "error", &json!({ "error": err })),
                 }
                 None
             }
@@ -426,15 +496,15 @@ impl MultiRaftActor {
                 match res {
                     Ok(actions) => {
                         self.execute_actions(host, group_id, actions);
-                        update_command_doc(host, doc_id, "committed", &json!({ "transferred_to": target }));
+                        self.complete_command_doc(host, doc_id, "committed", &json!({ "transferred_to": target }));
                     }
-                    Err(err) => update_command_doc(host, doc_id, "error", &json!({ "error": err })),
+                    Err(err) => self.complete_command_doc(host, doc_id, "error", &json!({ "error": err })),
                 }
                 None
             }
             Some("group_tune") => {
                 let Some(g) = self.groups.get(group_id) else {
-                    update_command_doc(host, doc_id, "error", &json!({ "error": format!("unknown raft group `{group_id}`") }));
+                    self.complete_command_doc(host, doc_id, "error", &json!({ "error": format!("unknown raft group `{group_id}`") }));
                     return None;
                 };
                 let mut tuning = g.sm.state().tuning.clone();
@@ -452,7 +522,7 @@ impl MultiRaftActor {
                 let mut cmd: CoordCommand = match serde_json::from_value(parsed) {
                     Ok(c) => c,
                     Err(e) => {
-                        update_command_doc(host, doc_id, "error", &json!({ "error": format!("invalid command_json: {e}") }));
+                        self.complete_command_doc(host, doc_id, "error", &json!({ "error": format!("invalid command_json: {e}") }));
                         return None;
                     }
                 };
@@ -526,8 +596,7 @@ impl MultiRaftActor {
             entries: Vec::new(),
         };
         let mut rt = GroupRuntime::from_loaded(&self.self_did, loaded, &mut self.rng);
-        let status = rt.status_snapshot();
-        project_group_status(host, &status, &mut rt.view_cache);
+        rt.maybe_project_status(host, self.last_now_ms, true);
         project_coord_state(host, group_id, rt.sm.state(), &mut rt.view_cache, true);
         self.groups.insert(group_id.to_owned(), rt);
         Ok(json!({ "group_id": group_id, "voters": voters }))
@@ -549,7 +618,7 @@ impl MultiRaftActor {
         {
             Some(a) => a,
             None => {
-                update_command_doc(host, doc_id, "error", &json!({ "error": "invalid conf_change action" }));
+                self.complete_command_doc(host, doc_id, "error", &json!({ "error": "invalid conf_change action" }));
                 return;
             }
         };
@@ -565,7 +634,7 @@ impl MultiRaftActor {
 
         let result = {
             let Some(g) = self.groups.get_mut(group_id) else {
-                update_command_doc(host, doc_id, "error", &json!({ "error": format!("unknown raft group `{group_id}`") }));
+                self.complete_command_doc(host, doc_id, "error", &json!({ "error": format!("unknown raft group `{group_id}`") }));
                 return;
             };
             let term = g.raft.current_term();
@@ -589,7 +658,7 @@ impl MultiRaftActor {
         };
         match result {
             Ok(actions) => self.execute_actions(host, group_id, actions),
-            Err(err) => update_command_doc(host, doc_id, "error", &json!({ "error": err })),
+            Err(err) => self.complete_command_doc(host, doc_id, "error", &json!({ "error": err })),
         }
     }
 
@@ -610,7 +679,7 @@ impl MultiRaftActor {
             let Some(g) = self.groups.get_mut(group_id) else {
                 let err = format!("unknown raft group `{group_id}`");
                 for item in items {
-                    update_command_doc(host, &item.doc_id, "error", &json!({ "error": err }));
+                    self.complete_command_doc(host, &item.doc_id, "error", &json!({ "error": err }));
                 }
                 return;
             };
@@ -648,14 +717,14 @@ impl MultiRaftActor {
             }
         };
         for (doc_id, err) in encode_errors {
-            update_command_doc(host, &doc_id, "error", &json!({ "error": err }));
+            self.complete_command_doc(host, &doc_id, "error", &json!({ "error": err }));
         }
         match result {
             Ok(actions) if !actions.is_empty() => self.execute_actions(host, group_id, actions),
             Ok(_) => {}
             Err((docs, err)) => {
                 for doc_id in docs {
-                    update_command_doc(host, &doc_id, "error", &json!({ "error": err }));
+                    self.complete_command_doc(host, &doc_id, "error", &json!({ "error": err }));
                 }
             }
         }
@@ -687,6 +756,7 @@ impl MultiRaftActor {
                 let _ = host.kv_batch(vec![op]);
             }
         }
+        prune_old_checkpoints(host, group_id, MAX_RETAINED_CHECKPOINTS);
         Ok(json!({
             "checkpoint_id": checkpoint_id,
             "parent_ids": parent_ids,
@@ -818,7 +888,7 @@ impl MultiRaftActor {
         }
 
         for (doc_id, err) in displaced_errors {
-            update_command_doc(host, &doc_id, "error", &json!({ "error": err }));
+            self.complete_command_doc(host, &doc_id, "error", &json!({ "error": err }));
         }
 
         if let Some((coord, snap_conf)) = restored_snap {
@@ -914,6 +984,9 @@ impl MultiRaftActor {
                             let cmd_for_dirty = env.cmd.clone();
                             let (result_idx, out) = g.sm.apply_replicated(entry.index, entry.term, env);
                             dirty_views.record(&cmd_for_dirty, &out);
+                            let pruned = g.sm.drain_pruned_views();
+                            dirty_views.task_ids.extend(pruned.task_ids);
+                            dirty_views.lease_names.extend(pruned.lease_names);
                             if let Some(doc_id) = g.pending_cmd_docs.remove(&(entry.term, entry.index)) {
                                 g.in_flight_doc_ids.remove(&doc_id);
                                 completed_docs.push((
@@ -942,7 +1015,7 @@ impl MultiRaftActor {
                 }
             }
             for (doc_id, val) in completed_docs {
-                update_command_doc(host, &doc_id, "committed", &val);
+                self.complete_command_doc(host, &doc_id, "committed", &val);
             }
             if !dirty_views.is_empty() {
                 if let Some(g) = self.groups.get_mut(group_id) {
@@ -976,13 +1049,13 @@ impl MultiRaftActor {
             }
         }
         for (doc_id, err) in stepdown_errors {
-            update_command_doc(host, &doc_id, "error", &json!({ "error": err }));
+            self.complete_command_doc(host, &doc_id, "error", &json!({ "error": err }));
         }
 
         if status_dirty {
+            let now_ms = self.last_now_ms;
             if let Some(g) = self.groups.get_mut(group_id) {
-                let status = g.status_snapshot();
-                project_group_status(host, &status, &mut g.view_cache);
+                g.maybe_project_status(host, now_ms, false);
             }
         }
     }
@@ -1013,11 +1086,19 @@ impl MultiRaftActor {
         };
         if let Ok(ops) = persist_snapshot_ops(group_id, &snap, false) {
             if host.kv_batch(ops).is_ok() {
+                let mut should_anchor = false;
                 if let Some(g) = self.groups.get_mut(group_id) {
                     g.raft.commit_compaction(snap);
                     g.uncompacted_applied = 0;
+                    g.compactions_since_checkpoint += 1;
+                    if g.compactions_since_checkpoint >= CHECKPOINT_EVERY_COMPACTIONS {
+                        g.compactions_since_checkpoint = 0;
+                        should_anchor = true;
+                    }
                 }
-                let _ = self.anchor_group_checkpoint(host, group_id);
+                if should_anchor {
+                    let _ = self.anchor_group_checkpoint(host, group_id);
+                }
             }
         }
     }

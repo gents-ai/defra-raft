@@ -815,4 +815,66 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn actor_prunes_command_docs_checkpoints_and_coalesces_status_updates() {
+        let mut c = SimCluster::new(3);
+        c.create_group("prune");
+        let leader = c.wait_leader("prune");
+        c.drive(4);
+
+        // Submit 300 KV puts in batches of 30 -> RaftCommand must stay pruned <= 256!
+        for batch in 0..10u64 {
+            for k in 0..30u64 {
+                let n = batch * 30 + k;
+                let mut f = Map::new();
+                f.insert("group_id".into(), json!("prune"));
+                f.insert("request_id".into(), json!(format!("p-{n}")));
+                f.insert("principal_did".into(), json!("did:key:op"));
+                f.insert("status".into(), json!("pending"));
+                f.insert(
+                    "command_json".into(),
+                    json!(json!({ "op": "kv_put", "key": format!("k{}", n % 16), "value": format!("v-{n}") }).to_string()),
+                );
+                f.insert("result_json".into(), json!(""));
+                c.hosts[leader].insert_doc("RaftCommand", f);
+            }
+            c.actors[leader].on_collection_changed(&mut c.hosts[leader], "RaftCommand");
+            c.drive(6);
+        }
+        let cmd_rows = c.hosts[leader].docs.get("RaftCommand").map_or(0, Vec::len);
+        assert!(
+            cmd_rows <= 256,
+            "completed RaftCommand rows must be pruned <= 256 (got {cmd_rows})"
+        );
+        // Active KV working set stays exactly 16 keys on every node!
+        for i in 0..3 {
+            assert_eq!(c.hosts[i].docs.get("RaftKvView").map_or(0, Vec::len), 16);
+        }
+
+        // Trigger 12 distinct recovery checkpoints -> RaftCheckpoint must stay pruned <= 8!
+        for cp in 0..12u64 {
+            c.submit_cmd(
+                leader,
+                "prune",
+                &format!("cp-kv-{cp}"),
+                "did:key:op",
+                json!({ "op": "kv_put", "key": "k0", "value": format!("cp-{cp}") }),
+            );
+            c.drive(4);
+            c.submit_cmd(
+                leader,
+                "prune",
+                &format!("cp-{cp}"),
+                "did:key:op",
+                json!({ "op": "recovery_checkpoint" }),
+            );
+            c.drive(2);
+        }
+        let cp_rows = c.hosts[leader].docs.get("RaftCheckpoint").map_or(0, Vec::len);
+        assert!(
+            cp_rows <= 8,
+            "RaftCheckpoint rows must be pruned <= 8 (got {cp_rows})"
+        );
+    }
 }

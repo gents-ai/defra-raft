@@ -34,6 +34,7 @@ pub use state_machine::{
     apply_task_fail, apply_task_heartbeat, apply_task_nack, next_token, validate_group_tuning,
     BarrierArrival, BarrierEntry, CoordCommand, CoordOutput, CoordState, CoordinationStateMachine,
     DedupEntry, GroupTuneOutcome, GroupTuning, KvCasOutcome, KvEntry, LeaseEntry, LeaseOutcome,
-    ReplicatedCommand, StateMachine, TaskEntry, TaskOutcome, TaskStatus, VoteBallot, VoteProposal,
-    MAX_DEDUP_ENTRIES, MAX_TTL_TICKS,
+    PrunedViews, ReplicatedCommand, StateMachine, TaskEntry, TaskOutcome, TaskStatus, VoteBallot,
+    VoteProposal, MAX_DECIDED_VOTES, MAX_DEDUP_ENTRIES, MAX_EXPIRED_LEASES,
+    MAX_RELEASED_BARRIERS, MAX_TERMINAL_TASKS, MAX_TTL_TICKS,
 };

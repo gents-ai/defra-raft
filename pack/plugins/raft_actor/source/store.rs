@@ -719,6 +719,66 @@ where
     Ok((checkpoint_id, state_sha256))
 }
 
+/// Retains at most `max_keep` newest `RaftCheckpoint` docs for `group_id` (by `last_index`).
+pub fn prune_old_checkpoints<H>(host: &mut H, group_id: &str, max_keep: usize)
+where
+    H: HostClient,
+{
+    let Ok(rows) = host.doc_query(
+        "RaftCheckpoint",
+        &["_docID", "last_index"],
+        Some(json!({ "group_id": { "_eq": group_id } })),
+        Some(256),
+    ) else {
+        return;
+    };
+    if rows.len() <= max_keep {
+        return;
+    }
+    let mut ranked: Vec<(i64, String)> = rows
+        .into_iter()
+        .filter_map(|r| {
+            let id = r.get("_docID").and_then(Value::as_str)?.to_owned();
+            let idx = r.get("last_index").and_then(Value::as_i64).unwrap_or(0);
+            Some((idx, id))
+        })
+        .collect();
+    ranked.sort();
+    let excess = ranked.len().saturating_sub(max_keep);
+    for (_, doc_id) in ranked.into_iter().take(excess) {
+        let _ = host.doc_delete("RaftCheckpoint", &doc_id);
+    }
+}
+
+/// Prunes leftover terminal (`committed` / `error`) `RaftCommand` rows beyond `max_keep` on boot.
+pub fn prune_terminal_commands<H>(host: &mut H, max_keep: usize)
+where
+    H: HostClient,
+{
+    let mut terminal_ids: Vec<String> = Vec::new();
+    for status in ["committed", "error"] {
+        if let Ok(rows) = host.doc_query(
+            "RaftCommand",
+            &["_docID"],
+            Some(json!({ "status": { "_eq": status } })),
+            Some(256),
+        ) {
+            for r in rows {
+                if let Some(id) = r.get("_docID").and_then(Value::as_str) {
+                    terminal_ids.push(id.to_owned());
+                }
+            }
+        }
+    }
+    if terminal_ids.len() <= max_keep {
+        return;
+    }
+    let excess = terminal_ids.len() - max_keep;
+    for doc_id in terminal_ids.into_iter().take(excess) {
+        let _ = host.doc_delete("RaftCommand", &doc_id);
+    }
+}
+
 pub fn update_command_doc<H>(host: &mut H, doc_id: &str, status: &str, result: &Value)
 where
     H: HostClient,

@@ -1,12 +1,12 @@
 type RaftPeer {
   name: String
-  peer_did: String
+  peer_did: String @index
   p2p_addr: String
   status: String
 }
 
 type RaftGroupStatus {
-  group_id: String
+  group_id: String @index
   self_did: String
   role: String
   term: Int
@@ -18,7 +18,7 @@ type RaftGroupStatus {
 }
 
 type RaftGroupConfig {
-  group_id: String
+  group_id: String @index
   tick_ms: Int
   election_timeout_min_ticks: Int
   election_timeout_max_ticks: Int
@@ -30,16 +30,16 @@ type RaftGroupConfig {
 }
 
 type RaftKvView {
-  group_id: String
-  key: String
+  group_id: String @index
+  key: String @index
   value: String
   version: Int
   updated_at_index: Int
 }
 
 type RaftLeaseView {
-  group_id: String
-  name: String
+  group_id: String @index
+  name: String @index
   holder_did: String
   fencing_token: Int
   expires_at_tick: Int
@@ -47,11 +47,11 @@ type RaftLeaseView {
 }
 
 type RaftTaskView {
-  group_id: String
-  task_id: String
-  queue: String
+  group_id: String @index
+  task_id: String @index
+  queue: String @index
   payload: String
-  status: String
+  status: String @index
   holder_did: String
   fencing_token: Int
   lease_expires_at_tick: Int
@@ -61,17 +61,17 @@ type RaftTaskView {
 }
 
 type RaftCommand {
-  group_id: String
+  group_id: String @index
   request_id: String
   principal_did: String
   command_json: String
-  status: String
+  status: String @index
   result_json: String
 }
 
 type RaftCheckpoint {
-  group_id: String
-  checkpoint_id: String
+  group_id: String @index
+  checkpoint_id: String @index
   parent_checkpoint_id: String
   term: Int
   last_index: Int

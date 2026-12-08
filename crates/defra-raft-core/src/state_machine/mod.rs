@@ -25,6 +25,25 @@ pub use transitions::{
 /// Maximum deduplication receipts retained in `CoordState` (snapshotted across failover).
 pub const MAX_DEDUP_ENTRIES: usize = 16_384;
 
+/// Maximum terminal (`Completed` / `Failed`) tasks retained in `CoordState` snapshots.
+pub const MAX_TERMINAL_TASKS: usize = 512;
+
+/// Maximum expired leases retained in `CoordState` snapshots (`max_fencing_token` is never pruned).
+pub const MAX_EXPIRED_LEASES: usize = 512;
+
+/// Maximum released barriers retained in `CoordState` snapshots.
+pub const MAX_RELEASED_BARRIERS: usize = 256;
+
+/// Maximum decided vote proposals retained in `CoordState` snapshots.
+pub const MAX_DECIDED_VOTES: usize = 256;
+
+/// View keys evicted by deterministic state-machine lifecycle pruning since the last drain.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PrunedViews {
+    pub task_ids: Vec<String>,
+    pub lease_names: Vec<String>,
+}
+
 /// Maximum lease/task TTL (10 years in milliseconds), keeping `now_tick + ttl_ticks`
 /// well below `i64::MAX` (GraphQL `Int` range) and never saturating `u64::MAX`.
 pub const MAX_TTL_TICKS: u64 = 10 * 365 * 24 * 3600 * 1000;
@@ -316,11 +335,98 @@ pub struct CoordinationStateMachine {
     state: CoordState,
     /// O(log D) lookup index mirroring `state.dedup` (keyed by `(request_id, principal_did)`).
     dedup_index: BTreeMap<(String, Option<String>), (String, u64, String)>,
+    pruned_task_ids: Vec<String>,
+    pruned_lease_names: Vec<String>,
 }
 
 impl CoordinationStateMachine {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn drain_pruned_views(&mut self) -> PrunedViews {
+        PrunedViews {
+            task_ids: std::mem::take(&mut self.pruned_task_ids),
+            lease_names: std::mem::take(&mut self.pruned_lease_names),
+        }
+    }
+
+    fn prune_terminal_tasks(&mut self) {
+        let terminal_count = self
+            .state
+            .tasks
+            .iter()
+            .filter(|t| matches!(t.status, TaskStatus::Completed | TaskStatus::Failed))
+            .count();
+        if terminal_count <= MAX_TERMINAL_TASKS {
+            return;
+        }
+        let mut to_drop = terminal_count - MAX_TERMINAL_TASKS;
+        let pruned = &mut self.pruned_task_ids;
+        self.state.tasks.retain(|t| {
+            if to_drop > 0 && matches!(t.status, TaskStatus::Completed | TaskStatus::Failed) {
+                to_drop -= 1;
+                pruned.push(t.task_id.clone());
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    fn prune_expired_leases(&mut self) {
+        let now = self.state.clock_tick;
+        let mut expired: Vec<(u64, String)> = self
+            .state
+            .leases
+            .iter()
+            .filter(|l| l.expires_at_tick <= now)
+            .map(|l| (l.expires_at_tick, l.name.clone()))
+            .collect();
+        if expired.len() <= MAX_EXPIRED_LEASES {
+            return;
+        }
+        expired.sort();
+        let excess = expired.len() - MAX_EXPIRED_LEASES;
+        let evict: std::collections::BTreeSet<String> = expired
+            .into_iter()
+            .take(excess)
+            .map(|(_, name)| name)
+            .collect();
+        self.pruned_lease_names.extend(evict.iter().cloned());
+        self.state.leases.retain(|l| !evict.contains(&l.name));
+    }
+
+    fn prune_released_barriers(&mut self) {
+        let released_count = self.state.barriers.iter().filter(|b| b.released).count();
+        if released_count <= MAX_RELEASED_BARRIERS {
+            return;
+        }
+        let mut to_drop = released_count - MAX_RELEASED_BARRIERS;
+        self.state.barriers.retain(|b| {
+            if to_drop > 0 && b.released {
+                to_drop -= 1;
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    fn prune_decided_votes(&mut self) {
+        let decided_count = self.state.votes.iter().filter(|v| v.decided).count();
+        if decided_count <= MAX_DECIDED_VOTES {
+            return;
+        }
+        let mut to_drop = decided_count - MAX_DECIDED_VOTES;
+        self.state.votes.retain(|v| {
+            if to_drop > 0 && v.decided {
+                to_drop -= 1;
+                false
+            } else {
+                true
+            }
+        });
     }
 
     fn rebuild_dedup_index(&mut self) {
@@ -519,6 +625,7 @@ impl StateMachine for CoordinationStateMachine {
                 } else {
                     0
                 };
+                self.prune_expired_leases();
                 CoordOutput::LockAcquire { outcome, fencing_token, expires_at_tick }
             }
             CoordCommand::LockRenew { name, holder_did, fencing_token, ttl_ticks, now_tick } => {
@@ -537,6 +644,7 @@ impl StateMachine for CoordinationStateMachine {
                 } else {
                     0
                 };
+                self.prune_expired_leases();
                 CoordOutput::LockRenew { outcome, expires_at_tick }
             }
             CoordCommand::LockRelease { name, holder_did, fencing_token } => {
@@ -589,6 +697,9 @@ impl StateMachine for CoordinationStateMachine {
                     now_tick,
                     &result,
                 );
+                if outcome == TaskOutcome::Acked {
+                    self.prune_terminal_tasks();
+                }
                 CoordOutput::TaskAck { outcome }
             }
             CoordCommand::TaskNack { task_id, worker_did, fencing_token, now_tick } => {
@@ -612,6 +723,9 @@ impl StateMachine for CoordinationStateMachine {
                     now_tick,
                     &error,
                 );
+                if outcome == TaskOutcome::Acked {
+                    self.prune_terminal_tasks();
+                }
                 CoordOutput::TaskFail { outcome }
             }
             CoordCommand::BarrierArrive { name, participant_did, payload, required_count } => {
@@ -624,11 +738,17 @@ impl StateMachine for CoordinationStateMachine {
                     required_count,
                 );
                 let b = self.state.barriers.last().expect("barrier just pushed");
+                let arrived = b.arrivals.len() as u64;
+                let required = b.required_count;
+                let coordinator_did = b.coordinator_did.clone();
+                if released {
+                    self.prune_released_barriers();
+                }
                 CoordOutput::BarrierArrive {
                     released,
-                    arrived: b.arrivals.len() as u64,
-                    required: b.required_count,
-                    coordinator_did: b.coordinator_did.clone(),
+                    arrived,
+                    required,
+                    coordinator_did,
                 }
             }
             CoordCommand::VotePropose { proposal_id, proposer_did, threshold, payload } => {
@@ -666,12 +786,18 @@ impl StateMachine for CoordinationStateMachine {
                     }
                 }
                 let yes_count = p.ballots.iter().filter(|b| b.approve).count() as u64;
+                let decided = p.decided;
+                let approved = p.approved;
+                let threshold = p.threshold;
+                if decided {
+                    self.prune_decided_votes();
+                }
                 CoordOutput::VoteCast {
                     found: true,
-                    decided: p.decided,
-                    approved: p.approved,
+                    decided,
+                    approved,
                     yes_count,
-                    threshold: p.threshold,
+                    threshold,
                 }
             }
             CoordCommand::GroupTune { tuning } => {
@@ -763,5 +889,69 @@ mod tests {
         assert!(matches!(acq, CoordOutput::LockAcquire { outcome: LeaseOutcome::Acquired, expires_at_tick: 550, .. }));
         assert!(matches!(blk, CoordOutput::LockAcquire { outcome: LeaseOutcome::AlreadyHeld, .. }));
         assert_eq!(sm.state().clock_tick, 500);
+    }
+
+    #[test]
+    fn lifecycle_pruning_bounds_terminal_tasks_expired_leases_barriers_and_votes() {
+        let mut sm = CoordinationStateMachine::new();
+        let mut idx = 1u64;
+
+        // Keep 1 pending task plus MAX_TERMINAL_TASKS + 20 completed tasks -> active preserved, terminal capped.
+        sm.apply(idx, 1, CoordCommand::TaskEnqueue { task_id: "pending-keep".into(), queue: "keep".into(), payload: "p".into() });
+        idx += 1;
+        for i in 0..(MAX_TERMINAL_TASKS + 20) {
+            let tid = format!("t-{i}");
+            sm.apply(idx, 1, CoordCommand::TaskEnqueue { task_id: tid.clone(), queue: "q".into(), payload: "p".into() });
+            idx += 1;
+            let CoordOutput::TaskClaim { fencing_token, .. } = sm.apply(
+                idx,
+                1,
+                CoordCommand::TaskClaim { queue: "q".into(), worker_did: "did:key:w".into(), ttl_ticks: 100, now_tick: 10 },
+            ) else {
+                panic!("expected claim");
+            };
+            idx += 1;
+            sm.apply(idx, 1, CoordCommand::TaskAck { task_id: tid, worker_did: "did:key:w".into(), fencing_token, now_tick: 11, result: "ok".into() });
+            idx += 1;
+        }
+        assert!(sm.task_get("pending-keep").is_some());
+        assert_eq!(sm.state().tasks.len(), 1 + MAX_TERMINAL_TASKS);
+        let pruned_tasks = sm.drain_pruned_views();
+        assert_eq!(pruned_tasks.task_ids.len(), 20);
+        assert_eq!(pruned_tasks.task_ids[0], "t-0");
+
+        // Acquire MAX_EXPIRED_LEASES + 15 short leases, then advance clock past expiry + acquire 1 live lease.
+        for i in 0..(MAX_EXPIRED_LEASES + 15) {
+            sm.apply(idx, 1, CoordCommand::LockAcquire { name: format!("l-{i:04}"), holder_did: "did:key:a".into(), ttl_ticks: 10, now_tick: 20 });
+            idx += 1;
+        }
+        let max_tok_before = sm.state().max_fencing_token;
+        sm.apply(idx, 1, CoordCommand::LockAcquire { name: "live-lock".into(), holder_did: "did:key:a".into(), ttl_ticks: 500, now_tick: 100 });
+        idx += 1;
+        assert!(sm.lease_get("live-lock").is_some());
+        assert_eq!(sm.state().leases.len(), 1 + MAX_EXPIRED_LEASES);
+        assert!(sm.state().max_fencing_token > max_tok_before);
+        let pruned_leases = sm.drain_pruned_views();
+        assert_eq!(pruned_leases.lease_names.len(), 15);
+
+        // Released barriers & decided votes stay capped while open ones are preserved.
+        sm.apply(idx, 1, CoordCommand::BarrierArrive { name: "open-b".into(), participant_did: "did:key:a".into(), payload: "".into(), required_count: 3 });
+        idx += 1;
+        for i in 0..(MAX_RELEASED_BARRIERS + 10) {
+            sm.apply(idx, 1, CoordCommand::BarrierArrive { name: format!("b-{i}"), participant_did: "did:key:a".into(), payload: "".into(), required_count: 1 });
+            idx += 1;
+        }
+        assert_eq!(sm.state().barriers.len(), 1 + MAX_RELEASED_BARRIERS);
+
+        sm.apply(idx, 1, CoordCommand::VotePropose { proposal_id: "open-v".into(), proposer_did: "did:key:a".into(), threshold: 3, payload: "".into() });
+        idx += 1;
+        for i in 0..(MAX_DECIDED_VOTES + 10) {
+            let pid = format!("v-{i}");
+            sm.apply(idx, 1, CoordCommand::VotePropose { proposal_id: pid.clone(), proposer_did: "did:key:a".into(), threshold: 1, payload: "".into() });
+            idx += 1;
+            sm.apply(idx, 1, CoordCommand::VoteCast { proposal_id: pid, voter_did: "did:key:a".into(), approve: true });
+            idx += 1;
+        }
+        assert_eq!(sm.state().votes.len(), 1 + MAX_DECIDED_VOTES);
     }
 }
