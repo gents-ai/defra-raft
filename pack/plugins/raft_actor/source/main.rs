@@ -5,15 +5,33 @@ mod store;
 use groups::MultiRaftActor;
 use host::{ActorEvent, HostClient};
 
+const MAX_CATCHUP_TICKS_PER_WAKE: u64 = 4;
+
 pub fn run_event_loop<H>(host: &mut H) -> Result<(), String>
 where
     H: HostClient,
 {
     let mut actor = MultiRaftActor::boot(host)?;
+    let mut last_tick_ms = host.monotonic_ms();
     loop {
-        let timeout_ms = actor.min_tick_ms();
-        match host.next_event(timeout_ms)? {
-            ActorEvent::Tick { now_ms } => actor.on_tick(host, now_ms),
+        let tick_ms = actor.min_tick_ms();
+        let now_mono = host.monotonic_ms();
+        let elapsed = now_mono.saturating_sub(last_tick_ms);
+        if elapsed >= tick_ms {
+            let ticks = (elapsed / tick_ms).min(MAX_CATCHUP_TICKS_PER_WAKE);
+            let wall_ms = host.wall_clock_ms();
+            for _ in 0..ticks {
+                actor.on_tick(host, wall_ms);
+            }
+            last_tick_ms = now_mono;
+            continue;
+        }
+        let remaining_ms = (tick_ms - elapsed).max(1);
+        match host.next_event(remaining_ms)? {
+            ActorEvent::Tick { now_ms } => {
+                last_tick_ms = host.monotonic_ms();
+                actor.on_tick(host, now_ms);
+            }
             ActorEvent::P2p {
                 protocol,
                 peer_id,
@@ -31,7 +49,7 @@ where
 
 #[cfg(target_arch = "wasm32")]
 fn main() {
-    let mut host = host::WasmHost;
+    let mut host = host::WasmHost::new();
     if let Err(err) = run_event_loop(&mut host) {
         eprintln!("raft_actor error: {err}");
     }
@@ -918,5 +936,76 @@ mod tests {
                 "node {i} RaftTaskView must be pruned <= 128 (got {tv})"
             );
         }
+    }
+
+    #[test]
+    fn continuous_non_tick_events_do_not_starve_election_ticks() {
+        struct BurstHost {
+            sim: SimNode,
+            mono_ms: u64,
+            remaining_bursts: usize,
+        }
+
+        impl HostClient for BurstHost {
+            fn monotonic_ms(&self) -> u64 {
+                self.mono_ms
+            }
+
+            fn wall_clock_ms(&self) -> u64 {
+                1_000 + self.mono_ms
+            }
+
+            fn raw_call(&mut self, req: &Value) -> Result<Value, String> {
+                if req.get("op").and_then(Value::as_str) == Some("next_event") {
+                    if self.remaining_bursts == 0 {
+                        return Ok(json!({ "ok": true, "event": { "kind": "shutdown" } }));
+                    }
+                    self.remaining_bursts -= 1;
+                    // Advance monotonic clock by 10ms per CollectionChanged (< 50ms tick_ms),
+                    // so the host never emits ActorEvent::Tick.
+                    self.mono_ms += 10;
+                    return Ok(json!({
+                        "ok": true,
+                        "event": { "kind": "collection_changed", "collection": "RaftCommand" }
+                    }));
+                }
+                self.sim.raw_call(req)
+            }
+        }
+
+        let mut sim = SimNode::new("did:key:n1", "p1@127.0.0.1:4101");
+        let mut fields = Map::new();
+        fields.insert("group_id".into(), json!("starve"));
+        fields.insert("request_id".into(), json!("create"));
+        fields.insert("principal_did".into(), json!("did:key:op"));
+        fields.insert(
+            "command_json".into(),
+            json!(serde_json::to_string(&json!({
+                "op": "cluster_create",
+                "voters": ["did:key:n1", "did:key:n2", "did:key:n3"],
+                "peer_addrs": {
+                    "did:key:n1": "p1@127.0.0.1:4101",
+                    "did:key:n2": "p2@127.0.0.1:4102",
+                    "did:key:n3": "p3@127.0.0.1:4103",
+                }
+            }))
+            .unwrap()),
+        );
+        fields.insert("status".into(), json!("pending"));
+        fields.insert("result_json".into(), json!(""));
+        sim.insert_doc("RaftCommand", fields);
+
+        // 150 bursts * 10ms = 1500ms (>= 30 ticks at 50ms), well past max election timeout (20 ticks).
+        let mut host = BurstHost {
+            sim,
+            mono_ms: 0,
+            remaining_bursts: 150,
+        };
+        run_event_loop(&mut host).expect("event loop should exit cleanly on shutdown");
+
+        assert!(
+            host.sim.p2p_sends > 0,
+            "election ticks must fire and send PreVote/RequestVote even when CollectionChanged events arrive every 10ms without ActorEvent::Tick"
+        );
     }
 }

@@ -1,3 +1,5 @@
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -75,6 +77,16 @@ impl KvWriteOp {
 
 pub trait HostClient {
     fn raw_call(&mut self, req: &Value) -> Result<Value, String>;
+
+    fn monotonic_ms(&self) -> u64 {
+        0
+    }
+
+    fn wall_clock_ms(&self) -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(1, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX).max(1))
+    }
 
     fn node_info(&mut self) -> Result<NodeInfo, String> {
         let resp = self.raw_call(&json!({ "op": "node_info" }))?;
@@ -243,10 +255,25 @@ mod ffi {
 }
 
 #[cfg(target_arch = "wasm32")]
-pub struct WasmHost;
+pub struct WasmHost {
+    started: std::time::Instant,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl WasmHost {
+    pub fn new() -> Self {
+        Self {
+            started: std::time::Instant::now(),
+        }
+    }
+}
 
 #[cfg(target_arch = "wasm32")]
 impl HostClient for WasmHost {
+    fn monotonic_ms(&self) -> u64 {
+        u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
     fn raw_call(&mut self, req: &Value) -> Result<Value, String> {
         let bytes = serde_json::to_vec(req).map_err(|e| format!("encode host_call: {e}"))?;
         let len = unsafe { ffi::host_call(bytes.as_ptr() as i32, bytes.len() as i32) };
