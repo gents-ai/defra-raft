@@ -50,3 +50,11 @@ make maelstrom   # Runs Jepsen Maelstrom lin-kv (Knossos linearizable) and txn-r
 make actor-build # Compiles crates/raft-actor -> pack/plugins/raft_actor.afb (wasm32-wasip1, LTO-stripped)
 make pack-build  # Builds, verifies, checks, and tests the gents/raft pack archive
 ```
+
+Raft proof and Rust checks run independently of the Gents CLI build. Pack CI
+uses the revision in `.github/gents-cli-revision` and caches the CLI by
+revision and runner architecture. To qualify a new Gents branch, dispatch
+the workflow with `gents_ref`. After it passes, update the checked-in
+revision to the SHA printed by the resolve job. A run on `main` with the new
+pin seeds the cache for subsequent PRs. Release publication uses the
+checked-in revision and requires both proof and pack installation checks.
