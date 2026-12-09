@@ -15,7 +15,7 @@ gents config pack install raft --graphql http://127.0.0.1:9191/api/v0/graphql --
 Installing `gents/raft` on any P2P-enabled Gents nodes starts the `raft_actor` background WASM actor automatically under `PackActorSupervisor`:
 - **Crash-durable WAL/HardState KV**: atomic single-transaction `kv_batch` under `x/pack/gents/raft_actor/` on DefraDB's `RegolithStore` (`Immediate` durability).
 - **DID-verified P2P RPCs**: multiplexed over `/gents/pack-stream/1` and `/gents/pack-stream-bulk/1` (`protocol: "raft/rpc/1"`) via Gents's `PackStreamRouter` (`resolve_peer_identity`).
-- **Document views & intake**: projects `RaftPeer`, `RaftGroupStatus`, `RaftGroupConfig`, `RaftKvView`, `RaftLeaseView`, `RaftTaskView`, and `RaftCheckpoint`, and processes `RaftCommand` documents with `caller_did` stamped by Gents.
+- **Sibling `actor_calls` RPC & document views**: foreground `raft` tool writes invoke `raft_actor` synchronously over Gents's pack-scoped `actor_calls` seam (carrying host-verified `caller_did`, zero `RaftCommand` documents in DefraDB), while `raft_actor` projects `RaftPeer`, `RaftGroupStatus`, `RaftGroupConfig`, `RaftKvView`, `RaftLeaseView`, `RaftTaskView`, and `RaftCheckpoint` for read queries.
 
 ## Usage
 

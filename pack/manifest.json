@@ -20,6 +20,7 @@
       "language": "rust",
       "source": "plugins/raft",
       "instructions": "plugins/raft/TOOL.md",
+      "actor_calls": ["raft_actor"],
       "limits": {
         "memory_mib": 64,
         "wall_clock_secs": 60,
@@ -33,16 +34,11 @@
           "RaftKvView",
           "RaftLeaseView",
           "RaftTaskView",
-          "RaftCommand",
           "RaftCheckpoint"
         ],
         "ops": [
-          "query",
-          "insert"
-        ],
-        "stamped": {
-          "principal_did": "caller_did"
-        }
+          "query"
+        ]
       },
       "input_schema": {
         "type": "object",
@@ -72,9 +68,9 @@
         "watch_collections": [
           "RaftPeer",
           "RaftGroupStatus",
-          "RaftGroupConfig",
-          "RaftCommand"
+          "RaftGroupConfig"
         ],
+        "accept_calls": true,
         "tick_ms": 50
       },
       "limits": {
@@ -90,7 +86,6 @@
           "RaftKvView",
           "RaftLeaseView",
           "RaftTaskView",
-          "RaftCommand",
           "RaftCheckpoint"
         ],
         "ops": [

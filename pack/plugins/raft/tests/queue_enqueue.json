@@ -7,22 +7,23 @@
     }
   },
   "expect": {
-    "answer": "Submitted `task_enqueue` (`enq-1`) to Raft group `amygdala`.",
-    "next_call": {
-      "argv": ["command", "status", "enq-1", "amygdala"]
-    },
-    "writes": [
-      {
-        "op": "insert",
-        "collection": "RaftCommand",
-        "fields": {
-          "group_id": "amygdala",
-          "request_id": "enq-1",
-          "command_json": "{\"op\":\"task_enqueue\",\"payload\":\"hello\",\"queue\":\"jobs\",\"task_id\":\"job-1\"}",
-          "status": "pending",
-          "result_json": ""
+    "actor_calls": {
+      "requests": [
+        {
+          "id": "c1",
+          "actor": "raft_actor",
+          "payload": {
+            "group_id": "amygdala",
+            "request_id": "enq-1",
+            "command": {
+              "op": "task_enqueue",
+              "queue": "jobs",
+              "task_id": "job-1",
+              "payload": "hello"
+            }
+          }
         }
-      }
-    ]
+      ]
+    }
   }
 }

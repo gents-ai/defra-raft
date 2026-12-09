@@ -41,6 +41,11 @@ where
             ActorEvent::CollectionChanged { collection } => {
                 actor.on_collection_changed(host, &collection)
             }
+            ActorEvent::Call {
+                call_id,
+                caller_did,
+                payload_b64,
+            } => actor.on_call(host, &call_id, &caller_did, &payload_b64),
             ActorEvent::Shutdown => break,
         }
     }
@@ -77,6 +82,8 @@ mod tests {
         enforce_tombstones: bool,
         next_doc_id: u64,
         outbox: VecDeque<(String, String, Vec<u8>)>,
+        call_replies: BTreeMap<String, Result<Value, String>>,
+        next_call_seq: u64,
         kv_batches: usize,
         p2p_sends: usize,
         p2p_bytes: usize,
@@ -95,6 +102,8 @@ mod tests {
                 enforce_tombstones: false,
                 next_doc_id: 1,
                 outbox: VecDeque::new(),
+                call_replies: BTreeMap::new(),
+                next_call_seq: 1,
                 kv_batches: 0,
                 p2p_sends: 0,
                 p2p_bytes: 0,
@@ -262,6 +271,27 @@ mod tests {
                     }
                     Ok(json!({ "ok": true }))
                 }
+                "call_reply" => {
+                    let call_id = req["call_id"].as_str().unwrap().to_owned();
+                    let ok = req.get("ok").and_then(Value::as_bool).unwrap_or(true);
+                    if ok {
+                        let raw = req
+                            .get("payload_b64")
+                            .and_then(Value::as_str)
+                            .map(|b| B64.decode(b).unwrap())
+                            .unwrap_or_default();
+                        let val: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+                        self.call_replies.insert(call_id, Ok(val));
+                    } else {
+                        let err = req
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .unwrap_or("error")
+                            .to_owned();
+                        self.call_replies.insert(call_id, Err(err));
+                    }
+                    Ok(json!({ "ok": true }))
+                }
                 _ => Ok(json!({ "ok": true, "event": { "kind": "shutdown" } })),
             }
         }
@@ -299,6 +329,16 @@ mod tests {
             }
         }
 
+        fn encode_call_payload(group_id: &str, request_id: &str, cmd_body: Value) -> String {
+            let bytes = serde_json::to_vec(&json!({
+                "group_id": group_id,
+                "request_id": request_id,
+                "command": cmd_body,
+            }))
+            .expect("encode call payload");
+            B64.encode(bytes)
+        }
+
         fn submit_cmd(
             &mut self,
             node: usize,
@@ -307,16 +347,12 @@ mod tests {
             principal: &str,
             cmd_body: Value,
         ) -> String {
-            let mut cmd = Map::new();
-            cmd.insert("group_id".into(), json!(group_id));
-            cmd.insert("request_id".into(), json!(request_id));
-            cmd.insert("principal_did".into(), json!(principal));
-            cmd.insert("command_json".into(), json!(cmd_body.to_string()));
-            cmd.insert("status".into(), json!("pending"));
-            cmd.insert("result_json".into(), json!(""));
-            let id = self.hosts[node].insert_doc("RaftCommand", cmd);
-            self.actors[node].on_collection_changed(&mut self.hosts[node], "RaftCommand");
-            id
+            let seq = self.hosts[node].next_call_seq;
+            self.hosts[node].next_call_seq += 1;
+            let call_id = format!("call-{seq}");
+            let payload_b64 = Self::encode_call_payload(group_id, request_id, cmd_body);
+            self.actors[node].on_call(&mut self.hosts[node], &call_id, principal, &payload_b64);
+            call_id
         }
 
         fn create_group(&mut self, group_id: &str) {
@@ -390,14 +426,17 @@ mod tests {
             panic!("no leader elected for {group_id}");
         }
 
-        fn cmd_row(&self, node: usize, doc_id: &str) -> &Map<String, Value> {
+        fn call_reply(&self, node: usize, call_id: &str) -> &Result<Value, String> {
             self.hosts[node]
-                .docs
-                .get("RaftCommand")
-                .unwrap()
-                .iter()
-                .find(|r| r.get("_docID").and_then(Value::as_str) == Some(doc_id))
-                .unwrap()
+                .call_replies
+                .get(call_id)
+                .unwrap_or_else(|| panic!("missing call_reply for {call_id}"))
+        }
+
+        fn call_ok(&self, node: usize, call_id: &str) -> &Value {
+            self.call_reply(node, call_id)
+                .as_ref()
+                .unwrap_or_else(|e| panic!("call {call_id} failed unexpectedly: {e}"))
         }
     }
 
@@ -416,9 +455,10 @@ mod tests {
         );
         c.drive(20);
 
-        assert_eq!(
-            c.cmd_row(leader, &cmd_id).get("status").and_then(Value::as_str),
-            Some("committed")
+        assert_eq!(c.call_ok(leader, &cmd_id)["status"], "committed");
+        assert!(
+            !c.hosts[leader].docs.contains_key("RaftCommand"),
+            "sibling actor_calls must never write RaftCommand docs to DefraDB"
         );
         for i in 0..3 {
             let kv_rows = c.hosts[i].docs.get("RaftKvView").expect("RaftKvView projected");
@@ -467,12 +507,9 @@ mod tests {
         );
         c.drive(25);
 
-        assert_eq!(c.cmd_row(leader, &lock_id)["status"], "committed");
-        assert_eq!(c.cmd_row(leader, &enq_id)["status"], "committed");
-        let claim_res: Value = serde_json::from_str(
-            c.cmd_row(leader, &claim_id)["result_json"].as_str().unwrap(),
-        )
-        .unwrap();
+        assert_eq!(c.call_ok(leader, &lock_id)["status"], "committed");
+        assert_eq!(c.call_ok(leader, &enq_id)["status"], "committed");
+        let claim_res = c.call_ok(leader, &claim_id);
         let token = claim_res["output"]["fencing_token"].as_u64().expect("fencing_token");
 
         // Stale token ack must be rejected; valid token ack completes task across all 3 nodes.
@@ -492,10 +529,7 @@ mod tests {
         );
         c.drive(25);
 
-        let bad_res: Value = serde_json::from_str(
-            c.cmd_row(leader, &bad_ack)["result_json"].as_str().unwrap(),
-        )
-        .unwrap();
+        let bad_res = c.call_ok(leader, &bad_ack);
         assert_eq!(bad_res["output"]["outcome"], "stale_token");
         for i in 0..3 {
             let tasks = c.hosts[i].docs.get("RaftTaskView").expect("RaftTaskView");
@@ -503,7 +537,7 @@ mod tests {
                 t["task_id"] == "t-1" && t["status"] == "completed" && t["result"] == "done"
             }));
         }
-        assert_eq!(c.cmd_row(leader, &good_ack)["status"], "committed");
+        assert_eq!(c.call_ok(leader, &good_ack)["status"], "committed");
     }
 
     #[test]
@@ -534,7 +568,7 @@ mod tests {
             json!({ "op": "recovery_checkpoint" }),
         );
         c.drive(10);
-        assert_eq!(c.cmd_row(next_leader, &cp_id)["status"], "committed");
+        assert_eq!(c.call_ok(next_leader, &cp_id)["status"], "committed");
         let cps = c.hosts[next_leader]
             .docs
             .get("RaftCheckpoint")
@@ -588,7 +622,7 @@ mod tests {
             }),
         );
         c.drive(20);
-        assert_eq!(c.cmd_row(first_leader, &tune_id)["status"], "committed");
+        assert_eq!(c.call_ok(first_leader, &tune_id)["status"], "committed");
 
         // Isolate follower 2 while writing 25 KV entries so the leader compacts past its log.
         let lagging = (0..3).find(|&i| i != first_leader).unwrap();
@@ -603,7 +637,7 @@ mod tests {
                 json!({ "op": "kv_put", "key": format!("k{k}"), "value": format!("v{k}") }),
             );
             c.drive(12);
-            assert_eq!(c.cmd_row(leader, &id)["status"], "committed");
+            assert_eq!(c.call_ok(leader, &id)["status"], "committed");
         }
 
         // Crash and reboot the leader from its Regolith KV WAL (`kv_batch` persisted state)!
@@ -649,37 +683,37 @@ mod tests {
             h.reset_counters();
         }
 
-        // Queue 40 pending KV writes simultaneously before triggering CollectionChanged!
-        let mut doc_ids = Vec::new();
+        // Deliver 40 sibling actor_calls in one batch -> ONE kv_batch + ONE broadcast + ZERO RaftCommand docs!
+        let mut call_ids = Vec::new();
+        let mut batch = Vec::new();
         for k in 0..40u64 {
-            let mut f = Map::new();
-            f.insert("group_id".into(), json!("perf"));
-            f.insert("request_id".into(), json!(format!("batch-k{k}")));
-            f.insert("principal_did".into(), json!("did:key:op"));
-            f.insert("status".into(), json!("pending"));
-            f.insert(
-                "command_json".into(),
-                json!(json!({ "op": "kv_put", "key": format!("k{k}"), "value": format!("v{k}") }).to_string()),
+            let seq = c.hosts[leader].next_call_seq;
+            c.hosts[leader].next_call_seq += 1;
+            let call_id = format!("call-{seq}");
+            let payload_b64 = SimCluster::encode_call_payload(
+                "perf",
+                &format!("batch-k{k}"),
+                json!({ "op": "kv_put", "key": format!("k{k}"), "value": format!("v{k}") }),
             );
-            f.insert("result_json".into(), json!(""));
-            doc_ids.push(c.hosts[leader].insert_doc("RaftCommand", f));
+            call_ids.push(call_id.clone());
+            batch.push((call_id, "did:key:op".to_owned(), payload_b64));
         }
 
-        // Single CollectionChanged wakeup batches all 40 writes into ONE kv_batch + ONE broadcast!
-        c.actors[leader].on_collection_changed(&mut c.hosts[leader], "RaftCommand");
+        c.actors[leader].on_calls(&mut c.hosts[leader], batch);
         let kv_batches_after_propose = c.hosts[leader].kv_batches;
         let p2p_sends_after_propose = c.hosts[leader].p2p_sends;
         let p2p_bytes_after_propose = c.hosts[leader].p2p_bytes;
 
         c.drive(6);
 
-        for id in &doc_ids {
-            assert_eq!(c.cmd_row(leader, id)["status"], "committed");
+        for id in &call_ids {
+            assert_eq!(c.call_ok(leader, id)["status"], "committed");
         }
-        // All 3 nodes project all 40 KV entries identically!
+        // All 3 nodes project all 40 KV entries identically, with ZERO RaftCommand docs!
         for i in 0..3 {
             let rows = c.hosts[i].docs.get("RaftKvView").expect("RaftKvView");
             assert_eq!(rows.len(), 40, "node {i} must project all 40 KV rows");
+            assert!(!c.hosts[i].docs.contains_key("RaftCommand"));
         }
 
         // Verify batching: 1 WAL kv_batch & 2 P2P sends (1 per follower) for all 40 commands!
@@ -695,15 +729,14 @@ mod tests {
             p2p_bytes_after_propose < 14_000,
             "CBOR-encoded 40-command AppendEntries to 2 peers should stay compact (got {p2p_bytes_after_propose} B)"
         );
-        // Verify incremental views: ~80 mutates (40 command completions + 40 RaftKvView creates + status)
-        // instead of O(N^2) ~820+ full view reconciliations!
+        // Verify incremental views: ~40 RaftKvView creates + status, ZERO RaftCommand mutates!
         assert!(
-            c.hosts[leader].doc_mutates <= 95,
-            "incremental view projection should keep doc_mutates O(N) (got {})",
+            c.hosts[leader].doc_mutates <= 45,
+            "incremental view projection without RaftCommand should stay <= 45 doc_mutates (got {})",
             c.hosts[leader].doc_mutates
         );
 
-        // Now update 1 single key out of 40 and verify incremental update takes <= 2 doc_mutates and 0 RaftKvView queries!
+        // Now update 1 single key out of 40 and verify incremental update takes <= 2 doc_mutates!
         c.hosts[leader].reset_counters();
         let upd_id = c.submit_cmd(
             leader,
@@ -713,10 +746,10 @@ mod tests {
             json!({ "op": "kv_put", "key": "k7", "value": "updated-7" }),
         );
         c.drive(4);
-        assert_eq!(c.cmd_row(leader, &upd_id)["status"], "committed");
-        // 1 RaftCommand completion + 1 RaftKvView update + at most 1 status update = <= 4 mutates!
+        assert_eq!(c.call_ok(leader, &upd_id)["status"], "committed");
+        // 1 RaftKvView update + at most 1 status update = <= 2 mutates (ZERO RaftCommand docs)!
         assert!(
-            c.hosts[leader].doc_mutates <= 5,
+            c.hosts[leader].doc_mutates <= 2,
             "updating 1 key out of 40 must NOT rewrite the other 39 view rows (got {} doc_mutates)",
             c.hosts[leader].doc_mutates
         );
@@ -752,7 +785,7 @@ mod tests {
             }),
         );
         c.drive(10);
-        assert_eq!(c.cmd_row(leader, &tune_id)["status"], "committed");
+        assert_eq!(c.call_ok(leader, &tune_id)["status"], "committed");
 
         // Commit 10 KV entries (below compaction threshold 16).
         for k in 0..10u64 {
@@ -764,7 +797,7 @@ mod tests {
                 json!({ "op": "kv_put", "key": format!("k{k}"), "value": format!("v{k}") }),
             );
             c.drive(6);
-            assert_eq!(c.cmd_row(leader, &id)["status"], "committed");
+            assert_eq!(c.call_ok(leader, &id)["status"], "committed");
         }
 
         // Delete k3 and recreate k3 with the EXACT same value: must mint a fresh docID via updated_at_index!
@@ -776,7 +809,7 @@ mod tests {
             json!({ "op": "kv_delete", "key": "k3" }),
         );
         c.drive(6);
-        assert_eq!(c.cmd_row(leader, &del_id)["status"], "committed");
+        assert_eq!(c.call_ok(leader, &del_id)["status"], "committed");
 
         let rec_id = c.submit_cmd(
             leader,
@@ -786,7 +819,7 @@ mod tests {
             json!({ "op": "kv_put", "key": "k3", "value": "v3" }),
         );
         c.drive(6);
-        assert_eq!(c.cmd_row(leader, &rec_id)["status"], "committed");
+        assert_eq!(c.call_ok(leader, &rec_id)["status"], "committed");
 
         // Crash & isolate the old leader BEFORE compaction (preserving its DefraDB docs & WAL).
         c.isolated.insert(leader);
@@ -803,7 +836,7 @@ mod tests {
                 json!({ "op": "kv_put", "key": format!("k{k}"), "value": format!("v{k}") }),
             );
             c.drive(6);
-            assert_eq!(c.cmd_row(new_leader, &id)["status"], "committed");
+            assert_eq!(c.call_ok(new_leader, &id)["status"], "committed");
         }
 
         // Reboot crashed former leader with its existing DefraDB docs intact + WAL intact, then reconnect!
@@ -835,35 +868,33 @@ mod tests {
     }
 
     #[test]
-    fn actor_prunes_command_docs_checkpoints_and_coalesces_status_updates() {
+    fn actor_prunes_checkpoints_and_tasks_with_zero_command_docs() {
         let mut c = SimCluster::new(3);
         c.create_group("prune");
         let leader = c.wait_leader("prune");
         c.drive(4);
 
-        // Submit 300 KV puts in batches of 30 -> RaftCommand must stay pruned <= 256!
+        // Submit 300 KV puts in batches of 30 via sibling actor_calls -> 0 RaftCommand docs!
         for batch in 0..10u64 {
+            let mut calls = Vec::new();
             for k in 0..30u64 {
                 let n = batch * 30 + k;
-                let mut f = Map::new();
-                f.insert("group_id".into(), json!("prune"));
-                f.insert("request_id".into(), json!(format!("p-{n}")));
-                f.insert("principal_did".into(), json!("did:key:op"));
-                f.insert("status".into(), json!("pending"));
-                f.insert(
-                    "command_json".into(),
-                    json!(json!({ "op": "kv_put", "key": format!("k{}", n % 16), "value": format!("v-{n}") }).to_string()),
+                let seq = c.hosts[leader].next_call_seq;
+                c.hosts[leader].next_call_seq += 1;
+                let payload_b64 = SimCluster::encode_call_payload(
+                    "prune",
+                    &format!("p-{n}"),
+                    json!({ "op": "kv_put", "key": format!("k{}", n % 16), "value": format!("v-{n}") }),
                 );
-                f.insert("result_json".into(), json!(""));
-                c.hosts[leader].insert_doc("RaftCommand", f);
+                calls.push((format!("call-{seq}"), "did:key:op".to_owned(), payload_b64));
             }
-            c.actors[leader].on_collection_changed(&mut c.hosts[leader], "RaftCommand");
+            c.actors[leader].on_calls(&mut c.hosts[leader], calls);
             c.drive(6);
         }
-        let cmd_rows = c.hosts[leader].docs.get("RaftCommand").map_or(0, Vec::len);
-        assert!(
-            cmd_rows <= 256,
-            "completed RaftCommand rows must be pruned <= 256 (got {cmd_rows})"
+        assert_eq!(
+            c.hosts[leader].docs.get("RaftCommand").map_or(0, Vec::len),
+            0,
+            "sibling actor_calls must create zero RaftCommand docs"
         );
         // Active KV working set stays exactly 16 keys on every node!
         for i in 0..3 {
@@ -914,11 +945,9 @@ mod tests {
                 json!({ "op": "task_claim", "queue": "pq", "worker_did": "did:key:w", "ttl_ticks": 5000 }),
             );
             c.drive(4);
-            let res: Value = serde_json::from_str(
-                c.cmd_row(leader, &claim_id)["result_json"].as_str().unwrap(),
-            )
-            .unwrap();
-            let tok = res["output"]["fencing_token"].as_u64().unwrap();
+            let tok = c.call_ok(leader, &claim_id)["output"]["fencing_token"]
+                .as_u64()
+                .unwrap();
             let ack_id = c.submit_cmd(
                 leader,
                 "prune",
@@ -927,7 +956,7 @@ mod tests {
                 json!({ "op": "task_ack", "task_id": format!("pt-{t}"), "worker_did": "did:key:w", "fencing_token": tok, "result": "ok" }),
             );
             c.drive(4);
-            assert_eq!(c.cmd_row(leader, &ack_id)["status"], "committed");
+            assert_eq!(c.call_ok(leader, &ack_id)["status"], "committed");
         }
         for i in 0..3 {
             let tv = c.hosts[i].docs.get("RaftTaskView").map_or(0, Vec::len);
@@ -943,6 +972,7 @@ mod tests {
         struct BurstHost {
             sim: SimNode,
             mono_ms: u64,
+            sent_create: bool,
             remaining_bursts: usize,
         }
 
@@ -957,6 +987,31 @@ mod tests {
 
             fn raw_call(&mut self, req: &Value) -> Result<Value, String> {
                 if req.get("op").and_then(Value::as_str) == Some("next_event") {
+                    if !self.sent_create {
+                        self.sent_create = true;
+                        let payload_b64 = SimCluster::encode_call_payload(
+                            "starve",
+                            "create",
+                            json!({
+                                "op": "cluster_create",
+                                "voters": ["did:key:n1", "did:key:n2", "did:key:n3"],
+                                "peer_addrs": {
+                                    "did:key:n1": "p1@127.0.0.1:4101",
+                                    "did:key:n2": "p2@127.0.0.1:4102",
+                                    "did:key:n3": "p3@127.0.0.1:4103",
+                                }
+                            }),
+                        );
+                        return Ok(json!({
+                            "ok": true,
+                            "event": {
+                                "kind": "call",
+                                "call_id": "call-create",
+                                "caller_did": "did:key:op",
+                                "payload_b64": payload_b64
+                            }
+                        }));
+                    }
                     if self.remaining_bursts == 0 {
                         return Ok(json!({ "ok": true, "event": { "kind": "shutdown" } }));
                     }
@@ -966,46 +1021,27 @@ mod tests {
                     self.mono_ms += 10;
                     return Ok(json!({
                         "ok": true,
-                        "event": { "kind": "collection_changed", "collection": "RaftCommand" }
+                        "event": { "kind": "collection_changed", "collection": "RaftPeer" }
                     }));
                 }
                 self.sim.raw_call(req)
             }
         }
 
-        let mut sim = SimNode::new("did:key:n1", "p1@127.0.0.1:4101");
-        let mut fields = Map::new();
-        fields.insert("group_id".into(), json!("starve"));
-        fields.insert("request_id".into(), json!("create"));
-        fields.insert("principal_did".into(), json!("did:key:op"));
-        fields.insert(
-            "command_json".into(),
-            json!(serde_json::to_string(&json!({
-                "op": "cluster_create",
-                "voters": ["did:key:n1", "did:key:n2", "did:key:n3"],
-                "peer_addrs": {
-                    "did:key:n1": "p1@127.0.0.1:4101",
-                    "did:key:n2": "p2@127.0.0.1:4102",
-                    "did:key:n3": "p3@127.0.0.1:4103",
-                }
-            }))
-            .unwrap()),
-        );
-        fields.insert("status".into(), json!("pending"));
-        fields.insert("result_json".into(), json!(""));
-        sim.insert_doc("RaftCommand", fields);
+        let sim = SimNode::new("did:key:n1", "p1@127.0.0.1:4101");
 
         // 150 bursts * 10ms = 1500ms (>= 30 ticks at 50ms), well past max election timeout (20 ticks).
         let mut host = BurstHost {
             sim,
             mono_ms: 0,
+            sent_create: false,
             remaining_bursts: 150,
         };
         run_event_loop(&mut host).expect("event loop should exit cleanly on shutdown");
 
         assert!(
             host.sim.p2p_sends > 0,
-            "election ticks must fire and send PreVote/RequestVote even when CollectionChanged events arrive every 10ms without ActorEvent::Tick"
+            "election ticks must fire and send PreVote/RequestVote even when non-tick events arrive every 10ms without ActorEvent::Tick"
         );
     }
 }

@@ -29,6 +29,11 @@ pub enum ActorEvent {
     CollectionChanged {
         collection: String,
     },
+    Call {
+        call_id: String,
+        caller_did: String,
+        payload_b64: String,
+    },
     Shutdown,
 }
 
@@ -229,6 +234,28 @@ pub trait HostClient {
             "doc_id": doc_id,
             "fields": {},
         }))?;
+        ensure_ok(&resp)
+    }
+
+    fn call_reply(
+        &mut self,
+        call_id: &str,
+        ok: bool,
+        payload: Option<&[u8]>,
+        error: Option<&str>,
+    ) -> Result<(), String> {
+        let mut req = json!({
+            "op": "call_reply",
+            "call_id": call_id,
+            "ok": ok,
+        });
+        if let Some(bytes) = payload {
+            req["payload_b64"] = json!(B64.encode(bytes));
+        }
+        if let Some(err) = error {
+            req["error"] = json!(err);
+        }
+        let resp = self.raw_call(&req)?;
         ensure_ok(&resp)
     }
 }

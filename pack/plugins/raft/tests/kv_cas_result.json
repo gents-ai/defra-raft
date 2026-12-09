@@ -1,0 +1,36 @@
+{
+  "input": {
+    "argv": ["kv", "cas", "swarm-a", "release", "v1"],
+    "options": {
+      "request_id": "cas-1",
+      "expected_version": 0
+    },
+    "actor_results": {
+      "c1": {
+        "ok": true,
+        "payload": {
+          "status": "committed",
+          "group_id": "swarm-a",
+          "request_id": "cas-1",
+          "index": 7,
+          "output": {
+            "kind": "kv",
+            "outcome": "applied",
+            "version": 7
+          }
+        }
+      }
+    }
+  },
+  "expect": {
+    "status": "committed",
+    "group_id": "swarm-a",
+    "request_id": "cas-1",
+    "index": 7,
+    "output": {
+      "kind": "kv",
+      "outcome": "applied",
+      "version": 7
+    }
+  }
+}

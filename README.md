@@ -2,11 +2,11 @@
 
 Formally verified, **pure-WASM Multi-Raft consensus and coordination pack** for Gents & DefraDB — zero native daemons, zero sidecars, zero `tokio`.
 
-Install the `gents/defra_raft` pack on any P2P-enabled Gents nodes and Gents's `PackActorSupervisor` launches the **209 KB** `raft_actor.afb` (`wasm32-wasip1`, sealed manifold) in-process inside Wasmtime + `nuclei`:
+Install the `gents/raft` pack on any P2P-enabled Gents nodes and Gents's `PackActorSupervisor` launches `raft_actor.afb` (`wasm32-wasip1`, sealed manifold) in-process inside Wasmtime + `nuclei`:
 
 - **Crash-durable local WAL (`x/pack/gents/raft_actor/`)**: HardState, log entries, and snapshots commit atomically in a single `RegolithStore` `Immediate` transaction (`kv_batch`) before any network RPC leaves the node.
 - **DID-verified P2P RPC streams**: rides DefraDB's multiplexed `defra-pinc` protocols (`/gents/pack-stream/1` Control and `/gents/pack-stream-bulk/1` Bulk) via Gents's `PackStreamRouter` (`resolve_peer_identity`) with strict anti-spoofing verification (`verified_from_did == envelope.from_did == msg.sender_did()`).
-- **Native DefraDB views & DAG-anchored checkpoints**: projects `RaftPeer`, `RaftGroupStatus`, `RaftGroupConfig`, `RaftKvView`, `RaftLeaseView`, `RaftTaskView`, and `RaftCheckpoint`, and processes `caller_did`-stamped `RaftCommand` documents.
+- **Pack-scoped `actor_calls` RPC & native DefraDB views**: foreground `raft` writes route directly to `raft_actor` via Gents's sibling `actor_calls` seam (`accept_calls: true`, host-verified `caller_did`, zero `RaftCommand` churn in DefraDB), while `raft_actor` projects `RaftPeer`, `RaftGroupStatus`, `RaftGroupConfig`, `RaftKvView`, `RaftLeaseView`, `RaftTaskView`, and `RaftCheckpoint`.
 - **Model-first verification**: Lean 4 (`v4.18.0`, zero Mathlib, zero `sorry`), TLA+ (**6 specs, 27** non-vacuous Green/Red TLC configs incl. `ReadIndexSafety` & live Rust **TLA+ Trace Validation** via `RaftTrace.tla`), **31** Rust Lean conformance & structural rules (enforcing zero `tokio` and zero native runtime dependencies), **15** `etcd-io/raft` & Ongaro edge-case tests, **15,000-step** adversarial wire fuzzer + 5-node `CoordSM` chaos, **141-seed** WGL linearizability chaos suite, Jepsen Maelstrom (`lin-kv` Knossos + `txn-rw-register` Elle `--consistency-models strict-serializable`), and native Gents `eval_definitions` (`pack/cases/*.json`).
 
 ## Workspace Layout

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::BTreeMap;
 
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
@@ -15,13 +15,12 @@ use crate::store::{
     anchor_checkpoint, announce_self_peer, cbor_decode, cbor_encode, load_all_groups,
     load_known_peers, persist_entries_ops, persist_snapshot_ops, project_coord_state,
     project_dirty_views, project_group_config, project_group_status, prune_old_checkpoints,
-    prune_terminal_commands, put_hard_state_op, put_meta_op, update_command_doc, DirtyViews,
-    GroupMeta, GroupStatusSnapshot, LoadedGroup, ViewDocCache,
+    put_hard_state_op, put_meta_op, DirtyViews, GroupMeta, GroupStatusSnapshot, LoadedGroup,
+    ViewDocCache,
 };
 
 pub const RAFT_RPC_PROTOCOL: &str = "raft/rpc/1";
 const BULK_THRESHOLD_BYTES: usize = 48 * 1024;
-const MAX_RETAINED_COMMAND_DOCS: usize = 256;
 const MAX_RETAINED_CHECKPOINTS: usize = 8;
 const CHECKPOINT_EVERY_COMPACTIONS: u64 = 16;
 const STATUS_HEARTBEAT_MS: u64 = 1_000;
@@ -69,9 +68,14 @@ impl Rng64 {
     }
 }
 
-struct PendingCoordItem {
-    doc_id: String,
+#[derive(Debug, Clone)]
+struct PendingCallMeta {
+    call_id: String,
     request_id: Option<String>,
+}
+
+struct PendingCoordItem {
+    call: PendingCallMeta,
     principal_did: Option<String>,
     cmd: CoordCommand,
 }
@@ -87,9 +91,8 @@ struct GroupRuntime {
     last_status_header: Option<StatusHeader>,
     last_status_ms: u64,
     status_dirty: bool,
-    pending_cmd_docs: BTreeMap<(u64, u64), String>,
-    pending_conf_docs: BTreeMap<(u64, u64), String>,
-    in_flight_doc_ids: BTreeSet<String>,
+    pending_cmd_calls: BTreeMap<(u64, u64), PendingCallMeta>,
+    pending_conf_calls: BTreeMap<(u64, u64), PendingCallMeta>,
     view_cache: ViewDocCache,
     halted: bool,
 }
@@ -199,9 +202,8 @@ impl GroupRuntime {
             last_status_header: None,
             last_status_ms: 0,
             status_dirty: false,
-            pending_cmd_docs: BTreeMap::new(),
-            pending_conf_docs: BTreeMap::new(),
-            in_flight_doc_ids: BTreeSet::new(),
+            pending_cmd_calls: BTreeMap::new(),
+            pending_conf_calls: BTreeMap::new(),
             view_cache: ViewDocCache::default(),
             halted: false,
         }
@@ -212,7 +214,6 @@ pub struct MultiRaftActor {
     self_did: String,
     known_peers: BTreeMap<String, String>,
     groups: BTreeMap<String, GroupRuntime>,
-    terminal_cmd_docs: VecDeque<String>,
     rng: Rng64,
     last_now_ms: u64,
 }
@@ -253,18 +254,13 @@ impl MultiRaftActor {
             groups.insert(gid, rt);
         }
 
-        let retained_terminal = prune_terminal_commands(host, MAX_RETAINED_COMMAND_DOCS);
-
-        let mut actor = Self {
+        Ok(Self {
             self_did,
             known_peers,
             groups,
-            terminal_cmd_docs: VecDeque::from(retained_terminal),
             rng,
             last_now_ms: 1,
-        };
-        actor.scan_pending_commands(host);
-        Ok(actor)
+        })
     }
 
     pub fn min_tick_ms(&self) -> u64 {
@@ -295,20 +291,28 @@ impl MultiRaftActor {
                 }
             }
         }
-        self.scan_pending_commands(host);
     }
 
-    fn complete_command_doc<H>(&mut self, host: &mut H, doc_id: &str, status: &str, result: &Value)
+    fn reply_call_ok<H>(host: &mut H, call_id: &str, value: &Value)
     where
         H: HostClient,
     {
-        update_command_doc(host, doc_id, status, result);
-        self.terminal_cmd_docs.push_back(doc_id.to_owned());
-        while self.terminal_cmd_docs.len() > MAX_RETAINED_COMMAND_DOCS {
-            if let Some(old_id) = self.terminal_cmd_docs.pop_front() {
-                let _ = host.doc_delete("RaftCommand", &old_id);
+        match serde_json::to_vec(value) {
+            Ok(bytes) => {
+                let _ = host.call_reply(call_id, true, Some(&bytes), None);
+            }
+            Err(err) => {
+                let msg = format!("encode reply: {err}");
+                let _ = host.call_reply(call_id, false, None, Some(&msg));
             }
         }
+    }
+
+    fn reply_call_err<H>(host: &mut H, call_id: &str, error: &str)
+    where
+        H: HostClient,
+    {
+        let _ = host.call_reply(call_id, false, None, Some(error));
     }
 
     pub fn on_collection_changed<H>(&mut self, host: &mut H, collection: &str)
@@ -318,8 +322,85 @@ impl MultiRaftActor {
         if collection == "RaftPeer" {
             self.refresh_peers(host);
         }
-        if collection == "RaftCommand" {
-            self.scan_pending_commands(host);
+    }
+
+    pub fn on_call<H>(
+        &mut self,
+        host: &mut H,
+        call_id: &str,
+        caller_did: &str,
+        payload_b64: &str,
+    ) where
+        H: HostClient,
+    {
+        self.on_calls(
+            host,
+            vec![(
+                call_id.to_owned(),
+                caller_did.to_owned(),
+                payload_b64.to_owned(),
+            )],
+        );
+    }
+
+    pub fn on_calls<H>(&mut self, host: &mut H, calls: Vec<(String, String, String)>)
+    where
+        H: HostClient,
+    {
+        let mut batched_coords: BTreeMap<String, Vec<PendingCoordItem>> = BTreeMap::new();
+        for (call_id, caller_did, payload_b64) in calls {
+            let raw = match B64.decode(&payload_b64) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    Self::reply_call_err(host, &call_id, &format!("invalid payload_b64: {err}"));
+                    continue;
+                }
+            };
+            let envelope: Value = match serde_json::from_slice(&raw) {
+                Ok(v) => v,
+                Err(err) => {
+                    Self::reply_call_err(host, &call_id, &format!("invalid call JSON: {err}"));
+                    continue;
+                }
+            };
+            let group_id = envelope
+                .get("group_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            if group_id.is_empty() {
+                Self::reply_call_err(host, &call_id, "missing required non-empty `group_id`");
+                continue;
+            }
+            let request_id = envelope
+                .get("request_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let Some(command) = envelope.get("command").cloned() else {
+                Self::reply_call_err(host, &call_id, "missing required `command` object");
+                continue;
+            };
+            let meta = PendingCallMeta {
+                call_id,
+                request_id: request_id.clone(),
+            };
+            if let Some(cmd) =
+                self.parse_or_handle_admin_call(host, &meta, &group_id, &caller_did, command)
+            {
+                batched_coords
+                    .entry(group_id)
+                    .or_default()
+                    .push(PendingCoordItem {
+                        call: meta,
+                        principal_did: (!caller_did.is_empty()).then_some(caller_did),
+                        cmd,
+                    });
+            }
+        }
+        for (group_id, items) in batched_coords {
+            self.propose_coord_batch(host, &group_id, items);
         }
     }
 
@@ -390,97 +471,47 @@ impl MultiRaftActor {
         }
     }
 
-    fn scan_pending_commands<H>(&mut self, host: &mut H)
-    where
-        H: HostClient,
-    {
-        let Ok(rows) = host.doc_query(
-            "RaftCommand",
-            &["_docID", "group_id", "request_id", "principal_did", "command_json"],
-            Some(json!({ "status": { "_eq": "pending" } })),
-            Some(64),
-        ) else {
-            return;
-        };
-        let mut batched_coords: BTreeMap<String, Vec<PendingCoordItem>> = BTreeMap::new();
-        for row in rows {
-            let (Some(doc_id), Some(group_id), Some(cmd_json)) = (
-                row.get("_docID").and_then(Value::as_str),
-                row.get("group_id").and_then(Value::as_str),
-                row.get("command_json").and_then(Value::as_str),
-            ) else {
-                continue;
-            };
-            if self
-                .groups
-                .get(group_id)
-                .is_some_and(|g| g.in_flight_doc_ids.contains(doc_id))
-            {
-                continue;
-            }
-            let request_id = row
-                .get("request_id")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-            let principal = row
-                .get("principal_did")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            if let Some(cmd) =
-                self.parse_or_handle_admin_doc(host, doc_id, group_id, principal, cmd_json)
-            {
-                batched_coords
-                    .entry(group_id.to_owned())
-                    .or_default()
-                    .push(PendingCoordItem {
-                        doc_id: doc_id.to_owned(),
-                        request_id,
-                        principal_did: Some(principal.to_owned()),
-                        cmd,
-                    });
-            }
-        }
-        for (group_id, items) in batched_coords {
-            self.propose_coord_batch(host, &group_id, items);
-        }
-    }
-
-    fn parse_or_handle_admin_doc<H>(
+    fn parse_or_handle_admin_call<H>(
         &mut self,
         host: &mut H,
-        doc_id: &str,
+        meta: &PendingCallMeta,
         group_id: &str,
         principal: &str,
-        cmd_json: &str,
+        parsed: Value,
     ) -> Option<CoordCommand>
     where
         H: HostClient,
     {
-        let parsed: Value = match serde_json::from_str(cmd_json) {
-            Ok(v) => v,
-            Err(e) => {
-                self.complete_command_doc(host, doc_id, "error", &json!({ "error": format!("invalid command_json: {e}") }));
-                return None;
-            }
-        };
         match parsed.get("op").and_then(Value::as_str) {
             Some("cluster_create") => {
                 match self.handle_cluster_create(host, group_id, &parsed) {
-                    Ok(res) => self.complete_command_doc(host, doc_id, "committed", &res),
-                    Err(err) => self.complete_command_doc(host, doc_id, "error", &json!({ "error": err })),
+                    Ok(mut res) => {
+                        if let Some(obj) = res.as_object_mut() {
+                            obj.insert("status".into(), json!("committed"));
+                            obj.insert("request_id".into(), json!(meta.request_id));
+                        }
+                        Self::reply_call_ok(host, &meta.call_id, &res);
+                    }
+                    Err(err) => Self::reply_call_err(host, &meta.call_id, &err),
                 }
                 None
             }
             Some("recovery_checkpoint") => {
                 match self.anchor_group_checkpoint(host, group_id) {
-                    Ok(res) => self.complete_command_doc(host, doc_id, "committed", &res),
-                    Err(err) => self.complete_command_doc(host, doc_id, "error", &json!({ "error": err })),
+                    Ok(mut res) => {
+                        if let Some(obj) = res.as_object_mut() {
+                            obj.insert("status".into(), json!("committed"));
+                            obj.insert("group_id".into(), json!(group_id));
+                            obj.insert("request_id".into(), json!(meta.request_id));
+                        }
+                        Self::reply_call_ok(host, &meta.call_id, &res);
+                    }
+                    Err(err) => Self::reply_call_err(host, &meta.call_id, &err),
                 }
                 None
             }
             Some("conf_change") => {
-                self.handle_conf_change_doc(host, doc_id, group_id, &parsed);
+                self.handle_conf_change_call(host, meta.clone(), group_id, &parsed);
                 None
             }
             Some("transfer_leader") => {
@@ -496,33 +527,51 @@ impl MultiRaftActor {
                 match res {
                     Ok(actions) => {
                         self.execute_actions(host, group_id, actions);
-                        self.complete_command_doc(host, doc_id, "committed", &json!({ "transferred_to": target }));
+                        Self::reply_call_ok(
+                            host,
+                            &meta.call_id,
+                            &json!({
+                                "status": "committed",
+                                "group_id": group_id,
+                                "request_id": meta.request_id,
+                                "transferred_to": target,
+                            }),
+                        );
                     }
-                    Err(err) => self.complete_command_doc(host, doc_id, "error", &json!({ "error": err })),
+                    Err(err) => Self::reply_call_err(host, &meta.call_id, &err),
                 }
                 None
             }
             Some("group_tune") => {
                 let Some(g) = self.groups.get(group_id) else {
-                    self.complete_command_doc(host, doc_id, "error", &json!({ "error": format!("unknown raft group `{group_id}`") }));
+                    Self::reply_call_err(
+                        host,
+                        &meta.call_id,
+                        &format!("unknown raft group `{group_id}`"),
+                    );
                     return None;
                 };
                 let mut tuning = g.sm.state().tuning.clone();
-                if let Some(v) = parsed.get("tick_ms").and_then(Value::as_u64) { tuning.tick_ms = v; }
-                if let Some(v) = parsed.get("election_timeout_min_ticks").and_then(Value::as_u64) { tuning.election_timeout_min_ticks = v; }
-                if let Some(v) = parsed.get("election_timeout_max_ticks").and_then(Value::as_u64) { tuning.election_timeout_max_ticks = v; }
-                if let Some(v) = parsed.get("heartbeat_interval_ticks").and_then(Value::as_u64) { tuning.heartbeat_interval_ticks = v; }
-                if let Some(v) = parsed.get("snapshot_threshold_entries").and_then(Value::as_u64) { tuning.snapshot_threshold_entries = v; }
-                if let Some(v) = parsed.get("max_entries_per_append").and_then(Value::as_u64) { tuning.max_entries_per_append = v; }
-                if let Some(v) = parsed.get("max_append_bytes").and_then(Value::as_u64) { tuning.max_append_bytes = v; }
-                if let Some(v) = parsed.get("snapshot_chunk_bytes").and_then(Value::as_u64) { tuning.snapshot_chunk_bytes = v; }
+                let src = parsed.get("tuning").unwrap_or(&parsed);
+                if let Some(v) = src.get("tick_ms").and_then(Value::as_u64) { tuning.tick_ms = v; }
+                if let Some(v) = src.get("election_timeout_min_ticks").and_then(Value::as_u64) { tuning.election_timeout_min_ticks = v; }
+                if let Some(v) = src.get("election_timeout_max_ticks").and_then(Value::as_u64) { tuning.election_timeout_max_ticks = v; }
+                if let Some(v) = src.get("heartbeat_interval_ticks").and_then(Value::as_u64) { tuning.heartbeat_interval_ticks = v; }
+                if let Some(v) = src.get("snapshot_threshold_entries").and_then(Value::as_u64) { tuning.snapshot_threshold_entries = v; }
+                if let Some(v) = src.get("max_entries_per_append").and_then(Value::as_u64) { tuning.max_entries_per_append = v; }
+                if let Some(v) = src.get("max_append_bytes").and_then(Value::as_u64) { tuning.max_append_bytes = v; }
+                if let Some(v) = src.get("snapshot_chunk_bytes").and_then(Value::as_u64) { tuning.snapshot_chunk_bytes = v; }
                 Some(CoordCommand::GroupTune { tuning })
             }
             _ => {
                 let mut cmd: CoordCommand = match serde_json::from_value(parsed) {
                     Ok(c) => c,
                     Err(e) => {
-                        self.complete_command_doc(host, doc_id, "error", &json!({ "error": format!("invalid command_json: {e}") }));
+                        Self::reply_call_err(
+                            host,
+                            &meta.call_id,
+                            &format!("invalid command payload: {e}"),
+                        );
                         return None;
                     }
                 };
@@ -602,10 +651,10 @@ impl MultiRaftActor {
         Ok(json!({ "group_id": group_id, "voters": voters }))
     }
 
-    fn handle_conf_change_doc<H>(
+    fn handle_conf_change_call<H>(
         &mut self,
         host: &mut H,
-        doc_id: &str,
+        meta: PendingCallMeta,
         group_id: &str,
         parsed: &Value,
     ) where
@@ -618,7 +667,7 @@ impl MultiRaftActor {
         {
             Some(a) => a,
             None => {
-                self.complete_command_doc(host, doc_id, "error", &json!({ "error": "invalid conf_change action" }));
+                Self::reply_call_err(host, &meta.call_id, "invalid conf_change action");
                 return;
             }
         };
@@ -634,7 +683,11 @@ impl MultiRaftActor {
 
         let result = {
             let Some(g) = self.groups.get_mut(group_id) else {
-                self.complete_command_doc(host, doc_id, "error", &json!({ "error": format!("unknown raft group `{group_id}`") }));
+                Self::reply_call_err(
+                    host,
+                    &meta.call_id,
+                    &format!("unknown raft group `{group_id}`"),
+                );
                 return;
             };
             let term = g.raft.current_term();
@@ -649,8 +702,7 @@ impl MultiRaftActor {
                             let _ = host.kv_batch(vec![op]);
                         }
                     }
-                    g.pending_conf_docs.insert((term, idx), doc_id.to_owned());
-                    g.in_flight_doc_ids.insert(doc_id.to_owned());
+                    g.pending_conf_calls.insert((term, idx), meta.clone());
                     Ok(actions)
                 }
                 Err(err) => Err(err.to_string()),
@@ -658,7 +710,7 @@ impl MultiRaftActor {
         };
         match result {
             Ok(actions) => self.execute_actions(host, group_id, actions),
-            Err(err) => self.complete_command_doc(host, doc_id, "error", &json!({ "error": err })),
+            Err(err) => Self::reply_call_err(host, &meta.call_id, &err),
         }
     }
 
@@ -679,25 +731,25 @@ impl MultiRaftActor {
             let Some(g) = self.groups.get_mut(group_id) else {
                 let err = format!("unknown raft group `{group_id}`");
                 for item in items {
-                    self.complete_command_doc(host, &item.doc_id, "error", &json!({ "error": err }));
+                    Self::reply_call_err(host, &item.call.call_id, &err);
                 }
                 return;
             };
-            let mut valid_docs = Vec::with_capacity(items.len());
+            let mut valid_calls = Vec::with_capacity(items.len());
             let mut batch_bytes = Vec::with_capacity(items.len());
             for item in items {
                 let envelope = ReplicatedCommand {
-                    request_id: item.request_id,
+                    request_id: item.call.request_id.clone(),
                     leader_tick: g.stamp_leader_tick(&item.cmd, now_ms),
                     principal_did: item.principal_did,
                     cmd: item.cmd,
                 };
                 match cbor_encode(&envelope) {
                     Ok(bytes) => {
-                        valid_docs.push(item.doc_id);
+                        valid_calls.push(item.call);
                         batch_bytes.push(bytes);
                     }
-                    Err(err) => encode_errors.push((item.doc_id, err)),
+                    Err(err) => encode_errors.push((item.call.call_id, err)),
                 }
             }
             if batch_bytes.is_empty() {
@@ -706,25 +758,24 @@ impl MultiRaftActor {
                 let term = g.raft.current_term();
                 match g.raft.propose_commands_batch(batch_bytes) {
                     Ok((indices, actions)) => {
-                        for (doc_id, idx) in valid_docs.into_iter().zip(indices) {
-                            g.pending_cmd_docs.insert((term, idx), doc_id.clone());
-                            g.in_flight_doc_ids.insert(doc_id);
+                        for (meta, idx) in valid_calls.into_iter().zip(indices) {
+                            g.pending_cmd_calls.insert((term, idx), meta);
                         }
                         Ok(actions)
                     }
-                    Err(err) => Err((valid_docs, err.to_string())),
+                    Err(err) => Err((valid_calls, err.to_string())),
                 }
             }
         };
-        for (doc_id, err) in encode_errors {
-            self.complete_command_doc(host, &doc_id, "error", &json!({ "error": err }));
+        for (call_id, err) in encode_errors {
+            Self::reply_call_err(host, &call_id, &err);
         }
         match result {
             Ok(actions) if !actions.is_empty() => self.execute_actions(host, group_id, actions),
             Ok(_) => {}
-            Err((docs, err)) => {
-                for doc_id in docs {
-                    self.complete_command_doc(host, &doc_id, "error", &json!({ "error": err }));
+            Err((calls, err)) => {
+                for meta in calls {
+                    Self::reply_call_err(host, &meta.call_id, &err);
                 }
             }
         }
@@ -799,31 +850,29 @@ impl MultiRaftActor {
                     } => {
                         if let Some(from_idx) = truncate_from {
                             let disp_p: Vec<_> = g
-                                .pending_cmd_docs
+                                .pending_cmd_calls
                                 .keys()
                                 .copied()
                                 .filter(|&(_, idx)| idx >= from_idx)
                                 .collect();
                             for key @ (term, index) in disp_p {
-                                if let Some(doc_id) = g.pending_cmd_docs.remove(&key) {
-                                    g.in_flight_doc_ids.remove(&doc_id);
+                                if let Some(meta) = g.pending_cmd_calls.remove(&key) {
                                     displaced_errors.push((
-                                        doc_id,
+                                        meta.call_id,
                                         ProposeError::OutcomeUnknown { index, term }.to_string(),
                                     ));
                                 }
                             }
                             let disp_c: Vec<_> = g
-                                .pending_conf_docs
+                                .pending_conf_calls
                                 .keys()
                                 .copied()
                                 .filter(|&(_, idx)| idx >= from_idx)
                                 .collect();
                             for key in disp_c {
-                                if let Some(doc_id) = g.pending_conf_docs.remove(&key) {
-                                    g.in_flight_doc_ids.remove(&doc_id);
+                                if let Some(meta) = g.pending_conf_calls.remove(&key) {
                                     displaced_errors.push((
-                                        doc_id,
+                                        meta.call_id,
                                         "uncommitted conf change truncated by new leader".into(),
                                     ));
                                 }
@@ -887,8 +936,8 @@ impl MultiRaftActor {
             }
         }
 
-        for (doc_id, err) in displaced_errors {
-            self.complete_command_doc(host, &doc_id, "error", &json!({ "error": err }));
+        for (call_id, err) in displaced_errors {
+            Self::reply_call_err(host, &call_id, &err);
         }
 
         if let Some((coord, snap_conf)) = restored_snap {
@@ -937,7 +986,7 @@ impl MultiRaftActor {
         let mut dirty_views = DirtyViews::default();
         let mut should_compact = false;
         if let Some(target) = commit_target {
-            let mut completed_docs: Vec<(String, Value)> = Vec::new();
+            let mut completed_calls: Vec<(String, Value)> = Vec::new();
             let mut meta_to_save: Option<GroupMeta> = None;
 
             if let Some(g) = self.groups.get_mut(group_id) {
@@ -969,9 +1018,16 @@ impl MultiRaftActor {
                                 meta_to_save = Some(g.meta.clone());
                             }
                             g.sm.advance_applied(entry.index);
-                            if let Some(doc_id) = g.pending_conf_docs.remove(&(entry.term, entry.index)) {
-                                g.in_flight_doc_ids.remove(&doc_id);
-                                completed_docs.push((doc_id, json!({ "index": entry.index })));
+                            if let Some(meta) = g.pending_conf_calls.remove(&(entry.term, entry.index)) {
+                                completed_calls.push((
+                                    meta.call_id,
+                                    json!({
+                                        "status": "committed",
+                                        "group_id": group_id,
+                                        "request_id": meta.request_id,
+                                        "index": entry.index,
+                                    }),
+                                ));
                             }
                             applied_any = true;
                             status_dirty = true;
@@ -987,11 +1043,16 @@ impl MultiRaftActor {
                             let pruned = g.sm.drain_pruned_views();
                             dirty_views.task_ids.extend(pruned.task_ids);
                             dirty_views.lease_names.extend(pruned.lease_names);
-                            if let Some(doc_id) = g.pending_cmd_docs.remove(&(entry.term, entry.index)) {
-                                g.in_flight_doc_ids.remove(&doc_id);
-                                completed_docs.push((
-                                    doc_id,
-                                    json!({ "index": result_idx, "output": out }),
+                            if let Some(meta) = g.pending_cmd_calls.remove(&(entry.term, entry.index)) {
+                                completed_calls.push((
+                                    meta.call_id,
+                                    json!({
+                                        "status": "committed",
+                                        "group_id": group_id,
+                                        "request_id": meta.request_id,
+                                        "index": result_idx,
+                                        "output": out,
+                                    }),
                                 ));
                             }
                             applied_any = true;
@@ -1019,22 +1080,21 @@ impl MultiRaftActor {
                     project_dirty_views(host, group_id, g.sm.state(), &dirty_views, &mut g.view_cache);
                 }
             }
-            for (doc_id, val) in completed_docs {
-                self.complete_command_doc(host, &doc_id, "committed", &val);
+            for (call_id, val) in completed_calls {
+                Self::reply_call_ok(host, &call_id, &val);
             }
             if should_compact {
                 self.compact_group(host, group_id, 16);
             }
         }
 
-        // Fail pending command docs if this node stepped down from Leader.
+        // Fail pending sibling calls if this node stepped down from Leader.
         let mut stepdown_errors = Vec::new();
         if let Some(g) = self.groups.get_mut(group_id) {
             if g.raft.role() != Role::Leader {
-                for ((term, index), doc_id) in std::mem::take(&mut g.pending_cmd_docs) {
-                    g.in_flight_doc_ids.remove(&doc_id);
+                for ((term, index), meta) in std::mem::take(&mut g.pending_cmd_calls) {
                     stepdown_errors.push((
-                        doc_id,
+                        meta.call_id,
                         ProposeError::OutcomeUnknown { index, term }.to_string(),
                     ));
                 }
@@ -1042,14 +1102,13 @@ impl MultiRaftActor {
                     leader: g.raft.leader_did().map(str::to_owned),
                 }
                 .to_string();
-                for (_, doc_id) in std::mem::take(&mut g.pending_conf_docs) {
-                    g.in_flight_doc_ids.remove(&doc_id);
-                    stepdown_errors.push((doc_id, not_leader.clone()));
+                for (_, meta) in std::mem::take(&mut g.pending_conf_calls) {
+                    stepdown_errors.push((meta.call_id, not_leader.clone()));
                 }
             }
         }
-        for (doc_id, err) in stepdown_errors {
-            self.complete_command_doc(host, &doc_id, "error", &json!({ "error": err }));
+        for (call_id, err) in stepdown_errors {
+            Self::reply_call_err(host, &call_id, &err);
         }
 
         if status_dirty {
@@ -1116,13 +1175,11 @@ impl MultiRaftActor {
         H: HostClient,
     {
         g.halted = true;
-        for (_, doc_id) in std::mem::take(&mut g.pending_cmd_docs) {
-            g.in_flight_doc_ids.remove(&doc_id);
-            update_command_doc(host, &doc_id, "error", &json!({ "error": reason }));
+        for (_, meta) in std::mem::take(&mut g.pending_cmd_calls) {
+            Self::reply_call_err(host, &meta.call_id, reason);
         }
-        for (_, doc_id) in std::mem::take(&mut g.pending_conf_docs) {
-            g.in_flight_doc_ids.remove(&doc_id);
-            update_command_doc(host, &doc_id, "error", &json!({ "error": reason }));
+        for (_, meta) in std::mem::take(&mut g.pending_conf_calls) {
+            Self::reply_call_err(host, &meta.call_id, reason);
         }
     }
 }

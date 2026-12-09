@@ -1,9 +1,13 @@
-//! Pure document-driven Afterburner (`.afb`) WASM plugin for `gents/raft`.
+//! Foreground Afterburner (`.afb`) WASM plugin for `gents/raft`.
 //! Uses the `{argv, options}` command-tool contract so Gents's `script` JS API
 //! automatically exposes chained calls:
 //!   await tools.raft.kv.cas("swarm-a", "release", "v2", {request_id, expected_version: 1})
 //!   await tools.raft.lock.acquire("swarm-a", "deploy", {request_id, holder_did, ttl_ticks: 30000})
 //!   await tools.raft.cluster.tune("swarm-a", {request_id, tick_ms: 25, heartbeat_interval_ticks: 2})
+//!
+//! Writes route directly to the sibling `raft_actor` background WASM actor via
+//! pack-scoped `actor_calls` RPC (zero `RaftCommand` documents in DefraDB);
+//! reads query the projected DefraDB view collections directly via `data_calls`.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{self, Read};
@@ -55,9 +59,13 @@ fn canonical_action(argv: &[String]) -> (&'static str, &[String]) {
         ("cluster", "create") | ("create", "cluster") => ("cluster_create", rest),
         ("cluster", "config") | ("config", "cluster") => ("cluster_config", rest),
         ("cluster", "tune") | ("tune", "cluster") => ("group_tune", rest),
+        ("cluster", "add-voter") | ("cluster", "add_voter") => ("conf_add_voter", rest),
+        ("cluster", "add-learner") | ("cluster", "add_learner") => ("conf_add_learner", rest),
+        ("cluster", "promote") | ("cluster", "promote-learner") | ("cluster", "promote_learner") => ("conf_promote_learner", rest),
+        ("cluster", "remove-member") | ("cluster", "remove_member") => ("conf_remove_member", rest),
+        ("cluster", "transfer-leader") | ("cluster", "transfer_leader") => ("transfer_leader", rest),
         ("cluster", "status") | ("cluster", "inspect") | ("inspect", "cluster") => ("cluster_status", rest),
         ("status", _) => ("cluster_status", argv.get(1..).unwrap_or(&[])),
-        ("command", "status") | ("inspect", "command") => ("command_status", rest),
         ("kv", "get") | ("get", "kv") => ("kv_get", rest),
         ("kv", "put") | ("put", "kv") => ("kv_put", rest),
         ("kv", "cas") | ("cas", "kv") => ("kv_cas", rest),
@@ -194,7 +202,7 @@ fn handle(input: &Value) -> Result<Value, Value> {
 
     let out = match action {
         "help" => json!({
-            "answer": "etcdctl-style Raft commands (`{argv, options}`): cluster peers|create|status|config|tune, recovery inspect|checkpoint|reconcile, kv get|put|cas|del, lock status|acquire|renew|release, queue enqueue|claim|heartbeat|ack|nack|fail|inspect|list, barrier arrive, vote propose|cast, command status. Actor DID options default to caller_did when omitted.",
+            "answer": "etcdctl-style Raft commands (`{argv, options}`): cluster peers|create|status|config|tune|add-voter|add-learner|promote|remove-member|transfer-leader, recovery inspect|checkpoint|reconcile, kv get|put|cas|del, lock status|acquire|renew|release, queue enqueue|claim|heartbeat|ack|nack|fail|inspect|list, barrier arrive, vote propose|cast. Writes execute synchronously via sibling `raft_actor` RPC; actor DID options default to caller_did when omitted.",
             "next_call": { "argv": ["cluster", "peers"] }
         }),
         "cluster_peers" => query_view(
@@ -241,32 +249,6 @@ fn handle(input: &Value) -> Result<Value, Value> {
                 16,
                 CONFIG_FIELDS,
                 |rows| json!({ "config": rows.last().cloned().unwrap_or(Value::Null) }),
-            )
-        }
-        "command_status" => {
-            let request_id = pos(0, "request_id");
-            require_nonempty(&request_id, "request_id")?;
-            let gid = pos(1, "group_id");
-            let filter = if gid.is_empty() {
-                json!({ "request_id": { "_eq": request_id } })
-            } else {
-                json!({ "request_id": { "_eq": request_id }, "group_id": { "_eq": gid } })
-            };
-            query_view(
-                input,
-                "RaftCommand",
-                filter,
-                16,
-                &["group_id", "request_id", "principal_did", "status", "result_json"],
-                |rows| {
-                    let best = rows
-                        .iter()
-                        .find(|r| json_str(r, "status") != "pending")
-                        .or_else(|| rows.first())
-                        .cloned()
-                        .unwrap_or(Value::Null);
-                    json!({ "command": best })
-                },
             )
         }
         "kv_get" => {
@@ -359,7 +341,7 @@ fn handle(input: &Value) -> Result<Value, Value> {
         }
         write_op => {
             let cmd = build_write_command(write_op, &argv, args, &opts)?;
-            submit_command(&group_id, &opts, cmd)?
+            submit_command(input, &group_id, &opts, cmd)?
         }
     };
     Ok(out)
@@ -373,7 +355,41 @@ fn build_write_command(
 ) -> Result<Value, Value> {
     let pos = |idx, field| pos_or_opt(args, idx, opts, field);
     let body = match action {
-        "cluster_create" => json!({ "op": "cluster_create", "voters": opts.get("voters").cloned().unwrap_or(Value::Null) }),
+        "cluster_create" => {
+            let mut body = Map::from_iter([
+                ("op".into(), Value::String("cluster_create".into())),
+                ("voters".into(), opts.get("voters").cloned().unwrap_or(Value::Null)),
+            ]);
+            if let Some(peer_addrs) = opts.get("peer_addrs").filter(|v| v.is_object()) {
+                body.insert("peer_addrs".into(), peer_addrs.clone());
+            }
+            Value::Object(body)
+        }
+        "conf_add_voter" | "conf_add_learner" | "conf_promote_learner" | "conf_remove_member" => {
+            let target_did = pos(1, "target_did");
+            require_nonempty(&target_did, "target_did")?;
+            let cc_action = match action {
+                "conf_add_voter" => "add_voter",
+                "conf_add_learner" => "add_learner",
+                "conf_promote_learner" => "promote_learner",
+                _ => "remove_member",
+            };
+            let mut body = Map::from_iter([
+                ("op".into(), Value::String("conf_change".into())),
+                ("action".into(), Value::String(cc_action.into())),
+                ("target_did".into(), Value::String(target_did)),
+            ]);
+            let target_addr = pos(2, "target_addr");
+            if !target_addr.is_empty() {
+                body.insert("target_addr".into(), Value::String(target_addr));
+            }
+            Value::Object(body)
+        }
+        "transfer_leader" => {
+            let target_did = pos(1, "target_did");
+            require_nonempty(&target_did, "target_did")?;
+            json!({ "op": "transfer_leader", "target_did": target_did })
+        }
         "group_tune" => {
             let mut body = Map::from_iter([("op".into(), Value::String("group_tune".into()))]);
             for &field in &CONFIG_FIELDS[1..] {
@@ -457,28 +473,47 @@ fn build_write_command(
     Ok(body)
 }
 
-fn submit_command(group_id: &str, opts: &Map<String, Value>, cmd: Value) -> Result<Value, Value> {
+fn submit_command(
+    input: &Value,
+    group_id: &str,
+    opts: &Map<String, Value>,
+    cmd: Value,
+) -> Result<Value, Value> {
     require_nonempty(group_id, "group_id")?;
     let request_id = opts
         .get("request_id")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| err_help("missing required unique `options.request_id` for Raft command submission"))?;
-    let op = cmd.get("op").and_then(Value::as_str).unwrap_or("command");
+    if let Some(raw) = input
+        .get("actor_results")
+        .and_then(Value::as_object)
+        .and_then(|map| map.get("c1"))
+    {
+        if raw.get("ok").and_then(Value::as_bool) == Some(true) {
+            return Ok(raw
+                .get("payload")
+                .cloned()
+                .unwrap_or_else(|| json!({ "status": "committed", "group_id": group_id, "request_id": request_id })));
+        }
+        let msg = raw
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("raft_actor call failed");
+        return Ok(json!({ "error": msg }));
+    }
     Ok(json!({
-        "answer": format!("Submitted `{op}` (`{request_id}`) to Raft group `{group_id}`."),
-        "next_call": { "argv": ["command", "status", request_id, group_id] },
-        "writes": [{
-            "op": "insert",
-            "collection": "RaftCommand",
-            "fields": {
-                "group_id": group_id,
-                "request_id": request_id,
-                "command_json": cmd.to_string(),
-                "status": "pending",
-                "result_json": ""
-            }
-        }]
+        "actor_calls": {
+            "requests": [{
+                "id": "c1",
+                "actor": "raft_actor",
+                "payload": {
+                    "group_id": group_id,
+                    "request_id": request_id,
+                    "command": cmd
+                }
+            }]
+        }
     }))
 }
 

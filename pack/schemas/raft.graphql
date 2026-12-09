@@ -60,15 +60,6 @@ type RaftTaskView {
   updated_at_index: Int
 }
 
-type RaftCommand {
-  group_id: String @index
-  request_id: String
-  principal_did: String
-  command_json: String
-  status: String @index
-  result_json: String
-}
-
 type RaftCheckpoint {
   group_id: String @index
   checkpoint_id: String @index

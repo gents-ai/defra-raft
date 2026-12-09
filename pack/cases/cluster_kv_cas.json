@@ -38,13 +38,6 @@
           "collection": "RaftKvView",
           "filter": { "group_id": { "_eq": "eval-kv" }, "key": { "_eq": "release" } },
           "fields": ["group_id", "key", "value", "version"]
-        },
-        {
-          "kind": "documents",
-          "name": "commands",
-          "collection": "RaftCommand",
-          "filter": { "group_id": { "_eq": "eval-kv" }, "status": { "_eq": "committed" } },
-          "fields": ["group_id", "request_id", "status"]
         }
       ],
       "checks": [
@@ -59,12 +52,6 @@
           },
           "tier": "acceptance",
           "weight": 2
-        },
-        {
-          "check": "captured_rows_count",
-          "params": { "name": "commands", "min": 3 },
-          "tier": "acceptance",
-          "weight": 1
         }
       ]
     }
