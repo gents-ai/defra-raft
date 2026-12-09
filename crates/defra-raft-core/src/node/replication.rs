@@ -31,7 +31,7 @@ impl RaftNode {
         }
 
         let ctx = self.next_read_ctx;
-        self.next_read_ctx += 1;
+        self.next_read_ctx = self.next_read_ctx.saturating_add(1);
         let voters_snapshot: BTreeSet<String> = self.conf.voters.iter().cloned().collect();
         let mut acks = BTreeSet::new();
         if voters_snapshot.contains(&self.cfg.self_did) {

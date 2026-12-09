@@ -20,7 +20,7 @@ pub fn next_token(commit_index: u64, max_token: u64) -> u64 {
     if commit_index > max_token {
         commit_index
     } else {
-        max_token + 1
+        max_token.saturating_add(1)
     }
 }
 
@@ -182,7 +182,7 @@ pub fn apply_task_claim(
     t.holder_did = Some(worker_did.to_owned());
     t.fencing_token = token;
     t.lease_expires_at_tick = now_tick.saturating_add(ttl_ticks);
-    t.attempts += 1;
+    t.attempts = t.attempts.saturating_add(1);
     (TaskOutcome::Claimed, Some(t.task_id.clone()), token)
 }
 

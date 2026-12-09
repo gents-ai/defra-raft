@@ -549,14 +549,14 @@ impl RaftNode {
                     st.idle_ticks < snap_idle_limit
                 });
                 if self.lead_transferee.is_some() {
-                    self.lead_transferee_elapsed += 1;
+                    self.lead_transferee_elapsed = self.lead_transferee_elapsed.saturating_add(1);
                     if self.lead_transferee_elapsed >= self.cfg.election_timeout_ticks {
                         self.lead_transferee = None;
                         self.lead_transferee_elapsed = 0;
                     }
                 }
                 // CheckQuorum (Ongaro §6.2)
-                self.check_quorum_elapsed += 1;
+                self.check_quorum_elapsed = self.check_quorum_elapsed.saturating_add(1);
                 if self.check_quorum_elapsed >= self.cfg.election_timeout_ticks {
                     self.check_quorum_elapsed = 0;
                     if self.conf.member_kind(&self.cfg.self_did) == MemberKind::Voter {
@@ -569,7 +569,7 @@ impl RaftNode {
                         return actions;
                     }
                 }
-                self.heartbeat_elapsed += 1;
+                self.heartbeat_elapsed = self.heartbeat_elapsed.saturating_add(1);
                 if self.heartbeat_elapsed >= self.cfg.heartbeat_interval_ticks {
                     self.heartbeat_elapsed = 0;
                     self.broadcast_append_entries(self.max_read_ctx(), true, &mut actions);
@@ -579,7 +579,7 @@ impl RaftNode {
                 if self.conf.member_kind(&self.cfg.self_did) != MemberKind::Voter {
                     return actions;
                 }
-                self.election_elapsed += 1;
+                self.election_elapsed = self.election_elapsed.saturating_add(1);
                 if self.election_elapsed >= self.cfg.election_timeout_ticks {
                     self.election_elapsed = 0;
                     self.leader_fresh = false;

@@ -956,4 +956,33 @@ mod tests {
         }
         assert_eq!(sm.state().votes.len(), 1 + MAX_DECIDED_VOTES);
     }
+
+    #[test]
+    fn next_token_and_task_attempts_saturate_without_panic_at_u64_max() {
+        assert_eq!(next_token(0, u64::MAX), u64::MAX);
+        assert_eq!(next_token(u64::MAX, u64::MAX), u64::MAX);
+        assert_eq!(next_token(5, 3), 5);
+        assert_eq!(next_token(3, 5), 6);
+
+        let mut state = CoordState {
+            max_fencing_token: u64::MAX,
+            tasks: vec![TaskEntry {
+                task_id: "t-max".into(),
+                queue: "q".into(),
+                payload: String::new(),
+                status: TaskStatus::Pending,
+                holder_did: None,
+                fencing_token: 0,
+                lease_expires_at_tick: 0,
+                attempts: u64::MAX,
+                result: String::new(),
+            }],
+            ..CoordState::default()
+        };
+        let (outcome, tid, token) = apply_task_claim(&mut state, 0, "q", "did:key:w", 10, 1);
+        assert_eq!(outcome, TaskOutcome::Claimed);
+        assert_eq!(tid.as_deref(), Some("t-max"));
+        assert_eq!(token, u64::MAX);
+        assert_eq!(state.tasks[0].attempts, u64::MAX);
+    }
 }
