@@ -1,5 +1,5 @@
 import Lean
-import DefraRaft.Conformance.Family
+import Proofs.Conformance.Family
 import DefraRaft.Core.Decisions
 import DefraRaft.Core.Raft
 import DefraRaft.StateMachine.Coordination
@@ -10,10 +10,10 @@ namespace DefraRaft.Conformance.Contracts
 open Lean
 
 def contractJsonBegin : String :=
-  "---BEGIN DEFRA RAFT LEAN CONTRACT JSON---"
+  "---BEGIN GENTS LEAN CONTRACT JSON---"
 
 def contractJsonEnd : String :=
-  "---END DEFRA RAFT LEAN CONTRACT JSON---"
+  "---END GENTS LEAN CONTRACT JSON---"
 
 def snapshotJson : String :=
   let functions : List (String × Json) := conformance_function_entries%

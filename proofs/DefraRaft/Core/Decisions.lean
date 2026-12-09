@@ -1,5 +1,5 @@
 import Lean
-import DefraRaft.Conformance.Family
+import Proofs.Conformance.Family
 
 /-! Pure Raft finite-domain decision owners.
 Every `@[conformance_function]` here is both exhaustively replayed against

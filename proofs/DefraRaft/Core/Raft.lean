@@ -1,6 +1,6 @@
 import Lean
 import DefraRaft.Core.Decisions
-import DefraRaft.Conformance.Family
+import Proofs.Conformance.Family
 
 /-! Pure Raft quorum arithmetic, log matching, suffix truncation, commit index
 advancement, and single-server DID membership configuration transitions, with

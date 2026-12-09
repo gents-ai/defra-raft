@@ -1,5 +1,5 @@
 import Lean
-import DefraRaft.Conformance.Family
+import Proofs.Conformance.Family
 import DefraRaft.StateMachine.Coordination
 
 /-! Formal model of DAG-anchored Raft checkpoints and fence-safe quorum-loss

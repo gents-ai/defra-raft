@@ -1,7 +1,7 @@
 //! Pure, Lean-verified DAG checkpoint lineage analysis and fence-safe
 //! quorum-loss fork reconciliation.
 //!
-//! Lean owner: `proofs/lean/DefraRaft/Recovery/Checkpoints.lean`.
+//! Lean owner: `proofs/DefraRaft/Recovery/Checkpoints.lean`.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 

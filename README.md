@@ -13,7 +13,7 @@ Install the `gents/raft` pack on any P2P-enabled Gents nodes and Gents's `PackAc
 
 | Path | Role |
 | --- | --- |
-| `proofs/lean/DefraRaft/` | Lean 4 proofs (`Decisions`, `Raft`, `Coordination`, `Recovery/Checkpoints`) & `@[conformance_family]` contract emitter |
+| `proofs/DefraRaft/` | Lean 4 proofs (`Decisions`, `Raft`, `Coordination`, `Recovery/Checkpoints`) adopting Gents's downstream proof convention (`gents#4650`) |
 | `proofs/tla/` | `RaftSafety.tla`, `RaftTrace.tla` (live Rust trace validation), `RaftReconfig.tla` (incl. Ongaro 2015 split-brain check), `ReadIndexSafety.tla` (Ongaro §6.4), `CoordinationSafety.tla`, `RecoverySafety.tla` + 27 Green/Red TLC configs |
 | `crates/defra-raft-core` | Pure, zero-IO, `wasm32-wasip1`-ready Multi-Raft state machine, chunked SHA-256 snapshot transfer, bounded `AppendEntries` batching, `request_id` dedup, monotonic leader clocks, coordination SM (`KV/CAS`, fenced leases, durable task queue, barriers, quorum votes), and DAG checkpoint recovery |
 | `crates/defra-raft-conformance` | 1:1 Lean -> Rust conformance harness + schema/TLA freshness + zero-`tokio` dependency checks |

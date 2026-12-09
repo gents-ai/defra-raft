@@ -1,5 +1,5 @@
 //! Pure, zero-IO Multi-Raft consensus core and deterministic coordination state machine.
-//! Every decision rule and invariant is modeled and proved in `proofs/lean/DefraRaft/`
+//! Every decision rule and invariant is modeled and proved in `proofs/DefraRaft/`
 //! and model-checked under concurrent interleavings in `proofs/tla/`.
 
 pub mod decisions;

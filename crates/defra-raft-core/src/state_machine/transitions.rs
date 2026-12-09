@@ -1,7 +1,7 @@
 //! Pure Lean-owned coordination state transitions operating in place on
 //! `&mut CoordState` (zero full-state/dedup-table cloning on the Raft commit hot path).
 //!
-//! Lean owner: `proofs/lean/DefraRaft/StateMachine/Coordination.lean`.
+//! Lean owner: `proofs/DefraRaft/StateMachine/Coordination.lean`.
 
 use crate::node::MAX_SNAPSHOT_CHUNK_BYTES;
 

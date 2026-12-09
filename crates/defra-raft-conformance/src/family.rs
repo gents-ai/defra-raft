@@ -7,7 +7,7 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::Value;
 
-const CHECKED_IN_SCHEMA: &str = include_str!("../families.schema.json");
+const CHECKED_IN_SCHEMA: &str = include_str!("../../../proofs/families.schema.json");
 
 type Schema = BTreeMap<String, BTreeMap<String, Value>>;
 
