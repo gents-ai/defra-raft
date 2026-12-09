@@ -10,3 +10,6 @@
 /store/
 __pycache__/
 *.pyc
+
+# Gents builds the foreground plugin from its declared source.
+/pack/plugins/raft.afb

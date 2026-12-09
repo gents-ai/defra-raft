@@ -44,6 +44,11 @@ await tools.raft.queue.ack("amygdala-jobs", "job-001", {
 
 ## Verification
 
+Build the pack with `make pack-build` from a source checkout. Gents compiles
+the foreground tool in `pack/plugins/raft/` and writes the generated
+`pack/plugins/raft.afb` as part of that build. Install the resulting archive
+or the pack from the registry.
+
 ```bash
 make verify      # Lean zero-sorry + lake build + 27 TLA+ Green/Red TLC configs + live TLC trace validation + 31 conformance & zero-tokio checks + 141-seed WGL chaos + 15k-step wire & CoordSM fuzzer + 16 etcd-io/raft edge cases + 9 raft_actor tests + wasm32-wasip1 .afb build
 make maelstrom   # Runs Jepsen Maelstrom lin-kv (Knossos linearizable) and txn-rw-register (Elle strict-serializable) under 3-node & 5-node --nemesis partition chaos
